@@ -1,0 +1,70 @@
+// The upvote as its own box: an up chevron over the count, at the right of the feedback (the first
+// comment). Yours is outlined and tinted in brand; otherwise grey. It's the feedback's upvote (the
+// server's `upvotes`, the same as 👍 on the feedback), never an emoji chip. The thread's box is a
+// button; the hover card, the similar-feedback line and My feedback show the same look read-only.
+import type { Icon } from '../shared/svg.ts';
+import { h, icon } from './dom.ts';
+
+export const UPVOTE_TEXT = {
+  upvote: 'Upvote',
+  remove: 'Remove your upvote',
+  votes: (n: number): string => `${n} ${n === 1 ? 'upvote' : 'upvotes'}`,
+} as const;
+
+/** The chevron (10 × 5 in a 12 × 7 box, a 2 px round stroke in the current color). */
+export const ICON_CHEVRON: Icon = [12, 7, '0 0 12 7', ['path', { d: 'M1 6l5-5 5 5', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }]];
+
+const n0 = (n: number): number => Math.max(0, Math.floor(n) || 0);
+
+/** "Upvote, 12" or "Remove your upvote, 12": the box's label for screen readers. */
+export const upvoteLabel = (count: number, upvoted: boolean): string => `${upvoted ? UPVOTE_TEXT.remove : UPVOTE_TEXT.upvote}, ${n0(count)}`;
+
+export interface UpvoteBoxOptions {
+  count: number;
+  upvoted: boolean;
+  /** A button (the thread) or a read-only look (the hover card, similar feedback, My feedback). */
+  interactive: boolean;
+  /** A smaller, inline version (one line: chevron then count) for lists. */
+  compact?: boolean;
+}
+
+/** The box. Interactive: a <button> with aria-pressed; the caller wires the click. */
+export function upvoteBox(o: UpvoteBoxOptions): HTMLElement {
+  const count = n0(o.count);
+  const cls = `pv-up${o.compact ? ' pv-up-sm' : ''}${o.upvoted ? ' pv-up-on' : ''}`;
+  const kids = [icon(ICON_CHEVRON, 'pv-ic pv-up-ch'), h('span', { class: 'pv-up-n' }, String(count))] as const;
+  if (o.interactive) {
+    return h('button', { type: 'button', class: cls, 'aria-pressed': o.upvoted ? 'true' : 'false', 'aria-label': upvoteLabel(count, o.upvoted), 'data-pintiv': 'upvote' }, ...kids);
+  }
+  return h('span', { class: cls, role: 'img', 'aria-label': UPVOTE_TEXT.votes(count), 'data-pintiv': 'upvote' }, ...kids);
+}
+
+/** Updates a box in place (the count and whether it's yours). */
+export function setUpvoteBox(el: HTMLElement, count: number, upvoted: boolean): void {
+  const c = n0(count);
+  el.classList.toggle('pv-up-on', upvoted);
+  const n = el.querySelector('.pv-up-n');
+  if (n) n.textContent = String(c);
+  if (el instanceof HTMLButtonElement) {
+    el.setAttribute('aria-pressed', upvoted ? 'true' : 'false');
+    el.setAttribute('aria-label', upvoteLabel(c, upvoted));
+  } else {
+    el.setAttribute('aria-label', UPVOTE_TEXT.votes(c));
+  }
+}
+
+/** The box's CSS (44 × 48, radius 10; yours: a 1.5 px brand outline on a brand tint). */
+export const UPVOTE_CSS = `
+.pv-up{all:unset;box-sizing:border-box;flex:none;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-width:44px;height:48px;padding:6px 8px;border-radius:10px;border:1.5px solid var(--pv-line);background:var(--pv-surface);color:var(--pv-muted);font-size:13px;font-weight:600;line-height:16px;font-variant-numeric:tabular-nums}
+button.pv-up{cursor:pointer}
+button.pv-up:hover{background:var(--pv-th-hover2,#ecedf3)}
+.pv-up .pv-up-ch svg{width:12px;height:7px}
+.pv-up.pv-up-on{border-color:var(--pv-blue);background:#f4f2ff;color:var(--pv-blue)}
+.pv-up[aria-busy=true]{opacity:.8}
+.pv-up-sm{flex-direction:row;min-width:0;height:22px;padding:0 7px;gap:4px;border-width:1px;border-radius:8px;font-size:12px}
+/* The layer's buttons inherit the ink color; the box keeps its own. */
+.pv-layer .pv-up{color:var(--pv-muted)}
+.pv-layer .pv-up.pv-up-on{color:var(--pv-blue)}
+button.pv-up:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+@media (prefers-color-scheme:dark){.pv-layer .pv-up.pv-up-on,.pv-up.pv-up-on{background:var(--pv-tile);color:var(--pv-link);border-color:var(--pv-link)}}
+`;

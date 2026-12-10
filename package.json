@@ -1,0 +1,61 @@
+{
+  "name": "@pintiv/web",
+  "version": "0.3.0",
+  "description": "pintiv's web SDK: visual feedback for websites and web apps.",
+  "license": "Apache-2.0",
+  "author": "pintiv <support@pintiv.com>",
+  "homepage": "https://pintiv.com/docs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pintiv-sdk/pintiv-web.git"
+  },
+  "bugs": {
+    "url": "https://github.com/pintiv-sdk/pintiv-web/issues",
+    "email": "support@pintiv.com"
+  },
+  "keywords": [
+    "feedback",
+    "visual-feedback",
+    "bug-report",
+    "screenshot",
+    "annotation",
+    "pintiv"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "main": "./dist/esm/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/esm/index.js"
+    }
+  },
+  "files": [
+    "dist/esm",
+    "dist/types",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "node build.ts"
+  },
+  "dependencies": {
+    "modern-screenshot": "4.7.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "6.0.3"
+  }
+}

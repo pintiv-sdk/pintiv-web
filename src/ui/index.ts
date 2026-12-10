@@ -1,0 +1,3143 @@
+// The part loaded on first open: the chooser (with My feedback), pin mode with the pintiv bar
+// (the pins already on the page, edge markers, Mine | All, the filters and ✎ Draw), the comment
+// box (with similar feedback), a pin's thread, their phone sheets, the capture and the upload.
+// Everything is drawn in pintiv's shadow root; every failure is caught and closes pintiv quietly.
+//
+// Send closes the comment box at once and pin mode stays on; the upload runs in the
+// background (the full-page screenshot rendered after Send, kept in the outbox until the server
+// has it). A send that gets no answer, or 408/429/5xx once its retries are spent, is saved:
+// the "Saved" pill and the pin's cloud-off mark until the outbox sends it (the
+// `online` event, the tab coming back, a page load). One the server refused gets the warning mark
+// and a notice. Your own pins on this page show filled, with a card on hover or focus,
+// even with Pins off.
+//
+// Pin mode doesn't freeze the page. The page shows live under the tint and scrolls as it
+// does without pintiv (wheel, trackpad, scrollbars, touch drags; keys while focus is in pintiv's
+// layer, see scroll.ts). The stage lets pointers through; a press on the page is taken at the
+// window (capture phase) and drops a pin where it lands, so the page never sees it. What pintiv
+// draws (pins, the drop, the open comment box, the drawing, the cards) follows the page. The
+// viewport is captured as the pin is dropped (the viewport version and the box's thumbnail), and
+// the full page is rendered after Send with the drop mapped at the scroll it was made at.
+import type { CoreContext, EntryOption, FlushContext, ViewRect } from '../shared/types.ts';
+import { onScreen, promptPlacement, SPREAD_EASING, SPREAD_MS, spreadCircle } from './prompt.ts';
+import { sheet } from '../core/button.ts';
+import { featureOn } from '../core/config.ts';
+import { cleanScreen } from '../shared/screen.ts';
+import { api, type MyFeedbackItem, type Pin, type PinQuery } from './api.ts';
+import { CHIP_CSS, findStatus } from './chip.ts';
+import { burnedCopy, DrawingModel, MAX_HIDES, MAX_MARKS, type AnnotationMark, type DrawMark } from './draw.ts';
+import { DRAW_CSS, drawOverlay, ICON_DRAW, openDrawing, type DrawingHandle } from './draw-ui.ts';
+import { badgeCount, defaults as filterDefaults, load as loadFilters, save as saveFilters, storageKey, toQuery, type PinFilters } from './filters.ts';
+import { filterButton, FILTERS_CSS, openFilters, scopeToggle } from './filters-ui.ts';
+import { chooserOption, MY_FEEDBACK_CSS, openMyFeedback, type MyFeedbackView, type WaitingCard, type WaitingSource } from './my-feedback.ts';
+import { PINS_CSS, PinsLayer } from './pins-layer.ts';
+import { createSimilar, SIMILAR_CSS } from './similar.ts';
+import { openThread, stepHint, THREAD_CSS, type ThreadHandle } from './thread.ts';
+import { UPVOTE_CSS } from './upvote.ts';
+import type { Icon } from '../shared/svg.ts';
+import { buildAnchor, describeElement, resolveAnchorPath, type WebAnchor } from './anchor.ts';
+import { captureFullPage, captureViewport, dropRegionAt, layoutFingerprint, pageScroller, toJpeg, type Capture, type FullCapture, type LayoutFingerprint } from './capture.ts';
+import { fullShot, type DropAt, type ShotMeta } from './full-shot.ts';
+import { applyScroll, keyScroll, onScrollbar, scrollerAt, wheelPx } from './scroll.ts';
+import { offsetPage, type PageOffset } from './offset.ts';
+import { browserOffline, itemSize, keptHeaders, offlineResult, outbox, refusal, whoOf, type DeliverResult, type OutboxChange, type OutboxItem } from './outbox.ts';
+import { OFFLINE_CSS, OFFLINE_TEXT, offlineNote, pageVisible, showPill, syncOfflineNote } from './offline.ts';
+import { OUTBOX_HINT } from '../shared/outbox-keys.ts';
+import { CARD_CSS, pinCard, placeCard } from './pin-card.ts';
+import { h, icon, isPhone, reducedMotion, trapFocus } from './dom.ts';
+import {
+  ICON_BULB, ICON_CHEVRON, ICON_CLOSE, ICON_INFO, ICON_LINK, ICON_OUT, ICON_PIN_TILE, ICON_SUPPORT, LOGO_PIN, PIN_MARK,
+} from './icons.ts';
+import { buildMeta, capErrors, pageUrl, parseUserAgent, type Browser, type WebErrors } from './meta.ts';
+import { fitBesideBox } from './send-key.ts';
+import { IMAGE_CODES, idempotencyKey, refusedReason } from './submit.ts';
+import { UI_CSS } from './styles.ts';
+import { DOCK_CSS, keyboardDock, pageSpacer, revealLast, sheetMaxHeight, type KeyboardDock, type PageSpacer } from './dock.ts';
+import {
+  chip, CHIP_ICONS, FIELD_CSS, FIELD_TEXT, fieldParts, growField, isSendKey, removeConfirm, sentToast, sentWithPopover, shotReview,
+  tokenOf, UNDO_MS, type Chip, type Popover, type Toast,
+} from './field.ts';
+import { imageTray, IMAGES_CSS, revoke as revokeImage, wireDropAndPaste, type ImageTray, type PreparedImage } from './images.ts';
+import { charsBucket } from '../shared/buckets.ts';
+import type { PintivEvent } from '../shared/types.ts';
+import { PinPreview } from './preview.ts';
+
+const BAR_H = 56;
+const DRAG_MIN = 6;
+/** A touch that moved further than this (CSS px) before its release isn't a tap. */
+const TAP_SLOP = 10;
+/** How long the click after a tap's drop is waited for (and swallowed). */
+const SWALLOW_MS = 700;
+/** The open comment box's pin, as the pins layer knows it (for the edge markers). */
+export const DRAFT_ID = 'draft:composer';
+/** Pointer events on the page that pin mode keeps from it (the stage lets pointers through). */
+const PAGE_BLOCKED = ['pointerup', 'mousedown', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu', 'touchstart', 'touchend', 'selectstart', 'dragstart'] as const;
+/** What pin mode adds to the page while it's on (a sheet the document adopts, removed at the end). */
+export const PAGE_CSS = '*,*::before,*::after{cursor:crosshair!important}iframe,frame,embed,object{pointer-events:none!important}';
+/** Of those, the ones whose default is cancelled too (a link's click, a focus, a text selection, a drag). */
+const PAGE_CANCELLED: ReadonlySet<string> = new Set(['mousedown', 'click', 'auxclick', 'dblclick', 'selectstart', 'dragstart']);
+/** How long the "Sent" toast shows: Undo's window. */
+export const SENT_NOTE_MS = UNDO_MS;
+/** How long past UNDO_MS a held send stays marked held in the outbox (the commit clears it sooner). */
+const HOLD_MARGIN_MS = 1000;
+/** A send another tab or page is sending: how often this page looks whether it went. */
+export const OTHER_POLL_MS = 2000;
+/** A full-page render nobody has used for this long is let go (its canvas is large). */
+export const FULL_IDLE_MS = 30_000;
+/** The most a full-page render waits for a painted frame (a hidden tab may never paint). */
+export const FRAME_WAIT_MS = 250;
+
+/** The Sent note's copy. */
+export const SEND_TEXT = {
+  note: 'Sent',
+  /** The Sent note, after "Sent": what the feedback was on (the element's name, when it has one). */
+  noteOn: (name: string | null): string => (name ? `Your feedback on ${name}` : 'Your feedback'),
+  hint: "Sent.   Click to comment again, or Done when you're finished.",
+  hintPhone: "Sent. Tap to comment again, or Done when you're finished.",
+  /** The same, after a Send while the browser is offline. */
+  hintSaved: "Saved.   Click to comment again, or Done when you're finished.",
+  hintSavedPhone: "Saved. Tap to comment again, or Done when you're finished.",
+  after: 'Click to drop a pin, or drag to select an area. Done or Esc to finish.',
+  done: 'Done',
+  failed: "Couldn't send your feedback.",
+  refused: (reason: string): string => `Couldn't send: ${reason}.`,
+  retry: 'Retry',
+  discard: 'Discard',
+} as const;
+/** The Screenshot and Images switches' names. */
+export const SHOT_TEXT = {
+  removedLabel: 'Screenshot removed. Add it back',
+  addedBack: 'Screenshot added back',
+  imagesLabel: (n: number): string => (n > 0 ? `${FIELD_TEXT.imagesLabel}, ${n} of 3 attached` : FIELD_TEXT.imagesLabel),
+} as const;
+let uiSheet: CSSStyleSheet | null = null;
+let session: Session | null = null;
+
+export function open(ctx: CoreContext): void {
+  try {
+    if (session) return;
+    session = new Session(ctx);
+    session.start();
+  } catch {
+    session?.end();
+    session = null;
+  }
+}
+
+export function close(): void {
+  try {
+    session?.end();
+  } catch {
+    session = null;
+  }
+}
+
+/** Esc on the pintiv button while on: what Esc does in pintiv's layer (the innermost thing closes first). */
+export function escape(): boolean {
+  try {
+    if (!session) return false;
+    session.escape();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A page load, the `online` event or the tab coming back: sends what's waiting in this browser
+ * for this project and install; with the page in front, the sent pill ("2 saved reports sent").
+ */
+export async function flushOutbox(ctx: FlushContext, trigger: 'load' | 'online' | 'visible' = 'load'): Promise<void> {
+  try {
+    const sent = await outbox().flush(ctx, trigger);
+    if (sent > 0 && pageVisible()) showPill('sent', sent);
+  } catch {
+    // the rest waits for the next trigger
+  }
+}
+
+/** reset(): forgets everything waiting in this browser. */
+export async function clearOutbox(): Promise<void> {
+  try {
+    await outbox().clear();
+  } catch {
+    // nothing kept
+  }
+}
+
+/** identify() or reset() changed who is signed in: what's open and per person follows at once. */
+export function identityChanged(): void {
+  try {
+    session?.identityChanged();
+  } catch {
+    // the next open shows the right person's
+  }
+}
+
+function powered(): HTMLElement {
+  return h('div', { class: 'pv-powered' }, 'Powered by', icon(LOGO_PIN), h('b', {}, 'pintiv'));
+}
+
+const OPTION_TEXT = {
+  capture: (phone: boolean): [string, string] => [
+    'Point out something',
+    phone ? 'Tap a spot on the page and leave a comment.' : 'Click a spot on the page and leave a comment.',
+  ],
+  ideas: ['Explore ideas', 'Suggest improvements and vote on ideas.'],
+  link: ['Open link', 'Opens in a new tab.'],
+  support: ['Get help', 'Contact the team behind this site.'],
+} as const;
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+/** What Send took (the box closes at once, so the rest works from this). */
+interface SendSnap {
+  comment: string;
+  /** The pin, viewport CSS px as it was dropped. */
+  p: Point;
+  /** The dragged box's corners, viewport CSS px as it was dropped, or null. */
+  box: [Point, Point] | null;
+  anchor: WebAnchor | null;
+  pinnedTo: string | null;
+  /** The viewport capture taken as the pin was dropped (null: none, or it failed). */
+  capP: Promise<Capture | null>;
+  /** The screenshot was removed in the box: none is sent. */
+  removed: boolean;
+  /** The drop's generation, for its full-page render. */
+  gen: number;
+  /** The drawing, as its marks sat in the viewport when the pin was dropped (a copy). */
+  marks: DrawingModel;
+  /** The page as the pin was dropped: the full page is mapped at that scroll. */
+  at: DropAt;
+  /** The viewport as the pin was dropped (CSS px). */
+  vw: number;
+  vh: number;
+  screenId: string;
+  page: string;
+  window: { w: number; h: number; dpr: number };
+  errors: WebErrors | null;
+  ua: Browser;
+  /** The images attached (up to 3, shrunk and stripped), in order. */
+  images: Blob[];
+  /** The Updates switch (null: not offered, the visitor isn't identified). */
+  updates: boolean | null;
+  /** Whether anything was drawn (analytics: `commentSent`'s `drew`). */
+  drew: boolean;
+  /** The field's text as typed (Undo puts it back). */
+  text: string;
+}
+
+/**
+ * A Send held for UNDO_MS. Its job is prepared and kept in the outbox at once (a page
+ * unload never loses it), but nothing is rendered or sent until `decide(true)`; Undo (`decide(false)`)
+ * takes it out of the outbox and reopens its field.
+ */
+interface Held {
+  snap: SendSnap;
+  job: SendJob;
+  drop: DropState;
+  named: string | null;
+  images: PreparedImage[];
+  shots: boolean;
+  timer: number;
+  /** The hold's outcome, for the job: true, it goes; false, undone (nothing is sent). */
+  decide: (go: boolean) => void;
+  /** The page's drawing as Send took it (cleared for the next pin; Undo brings it back). */
+  drawn: DrawingModel;
+  /** The scroll those marks are kept at (Session.drawRef then). */
+  drawRef: Point;
+  /** The scroller that scroll is of (Session.scroller then). */
+  scroller: Element | null;
+}
+
+/** A pin sent from this page: its badge until the server's pin is in, and its send. */
+interface SendJob {
+  key: string;
+  /** Its badge, numbered locally (id `local:<key>`). */
+  pin: Pin;
+  /** 'saved': no connection; kept, and the outbox sends it when the browser is back online. */
+  state: 'sending' | 'sent' | 'failed' | 'saved';
+  /** The browser was offline as Send was clicked (the toast already said "Saved"). */
+  offlineAtSend?: boolean;
+  /** When Send was clicked (ms; later than the page's previous Send): what's kept is ordered by it, oldest first. */
+  at: number;
+  /** A refused send's reason (never retried, not kept). */
+  refused: string | null;
+  /** The submission's ID once sent (the server's pin swaps in by it). */
+  serverId: string | null;
+  /** What's kept and sent. */
+  item: OutboxItem | null;
+  /** The viewport-only version (taken as the pin was dropped), sent should the full-page one be refused for its size or meta. */
+  fallback: OutboxItem | null;
+  /** The headers as Send was clicked (the install ID and the identity then): it goes with these. */
+  headers: Record<string, string>;
+  /** The outbox's epoch as Send was clicked: reset() ends it, and the send then never goes. */
+  epoch: number;
+}
+
+/** A full-page render, shared by the sends from one frozen capture. */
+/** The open comment box's drop (it follows the page as it scrolls). */
+interface DropState {
+  /** The page's element under the pin, or null. */
+  el: Element | null;
+  /** The pin within the element (0–1 of its box). */
+  fx: number;
+  fy: number;
+  /** The pin and the dragged box as dropped, viewport CSS px. */
+  p0: Point;
+  box0: [Point, Point] | null;
+  /** The page's scroll as it was dropped (pageScroll()). */
+  scroll0: Point;
+  pinEl: HTMLElement;
+  outlineEl: HTMLElement | null;
+  boxEl: HTMLElement | null;
+  /** The viewport capture taken at the drop, and whether a Send took it (else it's freed). */
+  capP: Promise<Capture | null>;
+  sent: boolean;
+}
+
+interface FullEntry {
+  gen: number;
+  full: Promise<FullCapture | null>;
+  /** Sends using it now. */
+  users: number;
+  /** Let go (a new capture, the session's end): its canvas is freed once nobody uses it. */
+  dropped: boolean;
+}
+
+class Session {
+  private readonly ctx: CoreContext;
+  private readonly layer: HTMLDivElement;
+  private readonly cleanups: (() => void)[] = [];
+  private ended = false;
+  private phone = isPhone();
+  // pin mode
+  /** Screenshots are taken on this page (it isn't one of the project's excluded screens). */
+  private shots = false;
+  private stage: HTMLDivElement | null = null;
+  /** The open comment box's drop, with what follows the page. */
+  private dropState: DropState | null = null;
+  /** Re-places the open comment box beside its pin (computers). */
+  private placeComposer: (() => void) | null = null;
+  /** The scroller the page moves with (a shell's main panel; null: the document). */
+  private scroller: Element | null = null;
+  /** The page's scroll the drawing's marks are kept at (set when a drawing starts empty). */
+  private drawRef: Point = { x: 0, y: 0 };
+  /** The pointer's last place over the page (the keys scroll what's under it). */
+  private pagePtr: Point | null = null;
+  /** A press on the page under way (its listeners' removal). */
+  private gesture: (() => void) | null = null;
+  /** The page's cursor while pin mode is on (a crosshair), as a sheet adopted by the document. */
+  private pageSheet: CSSStyleSheet | null = null;
+  private marks: HTMLElement[] = [];
+  private composer: HTMLElement | null = null;
+  private composerCleanup: (() => void) | null = null;
+  private cursor: Point | null = null;
+  private cursorEl: HTMLElement | null = null;
+  /** The bar's real height (56 px, plus the safe area on a notched phone). */
+  private barH = BAR_H;
+  /** The page pushed down below the bar while pin mode is on (put back at the end). */
+  private offset: PageOffset | null = null;
+  private hintEl: HTMLElement | null = null;
+  private hintText = '';
+  /** Announces the thanks: in the page from the start, so screen readers read the change. */
+  private live: HTMLElement | null = null;
+  // The bar and Sent note, the failed-sends notice, the sends from this page and your pin's card.
+  private leaveBtn: HTMLElement | null = null;
+  private sentAny = false;
+  private sentNote: HTMLElement | null = null;
+  private noteTimer = 0;
+  private noticeEl: HTMLElement | null = null;
+  /** The open comment field's offline note. */
+  private offNote: HTMLElement | null = null;
+  /** The last Send's time (each later one is at least 1 ms after it). */
+  private lastSendAt = 0;
+  /** A look again at saved sends another tab was sending (one at a time). */
+  private recheckTimer = 0;
+  private jobs: SendJob[] = [];
+  /** The hover card with the pin's whole thread. */
+  private readonly preview: PinPreview;
+  /** Bumped by each drop (its full-page render, after Send, is its own). */
+  private capGen = 0;
+  private fullCache: FullEntry | null = null;
+  private fullIdle = 0;
+  /** The drops' viewport captures, one at a time. */
+  private capChain: Promise<unknown> = Promise.resolve();
+  /** The full renders and their encodes, one at a time. */
+  private heavyChain: Promise<unknown> = Promise.resolve();
+  // Pins on the page, their filters, a pin's thread, drawing and My feedback.
+  private pins: PinsLayer | null = null;
+  private pinList: Pin[] = [];
+  private pinVersions: string[] = [];
+  private pinsOn = false;
+  private filters: PinFilters | null = null;
+  private filterDefaults: PinFilters | null = null;
+  private filterBtn: { el: HTMLButtonElement; setCount: (n: number) => void } | null = null;
+  private scopeEl: HTMLElement | null = null;
+  private filtersPanel: { close: () => void } | null = null;
+  private pinsLoad: AbortController | null = null;
+  private thread: ThreadHandle | null = null;
+  private threadPin: string | null = null;
+  private myFeedback: MyFeedbackView | null = null;
+  private drawing: DrawingHandle | null = null;
+  private readonly drawModel = new DrawingModel();
+  private drawBtn: HTMLButtonElement | null = null;
+  private toast: HTMLElement | null = null;
+  // The held send, its toast, and the field's Draw switch.
+  private held: Held | null = null;
+  private sentToast: Toast | null = null;
+  private composerDraw: Chip | null = null;
+  /** When a pointer last pressed in pintiv's layer (its focus isn't the keyboard's). */
+  private pressAt = 0;
+  /** Set while pintiv itself moves focus to a pin (no hover preview for that). */
+  private quietFocus = false;
+  /** The pinHere()/pointOut() prompt is up (the follow label stays hidden). */
+  private prompting = false;
+  /** Bumped by each pin opened or jumped to, so a slower jump can't reopen an older pin. */
+  private navs = 0;
+
+  constructor(ctx: CoreContext) {
+    this.ctx = ctx;
+    this.layer = h('div', { class: 'pv-layer', 'data-pintiv': 'layer' });
+    this.preview = new PinPreview({
+      layer: this.layer,
+      build: (pin, thread) =>
+        pinCard({ pin, statuses: this.ctx.config.statuses, phone: this.phone, sendState: this.shownState(pin.id), thread }),
+      place: (el, badge) => placeCard(el, badge.getBoundingClientRect(), { w: innerWidth, h: innerHeight }, this.barH),
+      load: (id, signal) => api.thread(this.ctx, id, signal),
+      // A pin sent from this page has a thread once the server's copy is in (its own ID until then).
+      loadable: (pin) => !pin.id.startsWith('local:') && pin.id !== DRAFT_ID,
+      open: (pin) => this.onPinOpen(pin),
+      emit: (e, p) => this.ctx.emit(e, p),
+      // Kept per person and install: another identity never sees the last one's copy.
+      scope: () => {
+        const hd = safe(() => this.ctx.headers()) ?? {};
+        return `${hd['X-Install-Id'] ?? ''} ${hd.Authorization ?? ''}`;
+      },
+    });
+  }
+
+  start(): void {
+    const { root } = this.ctx;
+    uiSheet ??= sheet(UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS);
+    if (!root.adoptedStyleSheets.includes(uiSheet)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, uiSheet];
+    root.append(this.layer);
+    // Keys typed in pintiv never reach the page's own shortcuts.
+    // Nor do pointer events: the page's click-outside handlers don't see pin mode's clicks.
+    const stop = (e: Event): void => e.stopPropagation();
+    for (const type of ['keydown', 'keyup', 'keypress', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'touchstart', 'touchend', 'contextmenu']) {
+      // Passive for touches (a stop never needs to cancel a scroll).
+      this.listen(this.layer, type, stop, type === 'touchstart' || type === 'touchend' ? { passive: true } : undefined);
+    }
+    this.listen(this.layer, 'keydown', (e) => this.onKey(e as KeyboardEvent));
+    this.listen(this.layer, 'pointerdown', () => void (this.pressAt = Date.now()), { capture: true, passive: true });
+    // The offline events go through this page's emit; the field's note follows the browser.
+    const ob = outbox();
+    ob.useEmit((e, p) => this.ctx.emit(e, p));
+    const unwatch = ob.watch((c) => safe(() => this.onOutbox(c)));
+    this.cleanups.push(unwatch);
+    // A local pin not sent yet follows it too (saved while offline, sending once back online).
+    const onLine = (): void =>
+      void safe(() => {
+        syncOfflineNote(this.offNote, browserOffline());
+        if (this.jobs.some((j) => j.state === 'sending')) this.restyle();
+      });
+    this.listen(window, 'online', onLine);
+    this.listen(window, 'offline', onLine);
+    // Another tab sent (or dropped) one of this page's saved sends: its hint changed.
+    this.listen(window, 'storage', (e) => {
+      if ((e as StorageEvent).key === OUTBOX_HINT) this.go(this.recheckSaved());
+    });
+    this.live = h('div', { class: 'pv-sr', role: 'status' });
+    this.layer.append(this.live);
+    const entry = this.ctx.config.entry;
+    // pinHere()/pointOut() with pins on: straight to pin mode, spreading from the button.
+    if (this.ctx.launch.direct) this.go(this.startPinMode(true), true);
+    else if (entry.mode === 'choose') this.showChooser(entry.options, entry.title, entry.subtitle);
+    else this.go(this.startPinMode(), true);
+  }
+
+  end(): void {
+    if (this.ended) return;
+    // A held send goes now: Done, Esc or close() never loses it.
+    safe(() => this.commitHeld());
+    this.ended = true;
+    this.composerCleanup?.();
+    this.releaseDrop();
+    this.gesture?.();
+    this.gesture = null;
+    this.pinsLoad?.abort();
+    clearTimeout(this.noteTimer);
+    clearTimeout(this.recheckTimer);
+    safe(() => this.preview.destroy());
+    // Sends under way go on in the background (kept in the outbox until the server has them); the
+    // full-page render is freed once they're done with it.
+    this.dropFull();
+    for (const c of [() => this.thread?.close(), () => this.filtersPanel?.close(), () => this.drawing?.close(), () => this.myFeedback?.close(), () => this.pins?.destroy()]) safe(c);
+    this.thread = null;
+    this.filtersPanel = null;
+    this.drawing = null;
+    this.myFeedback = null;
+    this.pins = null;
+    for (const c of this.cleanups.splice(0)) c();
+    this.layer.remove();
+    safe(() => this.unsetPageCursor());
+    // The page's own layout and scroll back, in the same frame as pintiv's layer goes.
+    safe(() => this.offset?.end());
+    this.offset = null;
+    session = null;
+    this.ctx.button?.setAttribute('aria-expanded', 'false');
+    this.ctx.onClosed();
+    // Focus goes back to the button (shown again by onClosed).
+    if (this.ctx.button?.isConnected && this.ctx.button.offsetParent !== null) this.ctx.button.focus();
+  }
+
+  private listen(target: EventTarget, type: string, fn: (e: Event) => void, opts?: AddEventListenerOptions): void {
+    target.addEventListener(type, fn, opts);
+    this.cleanups.push(() => target.removeEventListener(type, fn, opts));
+  }
+
+  private onKey(e: KeyboardEvent): void {
+    // Esc while an input method composes cancels the composition, not pintiv.
+    if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    this.escape();
+  }
+
+  /** Someone else is signed in now: an open My feedback drops the previous person's cards at once. */
+  identityChanged(): void {
+    safe(() => this.myFeedback?.whoChanged());
+  }
+
+  /** Esc: the innermost open thing closes; with nothing open, commenting turns off. */
+  escape(): void {
+    // The innermost first: the thread, the filters, the toolbox and My feedback handle their own
+    // Esc and stop it; these are the fallbacks.
+    if (this.thread) this.closeThread();
+    else if (this.preview.shown) this.closeCard();
+    else if (this.drawing) this.drawing.close();
+    else if (this.composer) this.closeComposer();
+    else this.turnOff('esc');
+  }
+
+  /** Esc (nothing else open) or the bar's ×/Done turns commenting off. */
+  private turnOff(via: 'esc' | 'done'): void {
+    this.ctx.emit('commentsToggled', { state: 'off', via });
+    this.end();
+  }
+
+  private on(feature: 'pins' | 'similar' | 'myFeedback' | 'drawing'): boolean {
+    return featureOn(this.ctx.config.features[feature], this.ctx.isTester);
+  }
+
+  /**
+   * Whether this visitor may reply in a thread: with Pins,
+   * Similar or My feedback on. With all three off (your own pins still show) the thread is
+   * read-only: no reply box, rather than an error after the server's 403.
+   */
+  private canReply(): boolean {
+    // pinsOn: Pins as the server has it for this visitor (a 403 feature_off turns it off).
+    return this.pinsOn || this.on('similar') || this.on('myFeedback');
+  }
+
+  /** Runs an async step: a failure ends pintiv quietly (fatal) or is dropped, never reaching the page. */
+  private go(p: Promise<unknown>, fatal = false): void {
+    p.catch(() => {
+      if (fatal) safe(() => this.end());
+    });
+  }
+
+  /** The screen's name for the pins and similar feedback: setScreen's, else the page's path. */
+  private screenName(): string {
+    return this.ctx.screen() ?? cleanScreen(safe(() => location.pathname)) ?? '/';
+  }
+
+  // The chooser.
+  private showChooser(options: EntryOption[], title?: string, subtitle?: string): void {
+    const { ctx, phone } = this;
+    const scrim = h('div', { class: phone ? 'pv-scrim pv-dim' : 'pv-scrim' });
+    scrim.addEventListener('click', () => this.turnOff('done'));
+    const list = h('ul', { class: 'pv-opts' });
+    let hasIdeas = false;
+    for (const o of options) {
+      let tile: HTMLElement;
+      let text: readonly [string, string];
+      let trail: Icon;
+      if (o.kind === 'capture') {
+        tile = icon(ICON_PIN_TILE, 'pv-tile');
+        text = OPTION_TEXT.capture(phone);
+        trail = ICON_CHEVRON;
+      } else {
+        hasIdeas ||= o.icon === 'ideas';
+        tile = icon(o.icon === 'ideas' ? ICON_BULB : o.icon === 'support' ? ICON_SUPPORT : ICON_LINK, 'pv-tile');
+        text = OPTION_TEXT[o.icon];
+        trail = ICON_OUT;
+      }
+      const label = o.title ?? text[0];
+      const btn = h(
+        'button',
+        { type: 'button', class: o.kind === 'capture' ? 'pv-opt pv-primary' : 'pv-opt', 'data-kind': o.kind },
+        tile,
+        h('span', {}, h('b', {}, label), h('small', {}, o.subtitle ?? text[1])),
+        icon(trail),
+      );
+      if (o.kind === 'link') btn.setAttribute('aria-label', `${label} (opens in a new tab)`);
+      btn.addEventListener('click', () => this.choose(o));
+      list.append(h('li', {}, btn));
+      // My feedback, right after the capture option (as on the phone sheet).
+      if (o.kind === 'capture' && this.on('myFeedback') && !list.querySelector('[data-kind=myFeedback]')) {
+        const opt = safe(() => chooserOption({ ctx, onOpen: () => this.showMyFeedback(opt?.items() ?? null) }));
+        if (opt) {
+          list.append(opt.el);
+          this.cleanups.push(() => safe(() => opt.dispose()));
+        }
+      }
+    }
+    const closeBtn = h('button', { type: 'button', class: 'pv-x', 'aria-label': 'Close' }, icon(ICON_CLOSE));
+    closeBtn.addEventListener('click', () => this.turnOff('done'));
+    const pop = h(
+      'div',
+      {
+        class: phone ? 'pv-pop pv-sheet' : 'pv-pop',
+        role: 'dialog',
+        tabindex: -1,
+        'aria-modal': 'true',
+        'aria-labelledby': 'pv-chooser-title',
+        'aria-describedby': 'pv-chooser-sub',
+        'data-pintiv': 'chooser',
+      },
+      phone && h('div', { class: 'pv-grab', 'aria-hidden': 'true' }),
+      h('div', { class: 'pv-head' }, h('h2', { class: 'pv-title', id: 'pv-chooser-title' }, title ?? 'Feedback'), !phone && closeBtn),
+      h('p', { class: 'pv-sub', id: 'pv-chooser-sub' }, subtitle ?? 'Help make this site better.'),
+      list,
+      hasIdeas && h('p', { class: 'pv-note' }, icon(ICON_INFO), 'Explore ideas opens the community feedback board.'),
+      phone && h('button', { type: 'button', class: 'pv-close-link' }, 'Close'),
+      ctx.config.poweredBy && powered(),
+    );
+    pop.querySelector('.pv-close-link')?.addEventListener('click', () => this.turnOff('done'));
+    this.layer.append(scrim, pop);
+    this.cleanups.push(trapFocus(pop));
+    ctx.button?.setAttribute('aria-expanded', 'true');
+    pop.querySelector<HTMLElement>('.pv-opt')?.focus();
+    ctx.emit('chooserShown');
+  }
+
+  // My feedback, in place of the chooser; an item opens its thread over the list.
+  private showMyFeedback(initial: MyFeedbackItem[] | null): void {
+    const { ctx, phone } = this;
+    this.layer.replaceChildren(...(this.live ? [this.live] : []));
+    this.myFeedback = openMyFeedback({
+      ctx,
+      layer: this.layer,
+      phone,
+      initial,
+      waiting: this.waitingSource(),
+      onOpenItem: (item) => this.openListThread(item),
+      onBack: () => {
+        this.myFeedback?.close();
+        this.myFeedback = null;
+        this.layer.replaceChildren(...(this.live ? [this.live] : []));
+        const entry = ctx.config.entry;
+        if (entry.mode === 'choose') this.showChooser(entry.options, entry.title, entry.subtitle);
+        else this.turnOff('done');
+      },
+      // The list's scrim or Esc while a thread is open over it closes the thread only.
+      onClose: () => {
+        if (this.thread) this.thread.el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: false }));
+        else this.turnOff('esc');
+      },
+    });
+  }
+
+  /**
+   * My feedback's view of the outbox: the current person's reports waiting in this browser
+   * (this project, API base and install; never another identity's), and Discard.
+   */
+  private waitingSource(): WaitingSource {
+    const { ctx } = this;
+    const ob = outbox();
+    // Who is here now, asked on every load and every Discard (identify() may have changed it).
+    const now = async () => {
+      const current = { ...ctx.headers() };
+      const scope = { projectKey: ctx.options.projectKey, apiBase: ctx.apiBase, installId: current['X-Install-Id'] ?? '' };
+      return { scope, who: await whoOf(ctx.options.projectKey, current) };
+    };
+    return {
+      load: async (): Promise<WaitingCard[]> => {
+        try {
+          const { scope, who } = await now();
+          const list = await ob.waiting(scope, who);
+          return list.map((i) => ({
+            key: i.key,
+            created: i.created,
+            comment: typeof i.meta.comment === 'string' ? i.meta.comment : '',
+            shot: i.blob instanceof Blob ? i.blob : null,
+          }));
+        } catch {
+          return [];
+        }
+      },
+      discard: async (key) => {
+        try {
+          const { scope, who } = await now();
+          return await ob.discard(key, scope, who);
+        } catch {
+          return false;
+        }
+      },
+      watch: (fn) => ob.watch((c) => fn(c.kind === 'sent')),
+    };
+  }
+
+  private openListThread(item: MyFeedbackItem): void {
+    const list = this.myFeedback?.el ?? null;
+    this.thread?.close();
+    this.thread = openThread({
+      ctx: this.ctx,
+      layer: this.layer,
+      phone: this.phone,
+      feedbackId: item.id,
+      preview: { upvotes: 0, upvoted: false, statusId: item.statusId, version: null, preview: item.preview, mine: true },
+      place: (box) => centerBox(box),
+      canReply: this.canReply(),
+      // On a phone the sheet and its reply field ride on the keyboard (no pin here).
+      ...(this.phone ? { onMount: (box: HTMLElement, parts: { scroll: HTMLElement }) => this.dockThread(box, parts.scroll, null) } : {}),
+      onClose: () => {
+        this.closeThread();
+        if (list) {
+          list.hidden = false;
+          const items = Array.from(list.querySelectorAll<HTMLElement>('.pv-mf-item'));
+          (items.find((b) => b.dataset.id === item.id) ?? items[0])?.focus();
+        }
+      },
+    });
+    if (list) list.hidden = true;
+  }
+
+  private closeThread(): void {
+    const had = this.thread !== null;
+    const pinId = this.threadPin;
+    safe(() => this.thread?.close());
+    this.thread = null;
+    this.threadPin = null;
+    this.pins?.select(null);
+    if (had && this.stage) {
+      if (this.hintEl) this.hintEl.textContent = this.hintText;
+      // Focus goes back to the pin that opened the thread, else to the stage.
+      const pinBtn = pinId ? Array.from(this.stage.querySelectorAll<HTMLElement>('[data-pin]')).find((b) => b.dataset.pin === pinId && !b.hidden) : null;
+      // Put back by pintiv: no hover preview for it (the next Esc turns comments off).
+      this.quietFocus = true;
+      try {
+        (pinBtn ?? this.stage).focus({ preventScroll: true });
+      } finally {
+        this.quietFocus = false;
+      }
+    }
+  }
+
+  private choose(o: EntryOption): void {
+    if (o.kind === 'link') {
+      this.ctx.emit('chooserIdeasChosen');
+      try {
+        window.open(o.url, '_blank', 'noopener,noreferrer');
+      } catch {
+        // a blocked pop-up: nothing to do
+      }
+      this.end();
+      return;
+    }
+    this.ctx.emit('chooserCaptureChosen');
+    this.layer.replaceChildren(...(this.live ? [this.live] : []));
+    this.go(this.startPinMode(), true);
+  }
+
+  // Pin mode. The page stays live under the tint and the bar (nothing is captured until
+  // a pin is dropped), and scrolls as it does without pintiv.
+  private async startPinMode(direct = false): Promise<void> {
+    const { ctx } = this;
+    // setScreen's name, else the path: the same name submissions report as screenId.
+    const excluded = ctx.config.excludedScreenIds.includes(this.screenName());
+    // The button's "on" look paints first.
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    if (this.ended) return;
+    this.shots = !excluded;
+    const phone = this.phone;
+    const hint = phone ? 'Tap anywhere to leave feedback.' : FIELD_TEXT.hint;
+    const leave = h('button', { type: 'button', class: 'pv-x', 'aria-label': 'Leave feedback mode' }, icon(ICON_CLOSE));
+    leave.addEventListener('click', () => this.turnOff('done'));
+    this.leaveBtn = leave;
+    // The bar: × and ✎ Draw on the left; Mine | All (computers only) and the filters on the right.
+    this.drawBtn = this.on('drawing') && this.shots
+      ? h('button', { type: 'button', class: 'pv-drawbtn', 'aria-pressed': 'false', 'aria-label': 'Draw', 'data-pintiv': 'draw' }, icon(ICON_DRAW), h('span', {}, 'Draw'))
+      : null;
+    this.drawBtn?.addEventListener('click', () => this.toggleDrawing());
+    this.pinsOn = this.on('pins');
+    const right = h('div', { class: 'pv-barright' });
+    if (this.pinsOn) {
+      const key = storageKey(ctx.options.projectKey, ctx.apiBase);
+      this.filterDefaults = filterDefaults(ctx.options.appVersion);
+      this.filters = loadFilters(key, ctx.config.statuses.map((st) => st.id)) ?? this.filterDefaults;
+      if (!phone) {
+        this.scopeEl = scopeToggle({ value: this.filters.scope, onChange: (scope) => this.setScope(scope) });
+        right.append(this.scopeEl);
+      }
+      this.filterBtn = filterButton({ count: this.badge(), onClick: () => this.showFilters() });
+      right.append(this.filterBtn.el);
+    }
+    const bar = h(
+      'div',
+      { class: right.childElementCount ? 'pv-bar pv-bar-pins' : 'pv-bar', role: 'toolbar', 'aria-label': 'pintiv', 'data-pintiv': 'bar' },
+      leave,
+      this.drawBtn,
+      (this.hintEl = phone ? h('span', { class: 'pv-hint' }) : h('span', { class: 'pv-hint', role: 'status' }, hint)),
+      right.childElementCount > 0 && right,
+    );
+    this.hintText = phone ? '' : hint;
+    const stage = h('div', {
+      class: 'pv-stage',
+      tabindex: 0,
+      role: 'application',
+      'aria-label': `Feedback mode. ${hint} Or press Enter, move the pin with the arrow keys and press Enter again to drop it. Page Up, Page Down, Space and the arrow keys scroll the page.`,
+      'data-pintiv': 'stage',
+    });
+    const label = phone ? null : h('div', { class: 'pv-follow', 'aria-hidden': 'true', hidden: true }, 'Click to drop a pin');
+    const tint = h('div', { class: 'pv-tint' });
+    tint.style.background = `rgba(37,4,253,${ctx.config.display.tint})`;
+    stage.append(tint);
+    const border = ctx.config.display.border ? h('div', { class: 'pv-border' }) : null;
+    if (border) stage.append(border);
+    if (label) stage.append(label);
+    // The drawing's marks (they stay when the toolbox closes, and move with the page).
+    safe(() => drawOverlay(stage, this.drawModel));
+    // The pins layer is always there: your own pins show even with Pins off.
+    const pinsBox = h('div', { 'data-pintiv': 'pins' });
+    stage.append(pinsBox);
+    this.pins = safe(
+      () =>
+        new PinsLayer({
+          container: pinsBox,
+          stageRect: () => stage.getBoundingClientRect(),
+          pageTop: () => this.pageTop,
+          onOpen: (pin) => this.onPinOpen(pin),
+          onMarker: (pin) => {
+            ctx.emit('edgeMarkerClicked');
+            safe(() => this.goToPin(pin));
+          },
+          avoid: () => [this.toast, this.sentNote].filter((e): e is HTMLElement => !!e?.isConnected),
+          look: (pin) => {
+            const job = this.jobOf(pin.id);
+            return {
+              mine: pin.mine || !!job,
+              mark: true,
+              done: findStatus(ctx.config.statuses, pin.statusId)?.group === 'done',
+              state: job ? this.shownState(pin.id) : null,
+            };
+          },
+          onPeek: (pin, badge, how) => {
+            // Focus moved there by pintiv (back to the pin after Send): no preview pops up.
+            if (pin && badge) {
+              // A mouse press focuses the pin too: only other focus (the keyboard's) shows it at once.
+              const keyboard = how === 'focus' && Date.now() - this.pressAt > 500;
+              if (!this.quietFocus && !(this.thread && this.threadPin === pin.id)) this.preview.enter(pin, badge, keyboard ? 'focus' : 'pointer');
+            } else this.preview.leave();
+          },
+          // Each placement (a scroll, a resize): the drop, the boxes and the drawing follow.
+          onPlaced: () => this.follow(),
+        }),
+    );
+    this.stage = stage;
+    this.layer.append(bar, stage);
+    // The bar's real height (with a notch's safe area): the stage starts under it.
+    this.barH = Math.round(bar.getBoundingClientRect().height) || BAR_H;
+    stage.style.top = `${this.barH}px`;
+    // The page moves below the bar, in the same frame the bar shows (the scroll moves with it,
+    // so what's on screen stays put; at the page's top, the page's top shows under the bar).
+    this.offset = safe(() => offsetPage(document, this.barH, ctx.host));
+    // pinHere()/pointOut(): `from`'s box as pin mode opens (it may have moved since the call, and
+    // the page moved below the bar).
+    const fromNow = direct ? safe(() => ctx.measureFrom()) : null;
+    this.scroller = pageScroller(document, ctx.host);
+    this.drawRef = this.pageScroll();
+    // The pointer over the page: the follow label, and where the keys scroll.
+    this.listen(window, 'pointermove', (e) => {
+      const ev = e as PointerEvent;
+      const mine = this.fromPintiv(ev);
+      if (!mine) this.pagePtr = { x: ev.clientX, y: ev.clientY };
+      if (!label) return;
+      label.hidden = mine || !!this.composer || !!this.thread || !!this.drawing || ev.pointerType === 'touch' || this.prompting || ev.clientY < this.barH;
+      if (label.hidden) return;
+      // Left of the pointer near the right edge, so it stays on screen.
+      const right = ev.clientX + 14 + label.offsetWidth > innerWidth - 8;
+      label.style.left = `${right ? ev.clientX - 14 - label.offsetWidth : ev.clientX + 14}px`;
+      label.style.top = `${ev.clientY - this.barH + 14}px`;
+    }, { passive: true });
+    if (label) this.listen(document.documentElement, 'pointerleave', () => void (label.hidden = true), { passive: true });
+    // `from` in stage coordinates (the page is live, so the stage's are the page's less barH).
+    const fromStage = fromNow ? { ...fromNow, top: fromNow.top - this.barH } : null;
+    // A button the bar covers has no prompt.
+    const from = fromStage && onScreen(fromStage, innerHeight, this.barH) ? fromStage : null;
+    if (direct) {
+      // The spread: the tint and the border grow out of the button's centre.
+      safe(() => spread([tint, border].filter((e): e is HTMLDivElement => e !== null), fromStage, stage.clientWidth, stage.clientHeight));
+    }
+    if (from) {
+      // The prompt points at the button; the first click or tap hides it (and drops the pin).
+      const prompt = h('div', { class: 'pv-prompt', role: 'status', 'data-pintiv': 'prompt' }, phone ? 'Tap anywhere to leave feedback' : 'Click to drop a pin');
+      this.layer.append(prompt);
+      safe(() => {
+        const at = promptPlacement(from, { w: prompt.offsetWidth, h: prompt.offsetHeight }, { w: innerWidth, h: innerHeight }, this.barH);
+        prompt.style.left = `${at.left}px`;
+        prompt.style.top = `${at.top}px`;
+        prompt.dataset.side = at.side;
+        prompt.style.setProperty('--pv-arrow', `${at.arrow}px`);
+      });
+      this.prompting = true;
+      const hide = (): void => {
+        this.prompting = false;
+        prompt.remove();
+      };
+      this.listen(window, 'pointerdown', hide, { capture: true, passive: true });
+      this.listen(this.layer, 'keydown', hide);
+      // It points at the button where it was: a scroll moves the button away from it. From the next
+      // frame (the scroll that moved the page below the bar is dispatched in this one).
+      requestAnimationFrame(() => {
+        if (!this.ended && this.prompting) this.listen(window, 'scroll', hide, { capture: true, passive: true });
+      });
+    } else if (phone) {
+      const toast = h('div', { class: 'pv-toast pv-hinttoast', role: 'status' }, hint);
+      this.toast = toast;
+      this.layer.append(toast);
+      setTimeout(() => toast.remove(), 4000);
+    }
+    this.go(this.loadPins());
+    // A press on the page is pin mode's (the capture phase, before the page's own handlers);
+    // the page never sees it. Wheel, scrollbars and touch drags are left to the page: nothing here
+    // listens to wheel or touchmove on the page.
+    this.listen(window, 'pointerdown', (e) => this.onPagePointer(e as PointerEvent), { capture: true });
+    // Leaving the page while a send is held: it goes now (kept in the outbox, as any unsent feedback is).
+    this.listen(window, 'pagehide', () => safe(() => this.commitHeld()));
+    for (const type of PAGE_BLOCKED) {
+      // touchstart and touchend can't cancel a scroll from a passive listener, and don't need to.
+      const passive = type === 'touchstart' || type === 'touchend';
+      this.listen(window, type, (e) => this.blockPage(e), { capture: true, passive });
+    }
+    // A touch the browser took for a scroll (a drag) is no tap: it drops nothing.
+    this.listen(window, 'pointercancel', () => void (this.tapPending = null), { capture: true, passive: true });
+    this.listen(stage, 'keydown', (e) => this.onStageKey(e as KeyboardEvent));
+    // Keys that scroll, while focus is in pintiv's layer (not in a text field).
+    this.listen(this.layer, 'keydown', (e) => this.onScrollKey(e as KeyboardEvent));
+    // No pins layer (it failed to start): the drop and the drawing follow the scroll themselves.
+    if (!this.pins) this.listen(window, 'scroll', () => this.follow(), { capture: true, passive: true });
+    let resizeTimer = 0;
+    this.listen(window, 'resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        // The page's scroller can change with the width (a shell on a computer, a document on a
+        // phone); not while marks are kept at the old one's scroll.
+        // The page's fixed and sticky elements and a shell's height, measured again. The bar's
+        // height changed (a phone turned: its notch's safe area): the page is moved by the new one.
+        safe(() => {
+          const h = Math.round(bar.getBoundingClientRect().height) || BAR_H;
+          if (h !== this.barH && this.offset) {
+            this.offset.end();
+            this.barH = h;
+            stage.style.top = `${h}px`;
+            this.offset = offsetPage(document, h, ctx.host);
+          } else {
+            this.offset?.refresh();
+          }
+        });
+        if (this.drawModel.marks.length === 0) {
+          this.scroller = pageScroller(document, ctx.host);
+          this.drawRef = this.pageScroll();
+        }
+        this.pins?.schedule();
+        this.follow();
+      }, 250);
+    }, { passive: true });
+    this.cleanups.push(() => clearTimeout(resizeTimer));
+    // Leaving the page (a navigation, or into the back-forward cache): pintiv closes, and the page's
+    // layout is put back as it goes.
+    this.listen(window, 'pagehide', () => this.end());
+    safe(() => this.setPageCursor());
+    // The pintiv button (outside the layer) stays in Tab's cycle while comments are on.
+    this.cleanups.push(trapFocus(this.layer, () => (this.ctx.button ? [this.ctx.button] : [])));
+    stage.focus({ preventScroll: true });
+  }
+
+  /**
+   * How far the page is pushed down below the bar (0 when it couldn't be). A point on the page
+   * as stored (as the page lays out without pintiv) is the client point less this.
+   */
+  private get pageTop(): number {
+    return this.offset?.top ?? 0;
+  }
+
+  /** A client point as a point on the page's own viewport (below the bar). */
+  private toPage(p: Point): Point {
+    return { x: p.x, y: p.y - this.pageTop };
+  }
+
+  /** Scrolls the page by dy to bring a pin above a phone's dock, with room after its end when it ends first. */
+  private scrollPinBy(spacer: PageSpacer | null, dy: number, smooth: boolean): void {
+    safe(() => spacer?.make(dy));
+    this.scrollPageBy(dy, smooth);
+  }
+
+  /** Scrolls the page (its main panel in a shell, else the window) by dy CSS px. */
+  private scrollPageBy(dy: number, smooth: boolean): void {
+    const behavior = (smooth ? 'smooth' : 'instant') as ScrollBehavior;
+    const root = document.scrollingElement ?? document.documentElement;
+    const s = this.scroller;
+    if (s?.isConnected && s !== root) s.scrollBy({ top: dy, behavior });
+    else window.scrollBy({ top: dy, behavior });
+  }
+
+  /** The page's scroll: its main panel's in a shell, else the window's. */
+  private pageScroll(): Point {
+    return scrollOf(this.scroller);
+  }
+
+  /** An event from pintiv's own layer (its shadow host is on the event's path). */
+  private fromPintiv(e: Event): boolean {
+    try {
+      const host = this.ctx.host;
+      return e.composedPath().some((t) => t === host || t === this.layer);
+    } catch {
+      return false;
+    }
+  }
+
+  /** A press on the page (the window's capture phase). A primary press drops a pin. */
+  private onPagePointer(e: PointerEvent): void {
+    if (this.ended || !this.stage || this.drawing || this.fromPintiv(e)) return;
+    // The page's scrollbars stay the page's.
+    if (onScrollbar(e.target, e.clientX, e.clientY)) return;
+    // Never the page's handlers; the browser's own (a context menu, a middle-click scroll) stay.
+    e.stopImmediatePropagation();
+    if (e.button !== 0) return;
+    e.preventDefault();
+    this.onPointerDown(e);
+  }
+
+  /** The rest of a press on the page never reaches it (links, buttons, focus, selection). */
+  private blockPage(e: Event): void {
+    // The click that follows a tap that dropped a pin goes nowhere (not the sheet that just opened).
+    if (e.type === 'click' && this.swallowUntil > Date.now()) {
+      this.swallowUntil = 0;
+      e.stopImmediatePropagation();
+      if (e.cancelable) e.preventDefault();
+      return;
+    }
+    // A tap (a touch released where it went down, not taken for a scroll) drops its pin now: iOS
+    // never sends a click for a tap on an element with no handler of its own.
+    const tap = e.type === 'pointerup' ? this.tapPending : null;
+    if (tap) {
+      this.tapPending = null;
+      e.stopImmediatePropagation();
+      tap(e as PointerEvent);
+      return;
+    }
+    // A mouse press under way ends here (wherever it's released: the page or pintiv's bar).
+    const up = e.type === 'pointerup' ? this.gestureUp : null;
+    if (up) {
+      this.gestureUp = null;
+      e.stopImmediatePropagation();
+      up(e as PointerEvent);
+      return;
+    }
+    if (this.ended || this.drawing || this.fromPintiv(e)) return;
+    const m = e as MouseEvent;
+    if (typeof m.clientX === 'number' && onScrollbar(e.target, m.clientX, m.clientY)) return;
+    e.stopImmediatePropagation();
+    // A middle press keeps the browser's own autoscroll (its page handlers are still kept from it).
+    if (PAGE_CANCELLED.has(e.type) && e.cancelable && !(e.type === 'mousedown' && m.button === 1)) e.preventDefault();
+  }
+
+  /** A touch press waiting for its release (a tap drops a pin; a drag is cancelled by the scroll). */
+  private tapPending: ((e: PointerEvent) => void) | null = null;
+  /** Until when the click after a tap's drop is swallowed (ms since the epoch). */
+  private swallowUntil = 0;
+  /** A mouse press's release (blockPage hears pointerup first, in the window's capture phase). */
+  private gestureUp: ((e: PointerEvent) => void) | null = null;
+
+  /**
+   * While pin mode is on, the page's cursor is a crosshair (pintiv's own layer keeps its own), and
+   * its frames take no pointer: a click on one drops a pin on it (a frame's own document would
+   * take the click, and pin mode would never hear it).
+   */
+  private setPageCursor(): void {
+    if (typeof CSSStyleSheet === 'undefined' || !('adoptedStyleSheets' in document)) return;
+    const s = new CSSStyleSheet();
+    s.replaceSync(PAGE_CSS);
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, s];
+    this.pageSheet = s;
+  }
+
+  private unsetPageCursor(): void {
+    const s = this.pageSheet;
+    this.pageSheet = null;
+    if (s) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((x) => x !== s);
+  }
+
+  /** Keys that scroll the page, while focus is in pintiv's layer but not in a text field. */
+  private onScrollKey(e: KeyboardEvent): void {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || this.ended) return;
+    const t = e.composedPath()[0];
+    if (t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable)) return;
+    const pageKey = e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End';
+    // Space presses a button and the arrows belong to pintiv's controls: those scroll only from
+    // the stage itself.
+    if (!pageKey && t !== this.stage) return;
+    const probe = keyScroll(e, innerHeight);
+    if (!probe) return;
+    const axis = 'by' in probe && probe.by.x !== 0 ? 'x' : 'y';
+    const dir = 'by' in probe ? (Math.sign(axis === 'x' ? probe.by.x : probe.by.y) as -1 | 1) : probe.to === 'start' ? -1 : 1;
+    const pt = this.pagePtr ?? { x: innerWidth / 2, y: (innerHeight + this.barH) / 2 };
+    const el = scrollerAt(document, pt.x, pt.y, this.ctx.host, axis, dir) ?? (this.scroller?.isConnected ? this.scroller : null);
+    if (!el) return;
+    const root = el === (document.scrollingElement ?? document.documentElement);
+    // A page's worth is what shows under the bar.
+    const visible = root ? innerHeight - this.barH : Math.min(el.clientHeight, innerHeight - this.barH);
+    const s = keyScroll(e, visible);
+    if (!s) return;
+    e.preventDefault();
+    applyScroll(el, s, !reducedMotion());
+  }
+
+  /** The wheel over the drawing surface: the page's scroller under the pointer moves instead. */
+  private onDrawWheel(e: WheelEvent): void {
+    if (!this.drawing || e.ctrlKey) return;
+    const t = e.composedPath()[0];
+    if (!(t instanceof HTMLElement) || !t.classList.contains('pvd-surface')) return;
+    const d = wheelPx(e, innerHeight - this.barH);
+    const axis = Math.abs(d.x) > Math.abs(d.y) ? 'x' : 'y';
+    const v = axis === 'x' ? d.x : d.y;
+    if (!v) return;
+    const el = scrollerAt(document, e.clientX, e.clientY, this.ctx.host, axis, v < 0 ? -1 : 1);
+    if (!el) return;
+    e.preventDefault();
+    applyScroll(el, { by: d }, false);
+  }
+
+  /**
+   * What pintiv draws follows the page (after each pins placement, at most once a frame): the
+   * open drop (its pin, outline and box), the comment box beside it, the drawing, an open thread
+   * and a hover card.
+   */
+  private follow(): void {
+    if (this.ended) return;
+    const barH = this.barH;
+    safe(() => {
+      const svg = this.stage?.querySelector<SVGElement>(':scope > svg.pvd-svg');
+      const s = this.pageScroll();
+      if (svg) svg.style.transform = `translate(${this.drawRef.x - s.x}px,${this.drawRef.y - s.y}px)`;
+    });
+    const d = this.dropState;
+    if (d) {
+      safe(() => {
+        const pt = this.dropPoint(d);
+        const dx = pt.x - d.p0.x;
+        const dy = pt.y - d.p0.y;
+        d.pinEl.style.left = `${pt.x}px`;
+        d.pinEl.style.top = `${pt.y - barH}px`;
+        if (d.boxEl && d.box0) placeBox(d.boxEl, { x: d.box0[0].x + dx, y: d.box0[0].y + dy - barH }, { x: d.box0[1].x + dx, y: d.box0[1].y + dy - barH });
+        if (d.outlineEl && d.el?.isConnected) {
+          const r = d.el.getBoundingClientRect();
+          Object.assign(d.outlineEl.style, { left: `${r.left - 4}px`, top: `${r.top - barH - 4}px`, width: `${r.width + 8}px`, height: `${r.height + 8}px` });
+        }
+      });
+      safe(() => this.placeComposer?.());
+    }
+    const th = this.thread;
+    if (th && this.threadPin && !this.phone) {
+      safe(() => {
+        const pt = this.pins?.pinPoint(this.threadPin ?? '');
+        if (pt) positionBeside(th.el, pt, barH);
+      });
+    }
+    safe(() => this.preview.follow());
+  }
+
+  /** The open drop's pin now, viewport CSS px: on its element, else moved by the page's scroll. */
+  private dropPoint(d: DropState): Point {
+    const el = d.el;
+    if (el?.isConnected) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 || r.height > 0) return { x: r.left + d.fx * r.width, y: r.top + d.fy * r.height };
+    }
+    const s = this.pageScroll();
+    return { x: d.p0.x - (s.x - d.scroll0.x), y: d.p0.y - (s.y - d.scroll0.y) };
+  }
+
+  // The pins already on this page.
+  private badge(): number {
+    return this.filters && this.filterDefaults ? badgeCount(this.filters, this.filterDefaults, this.phone) : 0;
+  }
+
+  /**
+   * The pins on this page: with Pins on, as Mine | All and the filters say; with Pins off, only
+   * yours (scope=mine, no filters), from any visit.
+   */
+  private async loadPins(): Promise<void> {
+    if (!this.pins) return;
+    const screen = this.screenName();
+    const on = this.pinsOn && this.filters !== null;
+    const q = on && this.filters ? toQuery(this.filters, screen) : mineQuery(screen);
+    this.pinsLoad?.abort();
+    const ctrl = new AbortController();
+    this.pinsLoad = ctrl;
+    const r = await api.pins(this.ctx, q, ctrl.signal);
+    if (this.ended || ctrl.signal.aborted) return;
+    if (!r.ok) {
+      // 403 feature_off with Pins on: the feature is off for this visitor after all; only yours
+      // then. Any other failure (or an older API that refuses even yours): none this time, quietly.
+      if (r.featureOff && on) {
+        this.pinsOff();
+        this.go(this.loadPins());
+      }
+      return;
+    }
+    // With Pins off only yours ever show (the server sends only yours; anything else is dropped).
+    this.pinList = on ? r.value.pins : r.value.pins.filter((p) => p.mine);
+    this.pinVersions = r.value.versions;
+    // Sent without its ID (the server had it already): its server copy is in this list by now.
+    this.jobs = this.jobs.filter((j) => !(j.state === 'sent' && !j.serverId));
+    if (this.threadPin && !this.pinList.some((p) => p.id === this.threadPin)) this.closeThread();
+    const counts = this.drawPins();
+    if (counts) this.ctx.emit('pinsShown', counts);
+  }
+
+  /**
+   * The server's pins and the ones sent from this page that aren't in yet, drawn. Focus moves only
+   * when it was on a pin's badge (the keyboard's): back to that pin's new badge (the server's
+   * copy for a local pin that swapped), else to the stage. Anywhere else (the comment box, the
+   * bar, a hover card's pin) it stays where it is.
+   */
+  private drawPins(): ReturnType<PinsLayer['setPins']> | null {
+    const ids = new Set(this.pinList.map((p) => p.id));
+    const active = safe(() => this.ctx.root.activeElement);
+    let focused = active instanceof HTMLElement && active.classList.contains('pv-pn') ? (active.dataset.pin ?? null) : null;
+    // A sent pin whose server copy is in swaps to it (its number, its thread).
+    for (const j of this.jobs) if (j.serverId && ids.has(j.serverId) && focused === j.pin.id) focused = j.serverId;
+    this.jobs = this.jobs.filter((j) => !(j.serverId && ids.has(j.serverId)));
+    this.closeCard();
+    const counts = this.pins?.setPins([...this.pinList, ...this.jobs.map((j) => j.pin)]) ?? null;
+    if (focused !== null) {
+      const b = this.pins?.badge(focused);
+      // Put back by pintiv, not the person: no hover preview for it.
+      if (b && !b.hidden) {
+        this.quietFocus = true;
+        try {
+          b.focus({ preventScroll: true });
+        } finally {
+          this.quietFocus = false;
+        }
+      }
+      else this.stage?.focus({ preventScroll: true });
+    }
+    return counts;
+  }
+
+  private jobOf(pinId: string): SendJob | null {
+    return this.jobs.find((j) => j.pin.id === pinId) ?? null;
+  }
+
+  /**
+   * What a local pin and its card say about its send. While the browser is offline a send that
+   * hasn't gone yet (held for Undo, being prepared, or about to be tried) is saved, as the Send
+   * toast already said: never "Sending…" for a report that waits for the connection.
+   */
+  private shownState(pinId: string): SendJob['state'] | null {
+    const job = this.jobOf(pinId);
+    if (!job) return null;
+    return job.state === 'sending' && browserOffline() ? 'saved' : job.state;
+  }
+
+  /** A pin's click: the thread; a pin sent from this page shows its card until it's in. */
+  private onPinOpen(pin: Pin): void {
+    const job = this.jobOf(pin.id);
+    if (!job) {
+      this.openPin(pin);
+      return;
+    }
+    if (job.serverId) {
+      this.openPin({ ...pin, id: job.serverId });
+      return;
+    }
+    const b = this.pins?.badge(pin.id);
+    if (b) this.showCard(pin, b);
+  }
+
+  /** A pin sent from this page shows its card (its send's state) at once, until it's in. */
+  private showCard(pin: Pin, badge: HTMLElement): void {
+    if (this.thread && this.threadPin === pin.id) return;
+    safe(() => this.preview.show(pin, badge));
+  }
+
+  private closeCard(): void {
+    safe(() => this.preview.close());
+  }
+
+  /** The pins feature is off for this visitor after all: only your pins, no Mine | All, no filters. */
+  private pinsOff(): void {
+    this.pinsOn = false;
+    this.closeThread();
+    safe(() => this.filtersPanel?.close());
+    this.scopeEl?.remove();
+    this.filterBtn?.el.remove();
+    this.scopeEl = null;
+    this.filterBtn = null;
+    this.layer.querySelector('.pv-barright')?.remove();
+    this.layer.querySelector('.pv-bar')?.classList.remove('pv-bar-pins');
+  }
+
+  private setScope(scope: 'mine' | 'all'): void {
+    if (!this.filters || this.filters.scope === scope) return;
+    this.filters = { ...this.filters, scope };
+    saveFilters(storageKey(this.ctx.options.projectKey, this.ctx.apiBase), this.filters);
+    this.filterBtn?.setCount(this.badge());
+    this.ctx.emit('pinsScopeChanged', { scope });
+    this.go(this.loadPins());
+  }
+
+  private showFilters(): void {
+    const btn = this.filterBtn?.el;
+    const state = this.filters;
+    const d = this.filterDefaults;
+    if (!btn || !state || !d || this.filtersPanel) return;
+    this.closeThread();
+    safe(() => this.drawing?.close());
+    const screen = this.screenName();
+    this.filtersPanel = openFilters({
+      anchor: btn,
+      layer: this.layer,
+      phone: this.phone,
+      state,
+      defaults: d,
+      versions: this.pinVersions,
+      statuses: this.ctx.config.statuses,
+      countFor: (draft, signal) => api.pins(this.ctx, toQuery(draft, screen), signal).then((r) => (r.ok ? r.value.pins.length : null)),
+      onApply: (next) => {
+        const scopeChanged = next.scope !== state.scope;
+        this.filters = next;
+        saveFilters(storageKey(this.ctx.options.projectKey, this.ctx.apiBase), next);
+        this.filterBtn?.setCount(this.badge());
+        if (scopeChanged) this.ctx.emit('pinsScopeChanged', { scope: next.scope });
+        this.ctx.emit('pinsFiltersApplied', { count: this.badge() });
+        this.go(this.loadPins());
+      },
+      onClose: () => {
+        this.filtersPanel = null;
+      },
+    });
+  }
+
+  /** A pin's thread, beside the pin (a sheet on a phone). */
+  private openPin(pin: Pin, stepped = false): void {
+    const { ctx } = this;
+    this.navs++;
+    this.closeCard();
+    if (this.composer) this.closeComposer();
+    safe(() => this.drawing?.close());
+    safe(() => this.thread?.close());
+    this.threadPin = pin.id;
+    this.pins?.select(pin.id);
+    this.stage?.querySelector<HTMLElement>('.pv-follow')?.setAttribute('hidden', '');
+    const ids = this.pins?.orderedIds() ?? [];
+    // The keyboard hint is for computers; a phone's bar has no room and no arrow keys.
+    if (this.hintEl && !this.phone) this.hintEl.textContent = stepHint(ids.indexOf(pin.id) + 1, ids.length);
+    this.thread = openThread({
+      ctx,
+      layer: this.layer,
+      phone: this.phone,
+      feedbackId: pin.id,
+      preview: pin,
+      place: (box) => {
+        const pt = this.pins?.pinPoint(pin.id);
+        if (pt) positionBeside(box, pt, this.barH);
+        else centerBox(box);
+      },
+      onStep: (dir) => safe(() => this.stepPin(dir)),
+      canReply: this.canReply(),
+      onClose: () => this.closeThread(),
+      // The hover card's kept copy of this thread is stale.
+      onMutated: () => this.preview.drop(pin.id),
+      onDeleted: () => {
+        this.closeThread();
+        this.pinList = this.pinList.filter((p) => p.id !== pin.id);
+        safe(() => this.drawPins());
+        this.go(this.loadPins());
+      },
+      onChange: (st) => {
+        pin.upvotes = st.upvotes;
+        pin.upvoted = st.upvoted;
+        pin.replies = st.replies;
+        // The hover card shows the feedback's reactions and upvotes as they are now.
+        pin.reactions = st.reactions;
+      },
+      // On a phone the sheet and its reply field ride on the keyboard, the pin kept above them.
+      ...(this.phone ? { onMount: (box: HTMLElement, parts: { scroll: HTMLElement }) => this.dockThread(box, parts.scroll, pin.id) } : {}),
+    });
+    // A step counts as pinsStepped only (as on iOS), not as another pinOpened.
+    if (!stepped) ctx.emit('pinOpened');
+  }
+
+  /**
+   * On a phone, a thread's sheet (its reply field at its foot) rides on the keyboard as the comment
+   * field does: placed from the visual viewport, opaque down to the keyboard, short enough for the
+   * pin to show above it. As the keyboard rises the last message (the one being answered) is kept in
+   * view, and the page is scrolled so the pin is above the sheet, with room added after the page's
+   * end while the thread is open when the pin is at the very end. What it returns undoes it all.
+   */
+  private dockThread(box: HTMLElement, list: HTMLElement, pinId: string | null): () => void {
+    box.classList.add('pv-thdock');
+    const spacer = pageSpacer({ scroller: () => this.scroller });
+    const pinEl = (): HTMLElement | null =>
+      pinId === null ? null : Array.from(this.stage?.querySelectorAll<HTMLElement>('[data-pin]') ?? []).find((b) => b.dataset.pin === pinId && !b.hidden && b.isConnected) ?? null;
+    const dock = safe(() =>
+      keyboardDock({
+        el: box,
+        pin: () => {
+          const r = pinEl()?.getBoundingClientRect();
+          return r && r.height > 0 ? { pin: { top: r.top, bottom: r.bottom }, outline: null } : null;
+        },
+        barBottom: () => this.barH,
+        scrollBy: (dy, smooth) => this.scrollPinBy(spacer, dy, smooth),
+        maxHeight: (p) => sheetMaxHeight(p, this.barH, document.documentElement.clientHeight || innerHeight),
+        onRise: () => revealLast(list),
+        keepOnGrow: true,
+      }),
+    );
+    // The pin is brought above the sheet as it opens (once it's laid out).
+    const first = requestAnimationFrame(() => safe(() => dock?.keepPin()));
+    return () => {
+      cancelAnimationFrame(first);
+      safe(() => dock?.destroy());
+      spacer.remove();
+      box.classList.remove('pv-thdock');
+    };
+  }
+
+  /** ← → while a thread is open: the next or previous pin by number, scrolled to when off screen. */
+  private stepPin(dir: -1 | 1): void {
+    const ids = this.pins?.orderedIds() ?? [];
+    if (ids.length < 2 || !this.threadPin) return;
+    const i = ids.indexOf(this.threadPin);
+    const next = this.pinList.find((p) => p.id === ids[(i + dir + ids.length) % ids.length]);
+    if (!next) return;
+    this.ctx.emit('pinsStepped');
+    if (this.pins?.pinPoint(next.id)) this.openPin(next, true);
+    else this.goToPin(next, true);
+  }
+
+  /**
+   * An edge marker (or a step to an off-screen pin): the page scrolls to the pin's element and the
+   * pin's thread opens (nothing to capture again: the page is live). The open comment box's
+   * own marker scrolls back to its pin.
+   */
+  private goToPin(pin: Pin, stepped = false): void {
+    if (this.ended) return;
+    this.navs++;
+    if (pin.id === DRAFT_ID) {
+      const d = this.dropState;
+      safe(() => {
+        if (d?.el?.isConnected) d.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+        else if (d) {
+          const s = this.pageScroll();
+          const top = d.scroll0.y + d.p0.y - (innerHeight + this.barH) / 2;
+          if (this.scroller?.isConnected) this.scroller.scrollTo({ top: this.scroller.scrollTop + (top - s.y), behavior: 'instant' as ScrollBehavior });
+          else scrollTo({ left: scrollX, top, behavior: 'instant' as ScrollBehavior });
+        }
+      });
+      this.pins?.replace();
+      this.composer?.querySelector<HTMLElement>('.pv-text')?.focus({ preventScroll: true });
+      return;
+    }
+    safe(() => {
+      const a = pin.anchor;
+      const el = a ? resolveAnchorPath(a.target) : null;
+      if (el) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+      else if (a?.scroll && a.scroll.container === 'html') scrollTo({ left: a.scroll.offset.x, top: a.scroll.offset.y, behavior: 'instant' as ScrollBehavior });
+    });
+    this.pins?.replace();
+    if (this.ended) return;
+    this.openPin(pin, stepped);
+  }
+
+  private toggleDrawing(): void {
+    const stage = this.stage;
+    if (!stage || !this.shots) return;
+    if (this.drawing) {
+      this.drawing.close();
+      return;
+    }
+    this.closeThread();
+    safe(() => this.filtersPanel?.close());
+    // A new drawing's marks are kept at the page's scroll now.
+    if (this.drawModel.marks.length === 0) {
+      this.scroller = pageScroller(document, this.ctx.host) ?? this.scroller;
+      this.drawRef = this.pageScroll();
+      this.follow();
+    }
+    // The comment box (a sheet on a phone) steps aside while drawing, and comes back after.
+    const aside = this.phone ? [this.composer, this.layer.querySelector<HTMLElement>('[data-pintiv=composer-scrim]')].filter((e): e is HTMLElement => !!e) : [];
+    for (const e of aside) e.hidden = true;
+    this.drawBtn?.setAttribute('aria-pressed', 'true');
+    this.composerDraw?.set(true);
+    // The wheel over the drawing surface (it takes the pointer, so a drag draws): passed on to the
+    // page's scroller under the pointer. Non-passive, and only while drawing: it has to cancel the
+    // wheel's own scroll (which would move the document under a shell's main panel) to move that
+    // scroller instead.
+    const wheel = (e: Event): void => this.onDrawWheel(e as WheelEvent);
+    stage.addEventListener('wheel', wheel, { passive: false });
+    this.drawing = openDrawing({
+      stage,
+      layer: this.layer,
+      phone: this.phone,
+      model: this.drawModel,
+      emit: (event, props) => this.ctx.emit(event, props),
+      // Marks stay where they're drawn on the page: points are kept at drawRef's scroll.
+      offset: () => {
+        const s = this.pageScroll();
+        return { x: s.x - this.drawRef.x, y: s.y - this.drawRef.y };
+      },
+      onClose: () => {
+        stage.removeEventListener('wheel', wheel);
+        this.drawing = null;
+        for (const e of aside) e.hidden = false;
+        this.drawBtn?.setAttribute('aria-pressed', 'false');
+        this.composerDraw?.set(this.drawModel.marks.length > 0);
+        const text = this.composer?.querySelector<HTMLElement>('.pv-text');
+        (text ?? stage).focus({ preventScroll: true });
+      },
+    });
+  }
+
+  /**
+   * A press on the page: a click drops a pin where it lands; a mouse drag selects an area. A
+   * touch drops its pin on its click (a tap): a drag scrolls the page, and never clicks.
+   */
+  private onPointerDown(e: PointerEvent): void {
+    const stage = this.stage;
+    if (!stage || e.button !== 0 || this.drawing) return;
+    this.gesture?.();
+    this.gesture = null;
+    this.tapPending = null;
+    // A click beside an open thread closes it (a new pin takes the next click).
+    if (this.thread) {
+      this.closeThread();
+      return;
+    }
+    const barH = this.barH;
+    if (e.clientY < barH) return;
+    if (e.pointerType === 'touch') {
+      const id = e.pointerId;
+      this.tapPending = (u) => {
+        if (this.ended || this.drawing || !this.stage || u.pointerId !== id) return;
+        // Moved further than a tap: not one (a browser that didn't take it for a scroll).
+        if (Math.hypot(u.clientX - e.clientX, u.clientY - e.clientY) > TAP_SLOP) return;
+        if (this.composer) this.closeComposer();
+        if (u.clientY < barH) return;
+        this.swallowUntil = Date.now() + SWALLOW_MS;
+        this.ctx.emit('pinPlaced');
+        this.drop({ x: u.clientX, y: u.clientY }, null);
+      };
+      return;
+    }
+    if (this.composer) this.closeComposer();
+    const start = { x: e.clientX, y: e.clientY };
+    const id = e.pointerId;
+    let box: HTMLElement | null = null;
+    let end = start;
+    const move = (ev: Event): void => {
+      const p = ev as PointerEvent;
+      if (p.pointerId !== id) return;
+      end = { x: clamp(p.clientX, 0, stage.clientWidth), y: clamp(p.clientY, barH, barH + stage.clientHeight) };
+      if (!box && Math.hypot(end.x - start.x, end.y - start.y) < DRAG_MIN) return;
+      if (!box) {
+        box = h('div', { class: 'pv-box' });
+        stage.append(box);
+        this.marks.push(box);
+      }
+      placeBox(box, { x: start.x, y: start.y - barH }, { x: end.x, y: end.y - barH });
+    };
+    const off = (): void => {
+      window.removeEventListener('pointermove', move, true);
+      window.removeEventListener('pointercancel', cancel, true);
+      if (this.gestureUp === up) this.gestureUp = null;
+      if (this.gesture === off) this.gesture = null;
+    };
+    const up = (ev: PointerEvent): void => {
+      if (ev.pointerId !== id) {
+        // Another pointer's release: this press goes on.
+        this.gestureUp = up;
+        return;
+      }
+      off();
+      if (this.ended) return;
+      if (box) {
+        const tl = { x: Math.min(start.x, end.x), y: Math.min(start.y, end.y) };
+        const br = { x: Math.max(start.x, end.x), y: Math.max(start.y, end.y) };
+        this.ctx.emit('areaSelected');
+        this.drop(tl, [tl, br]);
+      } else {
+        this.ctx.emit('pinPlaced');
+        this.drop(start, null);
+      }
+    };
+    const cancel = (ev: Event): void => {
+      if ((ev as PointerEvent).pointerId !== id) return;
+      off();
+      if (box) {
+        box.remove();
+        this.marks = this.marks.filter((m) => m !== box);
+      }
+    };
+    window.addEventListener('pointermove', move, true);
+    window.addEventListener('pointercancel', cancel, true);
+    this.gestureUp = up;
+    this.gesture = off;
+  }
+
+  /**
+   * Keyboard pin placement (the arrows and Space scroll the page until it starts): Enter shows
+   * a cursor in the middle, the arrows move it (Shift: faster), Enter or Space drops the pin there,
+   * Esc puts the cursor away.
+   */
+  private onStageKey(e: KeyboardEvent): void {
+    const stage = this.stage;
+    if (!stage || e.target !== stage || e.isComposing) return;
+    if (!this.cursor) {
+      if (e.key === 'Enter' && !this.composer) {
+        e.preventDefault();
+        this.cursor = { x: stage.clientWidth / 2, y: stage.clientHeight / 2 };
+        this.cursorEl = h('div', { class: 'pv-cursor', 'data-pintiv': 'cursor' });
+        stage.append(this.cursorEl);
+        this.cursorEl.style.left = `${this.cursor.x}px`;
+        this.cursorEl.style.top = `${this.cursor.y}px`;
+      }
+      return;
+    }
+    const step = e.shiftKey ? 40 : 10;
+    const moves: Record<string, [number, number]> = {
+      ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step],
+    };
+    const mv = moves[e.key];
+    if (mv) {
+      e.preventDefault();
+      const c = this.cursor;
+      this.cursor = { x: clamp(c.x + mv[0], 0, stage.clientWidth - 1), y: clamp(c.y + mv[1], 0, stage.clientHeight - 1) };
+      if (this.cursorEl) {
+        this.cursorEl.style.left = `${this.cursor.x}px`;
+        this.cursorEl.style.top = `${this.cursor.y}px`;
+      }
+    } else if (e.key === 'Escape') {
+      // The cursor goes; pin mode stays.
+      e.preventDefault();
+      e.stopPropagation();
+      this.cursorEl?.remove();
+      this.cursorEl = null;
+      this.cursor = null;
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const c = this.cursor;
+      this.cursorEl?.remove();
+      this.cursorEl = null;
+      this.cursor = null;
+      if (this.composer) this.closeComposer();
+      this.ctx.emit('pinPlaced');
+      this.drop({ x: c.x, y: c.y + this.barH }, null);
+    }
+  }
+
+  /**
+   * A pin at `p` (viewport CSS px: the live page's), with its box when dragged. Its pin, the
+   * element's outline and the box follow the page as it scrolls.
+   */
+  private drop(p: Point, box: [Point, Point] | null): void {
+    const stage = this.stage;
+    if (!stage) return;
+    // A new pin while a send is held: the held one goes now.
+    safe(() => this.commitHeld());
+    const pin = icon(PIN_MARK, 'pv-pin');
+    pin.style.left = `${p.x}px`;
+    pin.style.top = `${p.y - this.barH}px`;
+    stage.append(pin);
+    this.marks.push(pin);
+    // The element under the pin, on the live page as it is now.
+    const el = elementAt(p.x + (box ? 1 : 0), p.y + (box ? 1 : 0), this.ctx.host);
+    let outline: HTMLElement | null = null;
+    let fx = 0.5;
+    let fy = 0.5;
+    if (el) {
+      const r = el.getBoundingClientRect();
+      fx = r.width > 0 ? (p.x - r.left) / r.width : 0.5;
+      fy = r.height > 0 ? (p.y - r.top) / r.height : 0.5;
+      outline = h('div', { class: 'pv-outline' });
+      Object.assign(outline.style, { left: `${r.left - 4}px`, top: `${r.top - this.barH - 4}px`, width: `${r.width + 8}px`, height: `${r.height + 8}px` });
+      stage.append(outline);
+      this.marks.push(outline);
+    }
+    const boxEl = box ? (this.marks.find((m) => m.classList.contains('pv-box')) ?? null) : null;
+    this.showComposer(p, box, el, { fx, fy, pinEl: pin, outlineEl: outline, boxEl });
+  }
+
+  // The comment field: one line beside the pin (a bottom sheet on phones). It replaces the old
+  // comment box: the screenshot is a chip that opens its review, "Sent with it" is under ⋯ and the
+  // hint is in the bar. As before, the viewport is captured now (the drop's screenshot, and the
+  // version sent should the full page not be), and the field follows its pin as the page scrolls.
+  // `resume`: Undo reopens a held send's field with its text and images.
+  private showComposer(
+    p: Point,
+    box: [Point, Point] | null,
+    el: Element | null,
+    parts: { fx: number; fy: number; pinEl: HTMLElement; outlineEl: HTMLElement | null; boxEl: HTMLElement | null },
+    resume: Held | null = null,
+  ): void {
+    const { ctx, phone } = this;
+    const anchor: WebAnchor | null = resume ? resume.snap.anchor : el ? safe(() => pageAnchor(buildAnchor(el, p.x, p.y), this.pageTop)) : null;
+    const pinnedTo = resume ? resume.snap.pinnedTo : el ? safe(() => describeElement(el)) : null;
+    // For the toast's screen-reader text only (shown in pintiv's UI, never sent).
+    const named = resume ? resume.named : el ? safe(() => nameForPeople(el)) : null;
+    const gen = resume ? resume.snap.gen : ++this.capGen;
+    // The page as the pin was dropped: the full page is mapped at this scroll after Send.
+    const at: DropAt = resume
+      ? resume.snap.at
+      : { layout: layoutFingerprint(document, ctx.host), flags: safe(() => dropRegionAt(document, ctx.host, p.x, p.y)) ?? null };
+    // What's stored is on the page's own viewport (below the bar), as without pintiv. A
+    // resumed send (Undo) already holds its point and box there: not moved again.
+    const pageTop = this.pageTop;
+    const own = resume ? resume.snap.p : this.toPage(p);
+    const ownBox: [Point, Point] | null = resume ? resume.snap.box : box ? [this.toPage(box[0]), this.toPage(box[1])] : null;
+    const vw = resume ? resume.snap.vw : innerWidth;
+    const vh = resume ? resume.snap.vh : innerHeight - pageTop;
+    // The project's excluded screens are looked at again for each drop (the page is live: a
+    // single-page app may have moved to another screen since pin mode opened).
+    const shots = resume ? resume.shots : this.shots && !ctx.config.excludedScreenIds.includes(this.screenName());
+    const capP = resume ? resume.snap.capP : shots ? this.dropCapture(at) : Promise.resolve(null);
+    const drop: DropState = resume
+      ? { ...resume.drop, pinEl: parts.pinEl, outlineEl: parts.outlineEl, boxEl: parts.boxEl, sent: false }
+      : { el, fx: parts.fx, fy: parts.fy, p0: p, box0: box, scroll0: this.pageScroll(), pinEl: parts.pinEl, outlineEl: parts.outlineEl, boxEl: parts.boxEl, capP, sent: false };
+    this.dropState = drop;
+    let cap: Capture | null = null;
+    let removed = resume ? resume.snap.removed : false;
+    let updates: boolean | null = resume ? resume.snap.updates : null;
+    const ua = resume ? resume.snap.ua : parseUserAgent(navigator.userAgent, navigator.maxTouchPoints);
+    const errorsOn = ctx.pageErrors() !== null;
+    let pop: Popover | null = null;
+    const closePop = (): void => {
+      const pp = pop;
+      pop = null;
+      safe(() => pp?.close());
+    };
+    let tray: ImageTray | null = null;
+    // Images still being prepared: Send waits for them (they'd be left out).
+    const preparing = (): number => safe(() => tray?.pending() ?? 0) ?? 0;
+    const fieldOpts = { phone, hasImages: () => (tray?.count() ?? 0) > 0, busy: () => preparing() > 0, onMore: () => openMore() };
+    const f = fieldParts(fieldOpts);
+    const { text, send, err } = f;
+    const box_ = f.el;
+    // While the browser is offline, the note above Send says what Send will do.
+    const offNote = offlineNote();
+    box_.insertBefore(offNote, box_.querySelector('.pv-frow'));
+    syncOfflineNote(offNote, browserOffline());
+    this.offNote = offNote;
+    const showErr = (msg: string): void => {
+      err.textContent = msg;
+      err.hidden = false;
+      place();
+    };
+    // Attached images, up to 3: the picker, a paste or a drop on the field. Nothing uploads before Send.
+    tray = safe(() =>
+      imageTray({
+        emit: (event, props) => ctx.emit(event as PintivEvent, props),
+        onChange: (n) => {
+          imagesChip.label(FIELD_TEXT.images(n));
+          imagesChip.el.setAttribute('aria-label', SHOT_TEXT.imagesLabel(n));
+          imagesChip.set(n > 0);
+          f.refresh();
+          place();
+        },
+        note: (t) => showErr(t),
+        // The last image removed from the keyboard: focus back to the text, not lost.
+        onEmpty: () => text.focus({ preventScroll: true }),
+      }),
+    );
+    if (tray) f.trayBox.append(tray.el);
+    // "Powered by pintiv" stays where the comment is written, unless the project turned it off.
+    if (ctx.config.poweredBy) box_.append(h('div', { class: 'pv-fpowered' }, powered()));
+    // The field's switches: Screenshot (always on: its review), Images, Draw, Updates.
+    const shotChip = chip({
+      icon: CHIP_ICONS.shot,
+      text: shots ? FIELD_TEXT.screenshot : FIELD_TEXT.noScreenshot,
+      label: shots ? FIELD_TEXT.screenshotLabel : FIELD_TEXT.noScreenshot,
+      on: shots && !removed,
+      data: 'chip-screenshot',
+      onClick: () => openReview(),
+    });
+    if (!shots) shotChip.el.disabled = true;
+    const renderShot = (): void => {
+      shotChip.set(shots && !removed);
+      shotChip.label(shots && !removed ? FIELD_TEXT.screenshot : FIELD_TEXT.removedShot);
+      // Removed: activating it adds it back, and its name says so.
+      shotChip.el.setAttribute('aria-label', !shots ? FIELD_TEXT.noScreenshot : removed ? SHOT_TEXT.removedLabel : FIELD_TEXT.screenshotLabel);
+    };
+    const imagesChip = chip({ icon: CHIP_ICONS.images, text: FIELD_TEXT.images(0), label: FIELD_TEXT.imagesLabel, data: 'chip-images', onClick: () => tray?.openPicker() });
+    const drawChip = this.drawBtn
+      ? chip({ icon: CHIP_ICONS.draw, text: FIELD_TEXT.draw, label: FIELD_TEXT.drawLabel, toggle: true, on: this.drawModel.marks.length > 0, data: 'chip-draw', onClick: () => this.toggleDrawing() })
+      : null;
+    // Updates: only someone identified can get them by email (anonymous visitors get none).
+    const identified = tokenOf(safe(() => ctx.headers())) !== null;
+    if (identified && updates === null) updates = true;
+    const updatesChip = identified
+      ? chip({ icon: CHIP_ICONS.updates, text: FIELD_TEXT.updates, label: FIELD_TEXT.updatesLabel, toggle: true, on: updates === true, data: 'chip-updates', onClick: () => {
+          updates = !(updates ?? true);
+          updatesChip?.set(updates);
+        } })
+      : null;
+    f.switches.append(...[shotChip.el, tray ? imagesChip.el : null, drawChip?.el ?? null, updatesChip?.el ?? null].filter((e): e is HTMLButtonElement => e !== null));
+    this.composerDraw = drawChip;
+    renderShot();
+    capP.then((c) => {
+      cap = c;
+      if (this.composer !== box_) return;
+      // The capture failed (or the page moved first): no screenshot to review.
+      if (!c && shots) {
+        shotChip.el.disabled = true;
+        shotChip.set(false);
+        shotChip.label(FIELD_TEXT.noScreenshot);
+        shotChip.el.setAttribute('aria-label', FIELD_TEXT.noScreenshot);
+      }
+    }, () => undefined);
+    const sentWith = [
+      safe(() => new URL(location.href).pathname) ?? '/',
+      ua.browser,
+      ua.os,
+      `${innerWidth}×${innerHeight}`,
+      errorsOn && countErrors(ctx.pageErrors()?.length ?? 0),
+    ].filter((s): s is string => typeof s === 'string' && s.length > 0);
+    const openMore = (): void => {
+      if (pop) {
+        closePop();
+        return;
+      }
+      pop = sentWithPopover({ anchor: f.more, layer: this.layer, items: sentWith, onClose: () => void (pop = null) });
+    };
+    // The screenshot review (Hide, Draw), Remove at the bottom, and Remove asks first.
+    const openReview = (): void => {
+      closePop();
+      if (!shots) return;
+      if (removed) {
+        // "Screenshot removed. Add it back": it's back, and that's said.
+        removed = false;
+        renderShot();
+        this.announce(SHOT_TEXT.addedBack);
+        return;
+      }
+      ctx.emit('screenshotReviewed');
+      pop = shotReview({
+        layer: this.layer,
+        anchor: box_,
+        thumb: cap ? thumbnail(cap, 308) : null,
+        onHide: () => this.hidePart(),
+        onDraw: this.drawBtn ? () => this.toggleDrawing() : null,
+        onRemove: () => askRemove(),
+        onClose: () => {
+          pop = null;
+          shotChip.el.focus({ preventScroll: true });
+        },
+      });
+    };
+    const askRemove = (): void => {
+      ctx.emit('screenshotRemoveAsked');
+      pop = removeConfirm({
+        layer: this.layer,
+        anchor: phone ? null : box_.getBoundingClientRect(),
+        onChoose: (c) => {
+          pop = null;
+          if (c === 'remove') {
+            removed = true;
+            ctx.emit('screenshotRemoved');
+            renderShot();
+            text.focus({ preventScroll: true });
+          } else {
+            ctx.emit('screenshotRemoveCancelled', { via: c === 'hide_part' ? 'hide_part' : 'keep' });
+            if (c === 'hide_part') this.hidePart();
+            else shotChip.el.focus({ preventScroll: true });
+          }
+        },
+      });
+    };
+    // Similar feedback: one line with its upvote, once there's a match (from 12 characters).
+    const similar = safe(() => createSimilar({ ctx, screen: () => this.screenName(), container: f.similarBox, onResize: () => place() }));
+    if (similar && similar.el.parentElement !== f.similarBox) f.similarBox.append(similar.el);
+    let asking: HTMLElement | null = null;
+    const onInput = (): void => {
+      similar?.input(text.value);
+      // The field grows with the text to 4 lines, then scrolls; the box stays on screen.
+      growField(text);
+      f.refresh();
+      err.hidden = true;
+      if (this.hintEl && !phone) this.hintEl.textContent = text.value.trim() ? FIELD_TEXT.hintTyping : FIELD_TEXT.hintField;
+      place();
+    };
+    text.addEventListener('input', () => safe(onInput));
+    // Send takes what's needed (the comment, the drop, the marks, the screenshot, the images)
+    // and the field closes at once. Nothing uploads for UNDO_MS (Undo sends nothing).
+    const submit = (): void => {
+      const comment = text.value.trim();
+      if (!comment || this.composer !== box_ || preparing() > 0) return;
+      ctx.emit('sendTapped');
+      const entries = ctx.pageErrors();
+      drop.sent = true;
+      // The marks as they sat on the page's viewport when the pin was dropped (they're kept at
+      // drawRef's scroll, in stage coordinates: the stage is barH below the window's top, the
+      // page's viewport pageTop below it; the same, so nothing moves).
+      const toOwn = this.barH - pageTop;
+      const all = this.drawModel.shifted(this.drawRef.x - drop.scroll0.x, this.drawRef.y - drop.scroll0.y + toOwn);
+      // A hide drawn while the page sat elsewhere may be over fixed content (a header, a shell's
+      // sidebar) that didn't move: it's burned where it was drawn on screen too, never only where
+      // the page's content went (privacy: a hide that misses leaks what it covered).
+      for (const m of this.drawModel.marks) {
+        if (m.tool !== 'hide') continue;
+        const a = m.points[0];
+        const b = m.points[m.points.length - 1];
+        const d = m.drawnAt ?? { x: 0, y: 0 };
+        if (!a || !b || (d.x === drop.scroll0.x - this.drawRef.x && d.y === drop.scroll0.y - this.drawRef.y)) continue;
+        all.addHide({ x: Math.min(a.x, b.x) - d.x, y: Math.min(a.y, b.y) - d.y + toOwn, w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) });
+      }
+      // The marks the drop's viewport shows (one drawn away from it would be clamped to its edge).
+      const marks = all.within(vw, vh);
+      // Each mark's region (a fixed header, the main panel), read now while the page is where it
+      // was dropped (scrolled since: the pin's region stands for them).
+      const now = this.pageScroll();
+      if (now.x === drop.scroll0.x && now.y === drop.scroll0.y) {
+        at.regions = safe(() => markRegions(marks, ctx.host, pageTop)) ?? [];
+      }
+      const images = tray?.images() ?? [];
+      const snap: SendSnap = {
+        comment,
+        p: own,
+        box: ownBox,
+        anchor,
+        pinnedTo,
+        capP,
+        removed,
+        gen,
+        marks,
+        at,
+        vw,
+        vh,
+        // The same name the pins and similar feedback ask for: setScreen's, else the path.
+        screenId: resume ? resume.snap.screenId : this.screenName(),
+        page: resume ? resume.snap.page : pageUrl(location.href, ctx.options.keepQuery),
+        window: resume ? resume.snap.window : { w: innerWidth, h: innerHeight, dpr: devicePixelRatio || 1 },
+        errors: entries ? capErrors(entries, Date.now()) : null,
+        ua,
+        images: images.map((i) => i.blob),
+        updates,
+        drew: this.drawModel.marks.length > 0,
+        text: text.value,
+      };
+      // The tray's thumbnails go with the held send (Undo brings them back): not revoked here.
+      tray?.clear(false);
+      this.hold(snap, { ...drop }, named, images, shots);
+    };
+    send.addEventListener('click', () => safe(submit));
+    // Esc with text asks first (Discard / Keep editing); an empty field just closes.
+    const ask = (): void => {
+      if (asking) return;
+      const discard = h('button', { type: 'button', class: 'pv-cremove', 'data-pintiv': 'discard' }, 'Discard');
+      const keep = h('button', { type: 'button', class: 'pv-ckeep', 'data-pintiv': 'keep-editing' }, 'Keep editing');
+      asking = h('div', { class: 'pv-fask', role: 'alertdialog', 'aria-label': 'Discard your comment?' }, h('span', {}, 'Discard your comment?'), discard, keep);
+      const stopAsking = (): void => {
+        asking?.remove();
+        asking = null;
+        place();
+        text.focus({ preventScroll: true });
+      };
+      discard.addEventListener('click', () => safe(() => this.closeComposer()));
+      keep.addEventListener('click', () => safe(stopAsking));
+      asking.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        e.preventDefault();
+        e.stopPropagation();
+        // A second Esc: discard, as the first one asked.
+        safe(() => this.closeComposer());
+      });
+      box_.insertBefore(asking, f.similarBox);
+      place();
+      keep.focus({ preventScroll: true });
+    };
+    // Safari sends the Enter that commits a composition after compositionend: skip that one too.
+    let composing = false;
+    text.addEventListener('compositionstart', () => void (composing = true));
+    text.addEventListener('compositionend', () => void setTimeout(() => (composing = false), 0));
+    text.addEventListener('keydown', (e) => {
+      if (isSendKey(e, composing)) {
+        e.preventDefault();
+        safe(submit);
+      }
+    });
+    // Esc anywhere in the field (the text, ⋯, Send, a switch, an image's ✕): an open ⋯ popover
+    // closes first (focus back on ⋯); else with text or images it asks first; else it bubbles to
+    // the session, which closes the field.
+    box_.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      safe(() => {
+        if (pop) {
+          e.preventDefault();
+          e.stopPropagation();
+          const wasMore = pop.el.dataset.pintiv === 'sent-with';
+          closePop();
+          if (wasMore) f.more.focus({ preventScroll: true });
+          return;
+        }
+        if (text.value.trim() || (tray?.count() ?? 0) > 0 || preparing() > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          ask();
+        }
+      });
+    });
+    const unwire = tray ? safe(() => wireDropAndPaste(box_, tray)) : null;
+    // On a phone the page stays undimmed behind the dock, and a tap outside the field while the
+    // keyboard is up only puts the keyboard away (the dock drops to the bottom, a tap on the field
+    // brings it back); a tap outside with the keyboard away closes the box. A drag on it scrolls the
+    // page under. The tap that dropped the pin had its click taken before the box opened.
+    const scrim = phone ? h('div', { class: 'pv-scrim', 'data-pintiv': 'composer-scrim' }) : null;
+    // Whether the field had the focus as the tap began (a press outside it may take the focus first).
+    let typing = false;
+    const focusedText = (): boolean => (box_.getRootNode() as Document | ShadowRoot).activeElement === text;
+    scrim?.addEventListener('pointerdown', () => void (typing = safe(focusedText) === true));
+    scrim?.addEventListener('click', () => safe(() => {
+      if (this.composer !== box_) return;
+      const was = typing || focusedText();
+      typing = false;
+      if (was) text.blur();
+      else this.closeComposer();
+    }));
+    if (scrim) this.layer.append(scrim);
+    this.layer.append(box_);
+    this.composer = box_;
+    const untrap = trapFocus(box_);
+    // On a phone the dock rides on the keyboard (dock.ts), and the pin is kept in view above it, with
+    // room added after the page's end while the field is open when the pin is at the very end.
+    let dock: KeyboardDock | null = null;
+    const spacer: PageSpacer | null = phone ? pageSpacer({ scroller: () => this.scroller }) : null;
+    this.composerCleanup = () => {
+      untrap();
+      closePop();
+      dock?.destroy();
+      dock = null;
+      spacer?.remove();
+      scrim?.remove();
+      similar?.destroy();
+      unwire?.();
+      // Left unsent (Esc, a new pin): the thumbnails' object URLs go.
+      tray?.destroy();
+      this.composerDraw = null;
+    };
+    const place = (): void => {
+      if (this.composer !== box_) return;
+      if (phone) {
+        dock?.place();
+        return;
+      }
+      const pt = this.dropPoint(drop);
+      const r = drop.el?.isConnected ? drop.el.getBoundingClientRect() : null;
+      positionComposer(box_, pt, r, this.barH);
+    };
+    this.placeComposer = place;
+    if (phone) {
+      // The pin is brought into view only once the drop's capture is taken: a scroll before it would
+      // throw the screenshot away (dropCapture drops one taken after the page moved).
+      let captured = false;
+      const settled = (): void => {
+        captured = true;
+        if (this.composer === box_) safe(() => dock?.keepPin());
+      };
+      capP.then(settled, settled);
+      dock = safe(() =>
+        keyboardDock({
+          el: box_,
+          pin: () => {
+            if (!captured || !drop.pinEl.isConnected) return null;
+            const r = drop.pinEl.getBoundingClientRect();
+            const o = (drop.outlineEl ?? drop.boxEl)?.getBoundingClientRect() ?? null;
+            return { pin: { top: r.top, bottom: r.bottom }, outline: o ? { top: o.top, bottom: o.bottom } : null };
+          },
+          barBottom: () => this.barH,
+          // Only ever after the drop's capture (pin() is null before it): the room never shows in it.
+          scrollBy: (dy, smooth) => this.scrollPinBy(spacer, dy, smooth),
+          // "Sent with it" (⋯) stays beside ⋯ as the dock moves with the keyboard.
+          onPlace: () => pop?.place?.(),
+        }),
+      );
+    }
+    // The edge markers count the box's pin while it's scrolled out of view (computers: a phone's
+    // box is a sheet that never leaves the screen, and its scrim covers the markers).
+    if (!phone) safe(() => this.pins?.setDraft(draftPin(anchor, own, vw, vh)));
+    if (resume) {
+      text.value = resume.snap.text;
+      if (resume.images.length) tray?.restore(resume.images);
+      safe(onInput);
+    }
+    f.refresh();
+    place();
+    text.focus({ preventScroll: true });
+    this.stage?.querySelector<HTMLElement>('.pv-follow')?.setAttribute('hidden', '');
+    if (this.hintEl && !phone) this.hintEl.textContent = text.value.trim() ? FIELD_TEXT.hintTyping : FIELD_TEXT.hintField;
+    ctx.emit('composerShown');
+    ctx.emit('commentFieldOpened');
+  }
+
+  /** The Hide part of the screenshot review: the drawing, on its Hide tool. */
+  private hidePart(): void {
+    this.drawModel.tool = 'hide';
+    if (!this.drawing) this.toggleDrawing();
+  }
+
+  /** Esc or a new pin: the comment is dropped and pin mode goes on. */
+  private closeComposer(): void {
+    this.composerCleanup?.();
+    this.composerCleanup = null;
+    this.composer?.remove();
+    this.composer = null;
+    this.placeComposer = null;
+    this.releaseDrop();
+    safe(() => this.pins?.setDraft(null));
+    for (const m of this.marks.splice(0)) m.remove();
+    if (this.hintEl) this.hintEl.textContent = this.hintText;
+    this.stage?.focus({ preventScroll: true });
+  }
+
+  /**
+   * The drop's viewport capture, at the drop's scroll: one at a time (each clones the whole page),
+   * and thrown away when the page scrolled before it was taken (the pin, the box and the marks are
+   * where the page was as the pin was dropped).
+   */
+  private dropCapture(at: DropAt): Promise<Capture | null> {
+    const { ctx } = this;
+    const run = async (): Promise<Capture | null> => {
+      if (this.ended) return null;
+      const scrolled = (): boolean => !sameScroll(at.layout, layoutFingerprint(document, ctx.host));
+      if (scrolled()) return null;
+      const cap = await captureViewport({ exclude: ctx.host, mask: ctx.options.mask, top: this.pageTop });
+      if (cap && (this.ended || scrolled())) {
+        freeCanvas(cap.canvas);
+        return null;
+      }
+      return cap;
+    };
+    const p = this.capChain.then(run, run).catch(() => null);
+    this.capChain = p;
+    return p;
+  }
+
+  /** The open drop is let go: its capture is freed unless a Send took it. */
+  private releaseDrop(): void {
+    const d = this.dropState;
+    this.dropState = null;
+    if (d && !d.sent) d.capP.then((c) => c && freeCanvas(c.canvas), () => undefined);
+  }
+
+  /**
+   * The field closes at once and the pin stays as yours (numbered here until the server's
+   * number is in); pin mode goes on, with Done in the bar. The send is held for UNDO_MS: it's
+   * kept in the outbox at once (a page unload doesn't lose it) but nothing is rendered or uploaded
+   * meanwhile, so Undo sends nothing (and takes it out again) and reopens the field. A second Send, a
+   * new pin, Done or leaving the page sends the held one at once.
+   */
+  private hold(s: SendSnap, drop: DropState, named: string | null, images: PreparedImage[], shots: boolean): void {
+    this.commitHeld();
+    const { ctx, stage } = this;
+    this.closeComposer();
+    safe(() => this.drawing?.close());
+    // The held send has its marks (s.marks): the page's drawing starts clean for the next pin, and
+    // a copy is kept for Undo.
+    const drawn = this.drawModel.shifted(0, 0);
+    const drawRef = { ...this.drawRef };
+    this.drawModel.clear();
+    if (stage) safe(() => drawOverlay(stage, this.drawModel));
+    const key = idempotencyKey();
+    const top = Math.max(0, ...this.pinList.map((p) => p.number), ...this.jobs.map((j) => j.pin.number));
+    const vw = s.vw || innerWidth || 1;
+    const vh = s.vh || innerHeight || 1;
+    const job: SendJob = {
+      key,
+      pin: {
+        id: `local:${key}`,
+        number: top + 1,
+        x: clamp(s.p.x / vw, 0, 1),
+        y: clamp(s.p.y / vh, 0, 1),
+        statusId: null,
+        type: null,
+        version: ctx.options.appVersion,
+        upvotes: 0,
+        replies: 0,
+        mine: true,
+        upvoted: false,
+        preview: Array.from(s.comment).slice(0, 140).join(''),
+        anchor: s.anchor,
+        createdAt: new Date().toISOString(),
+        teamReplies: 0,
+        viewport: null,
+        editedAt: null,
+        reactions: [],
+      },
+      state: 'sending',
+      refused: null,
+      serverId: null,
+      item: null,
+      fallback: null,
+      // The identity and the install as Send is clicked: a reset() later never changes whose it is.
+      headers: safe(() => ({ ...ctx.headers() })) ?? {},
+      epoch: outbox().epoch(),
+      offlineAtSend: browserOffline(),
+      at: (this.lastSendAt = Math.max(Date.now(), this.lastSendAt + 1)),
+    };
+    this.jobs.push(job);
+    safe(() => this.drawPins());
+    let decide: (go: boolean) => void = () => undefined;
+    const gate = new Promise<boolean>((r) => (decide = r));
+    const held: Held = { snap: s, job, drop, named, images, shots, timer: 0, decide, drawn, drawRef, scroller: this.scroller };
+    held.timer = window.setTimeout(() => safe(() => this.commitHeld()), UNDO_MS);
+    this.held = held;
+    // Prepared and kept in the outbox now (the outbox's unsent store covers the hold); sent on commit only.
+    this.go(this.runJob(job, s, gate));
+    this.showSent(named);
+    // Focus goes back to the pin (the field's own, now yours).
+    this.focusPin(job.pin.id);
+  }
+
+  /** Says `text` through the session's live region (screen readers). */
+  private announce(text: string): void {
+    const live = this.live;
+    if (!live) return;
+    live.textContent = '';
+    live.textContent = text;
+  }
+
+  /** Focus on a pin's badge (without its hover preview), else on the stage. */
+  private focusPin(id: string): void {
+    const b = this.pins?.badge(id);
+    if (b?.isConnected && !b.hidden) {
+      this.quietFocus = true;
+      try {
+        b.focus({ preventScroll: true });
+      } finally {
+        this.quietFocus = false;
+      }
+    } else this.stage?.focus({ preventScroll: true });
+  }
+
+  /**
+   * The held send goes: its job (kept since Send) renders and uploads. The page's drawing is the
+   * next pin's now (cleared at Send): never touched here.
+   */
+  private commitHeld(): void {
+    const held = this.held;
+    if (!held) return;
+    this.held = null;
+    clearTimeout(held.timer);
+    // The toast closing with the focus on it (Undo, ✕): the focus goes to the sent pin, not the page.
+    const hadFocus = !this.ended && this.toastHasFocus();
+    this.sentToast?.close();
+    this.sentToast = null;
+    const { ctx } = this;
+    const s = held.snap;
+    // The thumbnails' object URLs: the blobs go on in the send.
+    for (const i of held.images) safe(() => revokeImage(i));
+    ctx.emit('commentSent', {
+      charsBucket: charsBucket(Array.from(s.comment).length),
+      screenshot: !held.shots ? 'none' : s.removed ? 'removed' : 'kept',
+      imagesCount: s.images.length,
+      drew: s.drew,
+      updates: s.updates === true,
+    });
+    held.decide(true);
+    if (hadFocus) this.focusPin(held.job.pin.id);
+  }
+
+  /** Whether the focus is in the "Sent" toast. */
+  private toastHasFocus(): boolean {
+    const el = this.sentToast?.el;
+    if (!el?.isConnected) return false;
+    const root = el.getRootNode() as Document | ShadowRoot;
+    const a = root.activeElement;
+    return !!a && el.contains(a);
+  }
+
+  /**
+   * Undo: the held marks are the page's drawing again. Nothing drawn since: as they were, with
+   * their scroller and scroll; else they're put back before the new ones, moved to where the new
+   * ones are kept (their scroller may have changed meanwhile). Within the drawing's caps (MAX_MARKS
+   * marks, MAX_HIDES hidden areas): the held ones first.
+   */
+  private restoreMarks(held: Held): void {
+    const back = held.drawn.marks;
+    if (!back.length) return;
+    // The model's own list (marks is read-only to callers that draw; Undo puts its own back).
+    const list = this.drawModel.marks as DrawMark[];
+    let all: DrawMark[];
+    if (list.length === 0) {
+      this.scroller = held.scroller;
+      this.drawRef = { ...held.drawRef };
+      all = [...back];
+    } else {
+      // A held point p shows at p + held.drawRef - (its scroller's scroll now); kept at drawRef's.
+      const was = scrollOf(held.scroller);
+      const now = this.pageScroll();
+      const dx = held.drawRef.x - was.x - this.drawRef.x + now.x;
+      const dy = held.drawRef.y - was.y - this.drawRef.y + now.y;
+      all = [
+        ...back.map((m) => ({
+          ...m,
+          points: m.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+          ...(m.drawnAt ? { drawnAt: { x: m.drawnAt.x + dx, y: m.drawnAt.y + dy } } : dx || dy ? { drawnAt: { x: dx, y: dy } } : {}),
+        })),
+        ...list,
+      ];
+    }
+    let marks = 0;
+    let hides = 0;
+    const kept = all.filter((m) => (m.tool === 'hide' ? ++hides <= MAX_HIDES : ++marks <= MAX_MARKS));
+    list.splice(0, list.length, ...kept);
+    const stage = this.stage;
+    if (stage) safe(() => drawOverlay(stage, this.drawModel));
+  }
+
+  /** Undo: nothing was sent; the field reopens at its pin with the text and the images. */
+  private undo(): void {
+    const held = this.held;
+    if (!held || this.ended) return;
+    this.held = null;
+    clearTimeout(held.timer);
+    this.sentToast = null;
+    // Nothing is sent: its job takes it out of the outbox and lets its lease go.
+    held.decide(false);
+    this.jobs = this.jobs.filter((j) => j !== held.job);
+    safe(() => this.drawPins());
+    this.ctx.emit('commentUndone');
+    const stage = this.stage;
+    if (!stage) return;
+    // The held send's marks are the page's drawing again (with any drawn since).
+    safe(() => this.drawing?.close());
+    safe(() => this.restoreMarks(held));
+    // The pin and its element's outline again, where its element is now (the page may have moved).
+    const d = held.drop;
+    const p = this.dropPoint(d);
+    const pin = icon(PIN_MARK, 'pv-pin');
+    pin.style.left = `${p.x}px`;
+    pin.style.top = `${p.y - this.barH}px`;
+    stage.append(pin);
+    this.marks.push(pin);
+    let outline: HTMLElement | null = null;
+    if (d.el?.isConnected) {
+      outline = h('div', { class: 'pv-outline' });
+      stage.append(outline);
+      this.marks.push(outline);
+    }
+    this.showComposer(p, held.snap.box, d.el, { fx: d.fx, fy: d.fy, pinEl: pin, outlineEl: outline, boxEl: null }, held);
+    this.follow();
+    this.setHint(this.phone ? '' : FIELD_TEXT.hint);
+  }
+
+  /**
+   * "✓ Done" (a filled pill, the Draw button's size) takes ✕'s place, the dark toast says
+   * "Sent" with Undo and ✕ at the bottom centre while the send is held, and the hint says what's
+   * next. (It replaces the earlier top "Sent" note.)
+   */
+  private showSent(named: string | null = null): void {
+    const { phone } = this;
+    if (!this.sentAny) {
+      this.sentAny = true;
+      const done = h('button', { type: 'button', class: 'pv-done', 'data-pintiv': 'done' }, h('span', { class: 'pv-done-tick', 'aria-hidden': 'true' }, '✓'), SEND_TEXT.done);
+      done.addEventListener('click', () => this.turnOff('done'));
+      if (this.leaveBtn?.isConnected) this.leaveBtn.replaceWith(done);
+      this.leaveBtn = done;
+    }
+    clearTimeout(this.noteTimer);
+    this.sentToast?.close();
+    // The phone's first hint gives way to the toast.
+    if (this.toast?.classList.contains('pv-hinttoast')) this.toast.remove();
+    const offline = browserOffline();
+    this.sentToast = safe(() =>
+      sentToast({
+        layer: this.layer,
+        online: !offline,
+        onUndo: () => this.undo(),
+        // ✕: Undo is gone, so the held send goes now; focus back on that pin.
+        onDismiss: () => {
+          this.sentToast = null;
+          const id = this.held?.job.pin.id ?? null;
+          safe(() => this.commitHeld());
+          if (id) this.focusPin(id);
+          else this.stage?.focus({ preventScroll: true });
+        },
+      }),
+    );
+    this.sentNote = this.sentToast?.el ?? null;
+    if (this.live) {
+      this.live.textContent = '';
+      const on = named ? SEND_TEXT.noteOn(named) : null;
+      this.live.textContent = offline ? (on ? `${OFFLINE_TEXT.saved} ${on}` : OFFLINE_TEXT.saved) : on ? `${SEND_TEXT.note}: ${on}` : SEND_TEXT.note;
+    }
+    this.setHint(offline ? (phone ? SEND_TEXT.hintSavedPhone : SEND_TEXT.hintSaved) : phone ? SEND_TEXT.hintPhone : SEND_TEXT.hint);
+    // A phone's bar is narrow: the hint takes two lines while it shows, so all of it is read.
+    if (phone) {
+      this.hintEl?.classList.add('pv-hint2');
+      this.hintEl?.parentElement?.classList.add('pv-bar-sent');
+    }
+    this.pins?.schedule();
+    this.noteTimer = window.setTimeout(() => {
+      this.sentToast?.close();
+      this.sentToast = null;
+      this.sentNote = null;
+      this.hintEl?.classList.remove('pv-hint2');
+      this.hintEl?.parentElement?.classList.remove('pv-bar-sent');
+      this.setHint(phone ? '' : FIELD_TEXT.hint);
+      this.pins?.schedule();
+    }, SENT_NOTE_MS);
+  }
+
+  /** The bar's usual hint; shown now unless a comment box or thread has its own. */
+  private setHint(text: string): void {
+    this.hintText = text;
+    if (this.hintEl && !this.composer && !this.thread) this.hintEl.textContent = text;
+  }
+
+  /** Runs `fn` after the full renders and encodes before it: at most one at a time. */
+  private heavy<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
+    const p = this.heavyChain.then(fn, fn).catch(() => fallback);
+    this.heavyChain = p;
+    return p;
+  }
+
+  /**
+   * The render after Send, one per drop (the page is live, so each send's page is its own). It
+   * starts after a painted frame (the box has closed and the note shows), one render at a time.
+   */
+  private fullFor(gen: number): FullEntry | null {
+    if (this.ended) return null;
+    if (this.fullCache?.gen === gen) return this.fullCache;
+    this.dropFull();
+    const { ctx } = this;
+    const full = this.heavy(async (): Promise<FullCapture | null> => {
+      await paintedFrame();
+      if (this.ended) return null;
+      return captureFullPage({ exclude: ctx.host, mask: ctx.options.mask, top: this.pageTop });
+    }, null);
+    const entry: FullEntry = { gen, full, users: 0, dropped: false };
+    this.fullCache = entry;
+    return entry;
+  }
+
+  /** Lets the shared full render go (a new capture, the end): freed once no send uses it. */
+  private dropFull(): void {
+    clearTimeout(this.fullIdle);
+    const e = this.fullCache;
+    this.fullCache = null;
+    if (!e) return;
+    e.dropped = true;
+    if (e.users === 0) freeFull(e);
+  }
+
+  /** A send is done with the full render: freed when let go, else after FULL_IDLE_MS unused. */
+  private doneWithFull(e: FullEntry): void {
+    e.users = Math.max(0, e.users - 1);
+    if (e.users > 0) return;
+    if (e.dropped) {
+      freeFull(e);
+      return;
+    }
+    clearTimeout(this.fullIdle);
+    this.fullIdle = window.setTimeout(() => {
+      if (this.fullCache === e && e.users === 0) this.dropFull();
+    }, FULL_IDLE_MS);
+  }
+
+  /** The meta for a send, with the shot (or none). */
+  private metaFor(s: SendSnap, shot: (ShotMeta & { anchor: WebAnchor | null }) | null, marks: AnnotationMark[]): Record<string, unknown> {
+    const { ctx } = this;
+    return buildMeta({
+      comment: s.comment,
+      screenId: s.screenId,
+      sdkVersion: ctx.sdkVersion,
+      locale: navigator.language || 'en',
+      ua: s.ua,
+      page: s.page,
+      window: s.window,
+      pinnedTo: s.pinnedTo,
+      errors: s.errors,
+      appVersion: ctx.options.appVersion,
+      keepQuery: ctx.options.keepQuery,
+      marks: shot ? marks : [],
+      shot,
+      updates: s.updates,
+    });
+  }
+
+  /**
+   * The background part of a Send. At Send (the hold): the viewport version, kept in the outbox at
+   * once under this page's lease, so leaving the page covers it. Then `go` (the hold's outcome):
+   * undone, it's taken out of the outbox and nothing is sent; else the full page when it
+   * renders: under a NEW key, the viewport version removed first, and only while this page still
+   * holds the viewport version's lease (else another tab or page is sending that one). Any hide
+   * stroke: no full page, the viewport version with the hides burned in. Then the send, with the
+   * headers taken as Send was clicked (in memory only: what's kept is whose it is, never the
+   * token). reset() meanwhile: nothing more is kept or sent.
+   */
+  private async runJob(job: SendJob, s: SendSnap, go: Promise<boolean> = Promise.resolve(true)): Promise<void> {
+    const { ctx } = this;
+    const ob = outbox();
+    const max = ctx.config.maxUploadBytes;
+    // This page sends it: no other tab's page load may meanwhile.
+    ob.lease(job.key);
+    let cap: Capture | null = null;
+    let hides: ReturnType<DrawingModel['hideRects']> = [];
+    let drawn: AnnotationMark[] = [];
+    let viewShot: (ShotMeta & { anchor: WebAnchor | null }) | null = null;
+    let item: OutboxItem | null = null;
+    const imgs = s.images.slice(0, 3);
+    let stale = false;
+    // Undone while it was being prepared: it's never kept (a page gone before the drop would leave it).
+    let undone = false;
+    go.then((v) => void (undone = !v), () => undefined);
+    // Held for Undo until then: no other page sends it meanwhile, whatever the leases.
+    const heldUntil = Date.now() + UNDO_MS + HOLD_MARGIN_MS;
+    try {
+      const scope = {
+        projectKey: ctx.options.projectKey,
+        apiBase: ctx.apiBase,
+        installId: job.headers['X-Install-Id'] ?? '',
+        who: await whoOf(ctx.options.projectKey, job.headers),
+      };
+      // The drop's viewport capture (taken as the pin was dropped), unless the screenshot was removed.
+      cap = s.removed ? null : await s.capP.catch(() => null);
+      hides = cap ? s.marks.hideRects(cap.scale, cap.scale) : [];
+      drawn = cap ? fitBesideBox(s.marks.encode(cap.viewportW, cap.viewportH), s.box !== null) : [];
+      // Hidden areas are burned into a copy of the screenshot's pixels before it's encoded (never
+      // sent as marks); a copy that can't be made sends no screenshot at all.
+      let jpeg: Blob | null = null;
+      if (cap && hides.length) {
+        const burned = burnedCopy(cap.canvas, hides);
+        jpeg = burned ? await toJpeg(burned, max).catch(() => null) : null;
+        if (burned && burned !== cap.canvas) freeCanvas(burned);
+      } else if (cap) {
+        jpeg = await toJpeg(cap.canvas, max).catch(() => null);
+      }
+      viewShot = cap && jpeg
+        ? {
+            pin: { x: s.p.x / cap.viewportW, y: s.p.y / cap.viewportH },
+            box: s.box ? ([[s.box[0].x / cap.viewportW, s.box[0].y / cap.viewportH], [s.box[1].x / cap.viewportW, s.box[1].y / cap.viewportH]] as [[number, number], [number, number]]) : null,
+            anchor: s.anchor,
+            width: cap.width,
+            height: cap.height,
+            scale: cap.scale,
+          }
+        : null;
+      const viewMeta = this.metaFor(s, viewShot, drawn);
+      const viewBlob = viewShot ? jpeg : null;
+      // The images go with every version of the send (the same parts, in order, on a retry).
+      const built: OutboxItem = { ...scope, key: job.key, created: job.at, meta: viewMeta, blob: viewBlob, ...(imgs.length ? { images: imgs } : {}), size: itemSize(viewMeta, viewBlob, imgs), attempts: 0, heldUntil };
+      if (ob.stale(job.key, job.epoch)) stale = true;
+      else if (!undone) {
+        await ob.keep(built, job.epoch);
+        item = built;
+        job.item = built;
+      }
+    } catch {
+      // what could be built is kept (else nothing)
+    }
+    // Nothing is rendered or sent until the hold ends.
+    const sent = await go.catch(() => true);
+    if (!sent) {
+      // Undone: never sent. The drop's capture stays the reopened field's (it frees it).
+      if (item) await ob.drop(item.key);
+      ob.release(job.key);
+      job.item = null;
+      return;
+    }
+    // Removed in the field: the drop's capture was never used; its pixels go now (once: a sent drop is never released).
+    if (s.removed) s.capP.then((c) => c && freeCanvas(c.canvas), () => undefined);
+    if (stale) {
+      if (cap) freeCanvas(cap.canvas);
+      ob.release(job.key);
+      return this.cancelled(job);
+    }
+    // Committed: kept again without the hold's mark (while it's still ahead: else it may be sent and gone).
+    if (item && (item.heldUntil ?? 0) > Date.now()) {
+      const free: OutboxItem = { ...item };
+      delete free.heldUntil;
+      item = free;
+      job.item = free;
+      await ob.keep(free, job.epoch);
+    }
+    // Any hide stroke: the drop's viewport screenshot with the hides burned in, never the full page.
+    const entry = item && cap && viewShot && !hides.length ? this.fullFor(s.gen) : null;
+    if (entry) entry.users++;
+    try {
+      const f = entry ? await entry.full : null;
+      if (item && cap && viewShot && entry && f && f.mode !== 'viewport' && !ob.stale(job.key, job.epoch)) {
+        const out = await this.heavy(() => fullShot(f, cap, { p: s.p, box: s.box, drawn, hides, at: s.at }, max), null);
+        if (out && !ob.stale(job.key, job.epoch)) {
+          // The viewport version is still this page's to send (not taken by another tab or page)?
+          if (!(await ob.reclaim(job.key))) {
+            this.leaveToOther(job);
+            return;
+          }
+          const meta = this.metaFor(s, { ...out.shot, anchor: s.anchor }, out.marks);
+          const next: OutboxItem = { ...item, key: idempotencyKey(), meta, blob: out.blob, size: itemSize(meta, out.blob, imgs) };
+          ob.lease(next.key);
+          await ob.replace(job.key, next, job.epoch);
+          ob.release(job.key);
+          job.fallback = item;
+          job.item = next;
+        }
+      }
+    } catch {
+      // what could be built goes (the viewport version, kept above), else nothing
+    } finally {
+      if (entry) this.doneWithFull(entry);
+      // The drop's capture was this send's alone: its pixels go now (what's kept is the JPEG).
+      if (cap) freeCanvas(cap.canvas);
+    }
+    await this.deliver(job);
+  }
+
+  /**
+   * Sends a job's item; the failed-sends notice when it doesn't go. The first send right after
+   * Send: with the headers taken as Send was clicked. Retry (`kept`): as a kept item goes again
+   * (keptHeaders: the current Authorization when it's still the same user; someone else's waits,
+   * failed, for Retry), on which a 401 isn't a refusal.
+   */
+  private async deliver(job: SendJob, kept = false): Promise<void> {
+    const { ctx } = this;
+    const ob = outbox();
+    job.state = 'sending';
+    job.refused = null;
+    this.restyle();
+    let item = job.item;
+    let headers: Record<string, string> | null = job.headers;
+    if (kept && item) {
+      const current = safe(() => ({ ...ctx.headers() })) ?? {};
+      headers = keptHeaders(item, current, await whoOf(ctx.options.projectKey, current));
+    }
+    if (!headers) {
+      // Not this identity's: it waits (kept) for its own.
+      ob.release(item?.key ?? job.key);
+      ob.release(job.key);
+      job.state = 'failed';
+      if (this.ended) return;
+      this.restyle();
+      this.renderNotice();
+      return;
+    }
+    let r: DeliverResult;
+    if (item && browserOffline()) {
+      // The browser says it's offline: nothing is tried now (no answer would come); it's saved.
+      ob.release(item.key);
+      r = ob.stale(item.key, job.epoch) ? { ok: false, status: 0, id: null, code: null, leased: true, cancelled: true } : { ok: false, status: 0, id: null, code: null, leased: true };
+    } else r = item ? await ob.deliver(item, headers, job.epoch, kept) : { ok: false, status: 400, id: null, code: null, leased: true };
+    // The full page refused for its size or its meta: the viewport version, under a new key. Not
+    // when it was the person's images that were refused (the viewport version carries them too).
+    if (item && !r.ok && !r.cancelled && r.leased && (r.status === 413 || r.status === 400) && !(r.code && IMAGE_CODES.has(r.code)) && job.fallback) {
+      item = { ...job.fallback, key: idempotencyKey() };
+      job.fallback = null;
+      job.item = item;
+      if (ob.stale(item.key, job.epoch)) {
+        r = { ...r, cancelled: true };
+      } else {
+        ob.lease(item.key);
+        await ob.keep(item, job.epoch);
+        r = await ob.deliver(item, headers, job.epoch, kept);
+      }
+    }
+    ob.release(job.key);
+    if (r.cancelled) {
+      this.cancelled(job);
+      return;
+    }
+    if (!r.leased) {
+      // Another tab or page is sending it with the same key: theirs to send.
+      this.leaveToOther(job);
+      return;
+    }
+    if (r.ok) {
+      job.state = 'sent';
+      // Null when the server had it already (sent by another page): the pins list brings it.
+      job.serverId = r.id;
+      ctx.emit('submitted');
+    } else if (item && offlineResult(r)) {
+      // No connection (no answer, or 408/429/5xx once the retries are spent): saved, and
+      // sent by the outbox once the browser is back online. Never the warning or Retry.
+      const saved = await ob.markSaved(item, job.epoch);
+      if (!saved) {
+        // reset() meanwhile, or it's gone (another page sent it, or it was discarded).
+        if (ob.stale(item.key, job.epoch)) this.cancelled(job);
+        else this.goneElsewhere(job);
+        return;
+      }
+      job.item = saved;
+      job.state = 'saved';
+      // The Saved pill: "Saved. Sends when you're back online." (the Send toast said so already
+      // when offline then).
+      if (!job.offlineAtSend) {
+        safe(() => showPill('saved', 0, ctx.root));
+        this.announce(OFFLINE_TEXT.saved);
+      }
+    } else {
+      job.state = 'failed';
+      job.refused = refusal(r.status, kept) ? refusedReason(r.status, r.code, (item?.images?.length ?? 0) > 0) : null;
+      ctx.emit('submitFailed');
+    }
+    if (this.ended) return;
+    this.restyle();
+    this.renderNotice();
+    // The server's number: the pins again, and the sent one swaps in.
+    if (job.state === 'sent') this.go(this.loadPins());
+  }
+
+  /** This page's saved sends that are no longer kept (another tab sent or dropped them): their pins follow. */
+  private async recheckSaved(): Promise<void> {
+    const ob = outbox();
+    for (const job of this.jobs.filter((j) => j.state === 'saved')) {
+      const key = job.item?.key ?? job.key;
+      if (ob.leasedElsewhere(key)) {
+        // Another tab is sending it now: look again once it's done (its hint may not change again).
+        if (!this.ended && !this.recheckTimer) this.recheckTimer = window.setTimeout(() => {
+          this.recheckTimer = 0;
+          this.go(this.recheckSaved());
+        }, OTHER_POLL_MS);
+        continue;
+      }
+      if (await ob.has(key)) continue;
+      if (job.state === 'saved' && this.jobs.includes(job)) this.goneElsewhere(job);
+    }
+  }
+
+  /** A send that's no longer kept (sent by another page, or discarded): its local pin goes; the pins list brings the server's. */
+  private goneElsewhere(job: SendJob): void {
+    this.jobs = this.jobs.filter((j) => j !== job);
+    if (this.ended) return;
+    safe(() => this.drawPins());
+    this.renderNotice();
+    this.go(this.loadPins());
+  }
+
+  /**
+   * The outbox sent or dropped a saved send of this page's (the `online` event, the tab
+   * coming back, My feedback's Discard): its pin follows. Sends this page is making itself are
+   * its own deliver()'s.
+   */
+  private onOutbox(c: OutboxChange): void {
+    const job = this.jobs.find((j) => j.state === 'saved' && (j.item?.key === c.key || j.key === c.key));
+    if (!job || c.kind === 'saved') return;
+    if (c.kind === 'sent') {
+      job.state = 'sent';
+      job.serverId = c.id;
+      if (this.ended) return;
+      this.restyle();
+      this.renderNotice();
+      this.go(this.loadPins());
+      return;
+    }
+    if (c.why === 'refused') {
+      // Refused when it went again: the notice (no Retry), as a refusal at Send.
+      job.state = 'failed';
+      job.refused = refusedReason(c.status ?? 400, c.code ?? null, (job.item?.images?.length ?? 0) > 0);
+      job.item = null;
+      if (this.ended) return;
+      this.restyle();
+      this.renderNotice();
+      return;
+    }
+    // Discarded, past 7 days, over the limit, or a reset elsewhere: never sent; its pin goes.
+    this.jobs = this.jobs.filter((j) => j !== job);
+    if (this.ended) return;
+    safe(() => this.drawPins());
+    this.renderNotice();
+  }
+
+  /** reset() ran: the send is gone, and so is its pin. */
+  private cancelled(job: SendJob): void {
+    this.jobs = this.jobs.filter((j) => j !== job);
+    if (this.ended) return;
+    safe(() => this.drawPins());
+    this.renderNotice();
+  }
+
+  /**
+   * Another tab or page holds the send's lease: it's theirs to send. This page looks again every
+   * OTHER_POLL_MS: once it's no longer kept, it went (the pins list brings the server's copy); kept
+   * and no longer leased, the other one couldn't send it (saved here, for the outbox).
+   */
+  private leaveToOther(job: SendJob): void {
+    const ob = outbox();
+    job.state = 'sending';
+    job.refused = null;
+    const key = job.item?.key ?? job.key;
+    const look = async (): Promise<void> => {
+      if (!this.jobs.includes(job) || job.state !== 'sending') return;
+      if (ob.stale(key, job.epoch)) {
+        this.cancelled(job);
+        return;
+      }
+      if (ob.leasedElsewhere(key)) {
+        if (!this.ended) setTimeout(() => this.go(look()), OTHER_POLL_MS);
+        return;
+      }
+      const kept = (await ob.list()).find((i) => i.key === key);
+      if (kept) {
+        // Still kept and nobody's sending it: the other one couldn't (no connection, so
+        // it waits as saved, for the outbox to send when the browser is back online).
+        const saved = await ob.markSaved(kept, job.epoch);
+        if (saved) {
+          job.item = saved;
+          job.state = 'saved';
+        } else {
+          job.state = 'failed';
+          this.ctx.emit('submitFailed');
+        }
+      } else {
+        this.jobs = this.jobs.filter((j) => j !== job);
+        this.ctx.emit('submitted');
+      }
+      if (this.ended) return;
+      this.restyle();
+      this.renderNotice();
+      if (job.state === 'sending') this.go(this.loadPins());
+    };
+    if (!this.ended) {
+      this.restyle();
+      this.renderNotice();
+    }
+    setTimeout(() => this.go(look()), OTHER_POLL_MS);
+  }
+
+  private restyle(): void {
+    safe(() => this.pins?.restyle());
+    const c = this.preview.shown;
+    if (c?.pinId.startsWith('local:')) {
+      // A local pin's card says how its send is going.
+      const pin = this.jobs.map((j) => j.pin).find((p) => p.id === c.pinId);
+      this.closeCard();
+      if (pin && c.badge.isConnected) this.showCard(pin, c.badge);
+    }
+  }
+
+  /** The notice under the bar, for the sends that didn't go: Retry (unless refused) and Discard. */
+  private renderNotice(): void {
+    const failed = this.jobs.filter((j) => j.state === 'failed');
+    if (!failed.length) {
+      this.noticeEl?.remove();
+      this.noticeEl = null;
+      return;
+    }
+    const latest = failed[failed.length - 1];
+    const msg = latest?.refused ? SEND_TEXT.refused(latest.refused) : SEND_TEXT.failed;
+    const more = failed.length > 1 ? ` ${failed.length} waiting.` : '';
+    const canRetry = failed.some((j) => !j.refused);
+    const retry = canRetry ? h('button', { type: 'button', class: 'pv-nbtn', 'data-pintiv': 'notice-retry' }, SEND_TEXT.retry) : null;
+    const discard = h('button', { type: 'button', class: 'pv-nbtn', 'data-pintiv': 'notice-discard' }, SEND_TEXT.discard);
+    retry?.addEventListener('click', () => this.retryFailed());
+    discard.addEventListener('click', () => this.discardFailed());
+    const el = this.noticeEl ?? h('div', { class: 'pv-notice', role: 'alert', 'data-pintiv': 'send-notice' });
+    el.replaceChildren(...[h('span', { class: 'pv-ntext' }, msg + more), retry, discard].filter((e): e is HTMLElement => e !== null));
+    el.style.top = `${this.barH + 8}px`;
+    if (!el.isConnected) this.layer.append(el);
+    this.noticeEl = el;
+  }
+
+  private retryFailed(): void {
+    const ob = outbox();
+    for (const job of this.jobs.filter((j) => j.state === 'failed' && !j.refused)) {
+      this.ctx.emit('submitRetried');
+      const item = job.item;
+      // Another tab or page is sending it now: theirs to send (this page looks again later).
+      if (item && !ob.lease(item.key)) {
+        this.leaveToOther(job);
+        continue;
+      }
+      job.state = 'sending';
+      this.go(
+        (async () => {
+          if (item) await ob.keep(item, job.epoch);
+          await this.deliver(job, true);
+        })(),
+      );
+    }
+    this.restyle();
+    this.renderNotice();
+    this.stage?.focus({ preventScroll: true });
+  }
+
+  private discardFailed(): void {
+    const ob = outbox();
+    const failed = this.jobs.filter((j) => j.state === 'failed');
+    for (const job of failed) {
+      this.ctx.emit('submitDiscarded');
+      if (job.item) this.go(ob.drop(job.item.key));
+    }
+    this.jobs = this.jobs.filter((j) => j.state !== 'failed');
+    safe(() => this.drawPins());
+    this.renderNotice();
+    this.stage?.focus({ preventScroll: true });
+  }
+}
+
+/** Your own pins only, no filters (Pins off). */
+function mineQuery(screen: string): PinQuery {
+  return { screen, scope: 'mine', versions: [], since: null, statuses: [], types: [] };
+}
+
+/**
+ * Waits for a painted frame (the next animation frame, then a task after it), or FRAME_WAIT_MS at
+ * most: a hidden tab may never run animation frames.
+ */
+export function paintedFrame(maxMs = FRAME_WAIT_MS): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const go = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      setTimeout(resolve, 0);
+    };
+    const timer = setTimeout(go, maxMs);
+    try {
+      requestAnimationFrame(go);
+    } catch {
+      go();
+    }
+  });
+}
+
+/** Lets a canvas's pixels go (WebKit's canvas memory is per page, shared with the site's own). */
+function freeCanvas(c: HTMLCanvasElement): void {
+  try {
+    c.width = 0;
+    c.height = 0;
+  } catch {
+    // already gone
+  }
+}
+
+/** Frees a full-page render's canvas once it has rendered (or failed). */
+function freeFull(e: { full: Promise<FullCapture | null> }): void {
+  e.full.then((f) => f && freeCanvas(f.canvas), () => undefined);
+}
+
+function safe<T>(fn: () => T): T | null {
+  try {
+    return fn();
+  } catch {
+    return null;
+  }
+}
+
+const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
+
+const roleForPeople = (el: Element): string =>
+  el.closest('button,[role=button]') ? 'button' : el.closest('a[href]') ? 'link' : el.closest('input,textarea,select') ? 'field' : '';
+
+/**
+ * For pintiv's own UI only (never sent): 'the Export CSV button', from the element's own label; null
+ * when it has none (or it's masked).
+ */
+export function nameForPeople(el: Element): string | null {
+  const t = (el.getAttribute('aria-label') ?? (el instanceof HTMLInputElement ? '' : el.textContent) ?? '').replace(/\s+/g, ' ').trim();
+  const name = t.length > 0 && t.length <= 40 && !el.closest('[data-pintiv-mask]') ? t : '';
+  if (!name) return null;
+  const role = roleForPeople(el);
+  return `the ${name}${role ? ` ${role}` : ''}`;
+}
+
+/** A scroller's scroll now (null or gone: the window's). */
+function scrollOf(el: Element | null): Point {
+  if (el && el.isConnected) return { x: el.scrollLeft, y: el.scrollTop };
+  return { x: scrollX, y: scrollY };
+}
+
+/** The same scroll (the window's and the main scroller's), within half a pixel. */
+export function sameScroll(a: LayoutFingerprint, b: LayoutFingerprint): boolean {
+  const near = (x: number, y: number): boolean => Math.abs(x - y) < 0.5;
+  if (!near(a.scrollX, b.scrollX) || !near(a.scrollY, b.scrollY)) return false;
+  if (!a.main || !b.main) return !a.main && !b.main;
+  return near(a.main.top, b.main.top) && near(a.main.left, b.main.left);
+}
+
+/** The region under each drawn mark's end (an arrow's head, else its first point), on screen only; at most MAX_MARK_REGIONS. */
+function markRegions(marks: DrawingModel, host: Element, pageTop = 0): { x: number; y: number; flags: NonNullable<DropAt['flags']> }[] {
+  const out: { x: number; y: number; flags: NonNullable<DropAt['flags']> }[] = [];
+  for (const m of marks.marks) {
+    if (m.tool === 'hide' || out.length >= MAX_MARK_REGIONS) continue;
+    const k = m.tool === 'arrow' ? m.points[m.points.length - 1] : m.points[0];
+    // Marks are on the page's viewport (below the bar); the live page is hit-tested where they show.
+    if (!k || k.x < 0 || k.y < 0 || k.x > innerWidth || k.y > innerHeight - pageTop) continue;
+    const flags = dropRegionAt(document, host, k.x, k.y + pageTop);
+    if (flags) out.push({ x: k.x, y: k.y, flags });
+  }
+  return out;
+}
+const MAX_MARK_REGIONS = 64;
+
+/**
+ * An anchor as the page lays out without pintiv. Its offset is within its element and its
+ * scroll offset is the page's own (pin mode moved the page and its scroll by the same amount); the
+ * document's length less what pin mode added (pageTop).
+ */
+export function pageAnchor(a: WebAnchor | null, pageTop: number): WebAnchor | null {
+  if (!a?.scroll || a.scroll.container !== 'html' || !(pageTop > 0)) return a;
+  const h = a.scroll.contentSize.h;
+  return { ...a, scroll: { ...a.scroll, contentSize: { ...a.scroll.contentSize, h: Math.max(0.01, Math.round((h - pageTop) * 100) / 100) } } };
+}
+
+/** The open comment box's pin for the pins layer (for its edge markers): never drawn as a badge. */
+function draftPin(anchor: WebAnchor | null, p: Point, vw: number, vh: number): Pin {
+  return {
+    id: DRAFT_ID,
+    number: 0,
+    x: clamp(p.x / (vw || 1), 0, 1),
+    y: clamp(p.y / (vh || 1), 0, 1),
+    statusId: null,
+    type: null,
+    version: null,
+    upvotes: 0,
+    replies: 0,
+    mine: true,
+    upvoted: false,
+    preview: '',
+    anchor,
+    createdAt: '',
+    teamReplies: 0,
+    viewport: null,
+    editedAt: null,
+    reactions: [],
+  };
+}
+
+const countErrors = (n: number): string => (n === 1 ? '1 page error' : `${n} page errors`);
+
+function placeBox(box: HTMLElement, a: Point, b: Point): void {
+  Object.assign(box.style, {
+    left: `${Math.min(a.x, b.x)}px`,
+    top: `${Math.min(a.y, b.y)}px`,
+    width: `${Math.abs(b.x - a.x)}px`,
+    height: `${Math.abs(b.y - a.y)}px`,
+  });
+}
+
+/** The most frames looked through under a drop. */
+const MAX_FRAMES = 20;
+
+/**
+ * The page's element at a viewport point, skipping pintiv's own layer. Frames take no pointer
+ * in pin mode (PAGE_CSS), so hit-testing passes through them: a frame under the point, inside the
+ * element hit, is the element.
+ */
+export function elementAt(x: number, y: number, host: Element): Element | null {
+  const all = safe(() => document.elementsFromPoint(x, y)) ?? [];
+  const hits = all.filter((e) => e !== host && !host.contains(e));
+  const hit = hits.find((e) => e !== document.documentElement && e !== document.body) ?? hits[0] ?? null;
+  const frame = safe(() => {
+    const frames = Array.from((hit ?? document).querySelectorAll('iframe,frame,embed,object')).slice(0, MAX_FRAMES);
+    return frames.find((f) => {
+      const r = f.getBoundingClientRect();
+      return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom && r.width > 0 && r.height > 0;
+    });
+  });
+  return frame ?? hit;
+}
+
+/**
+ * A thread beside its pin: to the right of the pin, its top a little above it; to the left
+ * when there's no room on the right; kept on screen. `p` is in stage coordinates (barH lower).
+ */
+function positionBeside(box: HTMLElement, p: Point, barH: number): void {
+  const w = box.offsetWidth || 380;
+  const ht = box.offsetHeight || 320;
+  const py = p.y + barH;
+  let left = p.x + 26;
+  if (left + w > innerWidth - 8) left = p.x - 26 - w;
+  box.style.left = `${clamp(left, 8, Math.max(8, innerWidth - w - 8))}px`;
+  box.style.top = `${clamp(py - 24, barH + 8, Math.max(barH + 8, innerHeight - ht - 8))}px`;
+}
+
+/**
+ * pinHere()/pointOut(): the tint and border grow as a circle out of `from`'s centre (else the
+ * stage's) until they frame the viewport, about 300 ms, decelerating; with reduced motion, a fade.
+ */
+function spread(els: HTMLElement[], from: ViewRect | null, w: number, h: number): void {
+  const { x, y, r } = spreadCircle(from, { w, h });
+  for (const el of els) {
+    if (typeof el.animate !== 'function') continue;
+    if (reducedMotion()) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: 'ease-out' });
+    else
+      el.animate([{ clipPath: `circle(0px at ${x}px ${y}px)` }, { clipPath: `circle(${r}px at ${x}px ${y}px)` }], {
+        duration: SPREAD_MS,
+        easing: SPREAD_EASING,
+      });
+  }
+}
+
+/** A box in the middle of the window (a thread opened from My feedback, or an off-screen pin). */
+function centerBox(box: HTMLElement): void {
+  const w = box.offsetWidth || 360;
+  const ht = box.offsetHeight || 240;
+  box.style.left = `${Math.max(8, Math.round((innerWidth - w) / 2))}px`;
+  box.style.top = `${Math.max(8, Math.round((innerHeight - ht) / 2))}px`;
+}
+
+function thumbnail(cap: Capture, width = 104): HTMLCanvasElement {
+  const c = h('canvas', { class: 'pv-thumb', 'aria-hidden': 'true' });
+  c.width = width;
+  // The screenshot review shows it whole, at its own shape; the small one is cropped.
+  c.height = width > 104 ? Math.max(1, Math.round((width * cap.canvas.height) / Math.max(1, cap.canvas.width))) : 68;
+  const g = c.getContext('2d');
+  if (g) {
+    const s = Math.max(c.width / cap.canvas.width, c.height / cap.canvas.height);
+    const w = cap.canvas.width * s;
+    const hh = cap.canvas.height * s;
+    g.drawImage(cap.canvas, (c.width - w) / 2, (c.height - hh) / 2, w, hh);
+  }
+  return c;
+}
+
+/**
+ * Beside the pin, attached to its element: below the element (aligned with the pin), else above
+ * it, else beside the pin; flipped and clamped to stay on screen. `p` and `el` are viewport CSS px
+ * (the live page's). While the pin is scrolled out of view the box goes with it (not clamped
+ * to the screen), so it never covers the page away from its pin.
+ */
+export function positionComposer(box: HTMLElement, p: Point, el: { top: number; bottom: number } | null, barH: number): void {
+  const w = box.offsetWidth || 340;
+  const ht = box.offsetHeight || 200;
+  const top0 = barH + 8;
+  const maxTop = Math.max(top0, innerHeight - ht - 8);
+  const px = p.x;
+  const py = p.y;
+  const below = (el ? el.bottom : py) + 12;
+  const above = (el ? el.top : py) - 12 - ht;
+  let top: number;
+  let left = px + 40 - w;
+  const away = py < barH || py > innerHeight;
+  // Away: with the pin itself (an element's far edge could be screens away).
+  if (away) top = py + 12;
+  else if (below + ht <= innerHeight - 8) top = below;
+  else if (above >= top0) top = above;
+  else {
+    // No room above or below: beside the pin, right of it unless that's off screen.
+    top = py - 24;
+    left = px + 22 + w > innerWidth - 8 ? px - 22 - w : px + 22;
+  }
+  if (left < 8 && px + 22 + w <= innerWidth - 8) left = Math.max(8, px - 40);
+  box.style.left = `${clamp(left, 8, Math.max(8, innerWidth - w - 8))}px`;
+  box.style.top = `${away ? Math.round(top) : clamp(top, top0, maxTop)}px`;
+}
