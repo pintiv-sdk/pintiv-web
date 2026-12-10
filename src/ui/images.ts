@@ -4,8 +4,10 @@
 // original (EXIF and its GPS position, XMP, ICC, comments) is dropped before anything is sent.
 // Decoding and encoding are async (createImageBitmap, convertToBlob/toBlob), one image at a time,
 // and every bitmap and canvas is released after use. Nothing here throws or logs: a failure is a
-// note ("Couldn't add that image.") and the image is left out.
+// note ("Couldn't add that image.") and the image is left out. pintiv's own error in a handler goes
+// to diagnostics.ts (never the page).
 import type { Icon } from '../shared/svg.ts';
+import { fail } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 
 /** At most this many images on one comment or reply (the API takes up to 3 image parts). */
@@ -328,8 +330,9 @@ export function imageTray(o: ImageTrayOptions): ImageTray {
   const safe = (f: () => void): void => {
     try {
       f();
-    } catch {
-      // The host's handler failed; the tray goes on.
+    } catch (err) {
+      // pintiv's own error (the tray's or its owner's): to diagnostics, never the page.
+      fail('sheet', err);
     }
   };
   const changed = (): void => safe(() => o.onChange(items.length));
@@ -420,8 +423,9 @@ export function imageTray(o: ImageTrayOptions): ImageTray {
         changed();
         render();
       }
-    } catch {
-      // Dropped: the tray shows what it holds.
+    } catch (err) {
+      // pintiv's own error (a failed image is a note above, not this): to diagnostics.
+      fail('sheet', err);
     }
   }
 
@@ -493,7 +497,8 @@ export function wireDropAndPaste(target: HTMLElement, tray: ImageTray, blocked?:
   const isBlocked = (): boolean => {
     try {
       return blocked?.() === true;
-    } catch {
+    } catch (err) {
+      fail('sheet', err);
       return false;
     }
   };
@@ -506,8 +511,9 @@ export function wireDropAndPaste(target: HTMLElement, tray: ImageTray, blocked?:
       if (!files.length) return;
       e.preventDefault();
       if (!isBlocked()) void tray.add(files, 'paste');
-    } catch {
-      // The paste goes on as the browser does it.
+    } catch (err) {
+      // The paste goes on as the browser does it; pintiv's error goes to diagnostics.
+      fail('sheet', err);
     }
   };
   const over = (on: boolean): void => {
@@ -519,15 +525,16 @@ export function wireDropAndPaste(target: HTMLElement, tray: ImageTray, blocked?:
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
       over(true);
-    } catch {
+    } catch (err) {
       // Not a drop target this time.
+      fail('sheet', err);
     }
   };
   const onDragLeave = (): void => {
     try {
       over(false);
-    } catch {
-      // Nothing to undo.
+    } catch (err) {
+      fail('sheet', err);
     }
   };
   const onDrop = (e: DragEvent): void => {
@@ -538,8 +545,8 @@ export function wireDropAndPaste(target: HTMLElement, tray: ImageTray, blocked?:
       e.preventDefault();
       const files = imageFiles(e.dataTransfer?.files);
       if (files.length && !isBlocked()) void tray.add(files, 'drop');
-    } catch {
-      // Dropped.
+    } catch (err) {
+      fail('sheet', err);
     }
   };
   target.addEventListener('paste', onPaste);

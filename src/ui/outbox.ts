@@ -29,6 +29,7 @@
 import type { FlushContext, PintivEvent, PintivEventProperties } from '../shared/types.ts';
 import { hintKey, OUTBOX_DB, OUTBOX_HINT, OUTBOX_LEASE } from '../shared/outbox-keys.ts';
 import { MAX_IMAGES } from './api.ts';
+import { guard } from './diagnostics.ts';
 import { refusedStatus, retryable, sendSubmission, type SendResult } from './submit.ts';
 
 export const MAX_ITEMS = 10;
@@ -281,7 +282,16 @@ export class IdbStore implements OutboxStore {
         if (!this.factory) return resolve(null);
         const req = this.factory.open(OUTBOX_DB, 1);
         req.onupgradeneeded = () => {
-          if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE, { keyPath: 'key' });
+          try {
+            if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE, { keyPath: 'key' });
+          } catch {
+            // The upgrade fails (as a throw would make it, without the page seeing the throw): memory.
+            try {
+              req.transaction?.abort();
+            } catch {
+              // already over
+            }
+          }
         };
         req.onsuccess = () => {
           const db = req.result;
@@ -345,10 +355,19 @@ export class IdbStore implements OutboxStore {
         const s = tx.objectStore(STORE);
         const get = s.get(key);
         get.onsuccess = () => {
-          const cur: unknown = get.result;
-          if (!isItem(cur)) return;
-          out = { ...cur, attempts: Math.max(0, (cur.attempts ?? 0) + by) };
-          s.put(out);
+          try {
+            const cur: unknown = get.result;
+            if (!isItem(cur)) return;
+            out = { ...cur, attempts: Math.max(0, (cur.attempts ?? 0) + by) };
+            s.put(out);
+          } catch {
+            // The transaction fails (as a throw would make it, without the page seeing the throw): null.
+            try {
+              tx.abort();
+            } catch {
+              // already over
+            }
+          }
         };
       });
     } catch {
@@ -907,7 +926,7 @@ export function outbox(): Outbox {
   }
   const o = new Outbox({ store: new IdbStore(factory), storage });
   try {
-    addEventListener('pagehide', () => o.releaseAll());
+    addEventListener('pagehide', guard('outbox', () => o.releaseAll()));
   } catch {
     // no window events: the leases expire by themselves
   }

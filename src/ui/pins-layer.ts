@@ -6,6 +6,7 @@
 import type { Pin } from './api.ts';
 import { resolveAnchorPath } from './anchor.ts';
 import { OFFLINE_TEXT } from './offline.ts';
+import { guard } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 import { ICON_MARK } from './icons.ts';
 import {
@@ -178,7 +179,7 @@ export class PinsLayer {
       o.container.classList.add('pv-pins');
       o.container.append(this.markerA, this.markerB);
       const on = (t: EventTarget, type: string, fn: (e: Event) => void, opts: AddEventListenerOptions): void => {
-        const safe = (e: Event): void => quiet(() => fn(e));
+        const safe = guard('pins', fn);
         t.addEventListener(type, safe, opts);
         this.offs.push(() => t.removeEventListener(type, safe, opts));
       };
@@ -277,10 +278,10 @@ export class PinsLayer {
   schedule(): void {
     if (this.dead || this.frame !== null) return;
     quiet(() => {
-      const run = (): void => {
+      const run = guard('pins', (): void => {
         this.frame = null;
         this.replace();
-      };
+      });
       const w = this.win;
       this.byTimer = !w || typeof w.requestAnimationFrame !== 'function';
       this.frame = w && !this.byTimer ? w.requestAnimationFrame(run) : (setTimeout(run, 16) as unknown as number);

@@ -23,7 +23,8 @@ declare global {
     const key = script?.dataset.projectKey;
     if (key) {
       const apiHost = script?.dataset.apiHost;
-      api.init({ projectKey: key, ...(apiHost ? { apiHost } : {}) });
+      // data-diagnostics="false": no error reports (pintiv still catches its errors).
+      api.init({ projectKey: key, ...(apiHost ? { apiHost } : {}), ...(script?.dataset.diagnostics === 'false' ? { diagnostics: false } : {}) });
     }
   } catch {
     // never break the page

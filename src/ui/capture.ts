@@ -1,6 +1,7 @@
 // DOM capture of the visible viewport, with masking done in the cloned DOM before anything is drawn.
 import { createContext, destroyContext, domToCanvas } from 'modern-screenshot';
 import { PINTIV_INTERNAL } from '../core/page-errors.ts';
+import { guard } from './diagnostics.ts';
 
 export const BUILT_IN_MASK =
   'input[type="password" i],[autocomplete^="cc-" i],[autocomplete~="current-password" i],' +
@@ -458,7 +459,7 @@ async function renderViewport(
     const canvas = await Promise.race([
       render,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), 15000);
+        timer = setTimeout(guard('capture', () => resolve(null)), 15000);
       }),
     ]);
     return canvas && !pairing.aborted() ? canvas : null;
@@ -927,7 +928,7 @@ export function releaseCanvas(c: HTMLCanvasElement | null | undefined): void {
   }
 }
 
-const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+const tick = (): Promise<void> => new Promise((resolve) => setTimeout(guard('capture', resolve), 0));
 const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 /**
@@ -1063,7 +1064,7 @@ async function renderPart(doc: Document, win: Window, node: HTMLElement, o: Part
     const canvas = await Promise.race([
       render,
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), 30000);
+        timer = setTimeout(guard('capture', () => resolve(null)), 30000);
       }),
     ]);
     const end = now();

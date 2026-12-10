@@ -3,6 +3,7 @@
 // browser. No events here: the caller emits them.
 import type { Icon } from '../shared/svg.ts';
 import type { SdkStatus } from '../shared/types.ts';
+import { fail, guard } from './diagnostics.ts';
 import { h, icon, trapFocus } from './dom.ts';
 import { clone, MAX_STATUSES, reset, toggleVersion, validVersion, type PinFilters, type PinKind, type PinScope, type PinWhen } from './filters.ts';
 
@@ -24,16 +25,6 @@ export const showText = (n: number | null): string => (n === null ? 'Show pins' 
 export const versionSummary = (v: 'all' | string[]): string =>
   v === 'all' || v.length === 0 ? 'All versions' : v.length <= 2 ? v.join(', ') : `${v.length} versions`;
 
-const guard =
-  <E extends Event>(fn: (e: E) => void) =>
-  (e: E): void => {
-    try {
-      fn(e);
-    } catch {
-      // never into the page
-    }
-  };
-
 function segmented(labels: [PinScope, string][], value: PinScope, onPick: (s: PinScope) => void, cls: string, label: string): {
   el: HTMLElement;
   set: (v: PinScope) => void;
@@ -41,7 +32,7 @@ function segmented(labels: [PinScope, string][], value: PinScope, onPick: (s: Pi
   const el = h('div', { class: cls, role: 'group', 'aria-label': label });
   const btns = labels.map(([v, text]) => {
     const b = h('button', { type: 'button', 'data-scope': v }, text);
-    b.addEventListener('click', guard(() => onPick(v)));
+    b.addEventListener('click', guard('pins', () => onPick(v)));
     el.append(b);
     return b;
   });
@@ -74,7 +65,7 @@ export function scopeToggle(o: { value: PinScope; onChange: (scope: PinScope) =>
 export function filterButton(o: { count: number; onClick: () => void }): { el: HTMLButtonElement; setCount: (n: number) => void } {
   const badge = h('span', { class: 'pv-f-badge', 'aria-hidden': 'true' });
   const el = h('button', { type: 'button', class: 'pv-f-btn', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, icon(ICON_FILTER), badge);
-  el.addEventListener('click', guard(() => o.onClick()));
+  el.addEventListener('click', guard('pins', () => o.onClick()));
   const setCount = (n: number): void => {
     const c = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
     badge.textContent = c ? String(c) : '';
@@ -125,7 +116,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
     const dot = color ? h('span', { class: 'pv-f-dot', 'aria-hidden': 'true' }) : null;
     if (dot && color) dot.style.background = color;
     const b = h('button', { type: 'button', class: 'pv-f-chip' }, dot, text);
-    b.addEventListener('click', guard(() => {
+    b.addEventListener('click', guard('pins', () => {
       pick();
       changed();
     }));
@@ -147,7 +138,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
   const sumText = h('span', {});
   const field = h('button', { type: 'button', class: 'pv-f-field', 'aria-expanded': 'false', 'aria-controls': 'pv-f-vlist' }, sumText, icon(ICON_DOWN));
   const list = h('div', { class: 'pv-f-list', id: 'pv-f-vlist', hidden: true });
-  field.addEventListener('click', guard(() => {
+  field.addEventListener('click', guard('pins', () => {
     list.hidden = !list.hidden;
     field.setAttribute('aria-expanded', String(!list.hidden));
   }));
@@ -158,7 +149,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
   const row = (text: string, tag: string | null, on: () => boolean, pick: () => void, cls = 'pv-f-row'): HTMLButtonElement => {
     const b = h('button', { type: 'button', role: 'checkbox', class: cls }, h('span', { class: 'pv-f-cbx', 'aria-hidden': 'true' }), h('span', {}, text), tag && h('small', {}, tag));
     if (tag) b.setAttribute('aria-label', `${text}, ${tag}`);
-    b.addEventListener('click', guard(() => {
+    b.addEventListener('click', guard('pins', () => {
       pick();
       changed();
     }));
@@ -178,7 +169,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
 
   const toggle = <T>(arr: T[], v: T): T[] => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v]);
   const showBtn = h('button', { type: 'button', class: 'pv-f-go' }, showText(null));
-  showBtn.addEventListener('click', guard(() => {
+  showBtn.addEventListener('click', guard('pins', () => {
     if (closed) return;
     const s = clone(draft);
     finish();
@@ -186,7 +177,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
     o.onClose();
   }));
   const resetBtn = h('button', { type: 'button', class: 'pv-f-reset' }, 'Reset');
-  resetBtn.addEventListener('click', guard(() => {
+  resetBtn.addEventListener('click', guard('pins', () => {
     draft = reset(d, draft, phone);
     changed();
   }));
@@ -214,7 +205,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
   const scrim = h('div', { class: phone ? 'pv-scrim pv-dim pv-f-scrim' : 'pv-scrim pv-f-scrim', 'data-pintiv': 'filters-scrim' });
 
   // Under the filter button, right-aligned with it.
-  const place = (): void => {
+  const place = guard('pins', (): void => {
     if (phone) return;
     try {
       const r = o.anchor.getBoundingClientRect();
@@ -224,7 +215,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
     } catch {
       // stays where the CSS puts it
     }
-  };
+  });
 
   const count = (): void => {
     ctrl?.abort();
@@ -257,10 +248,10 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
     token++;
     showBtn.textContent = showText(null);
     clearTimeout(timer);
-    timer = window.setTimeout(guard(count), DEBOUNCE_MS);
+    timer = window.setTimeout(guard('pins', count), DEBOUNCE_MS);
   }
 
-  const onKey = guard((e: KeyboardEvent) => {
+  const onKey = guard('pins', (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
     // Esc closes the filters only, not pin mode.
     e.preventDefault();
@@ -269,7 +260,7 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
   });
   const untrap = trapFocus(box);
   box.addEventListener('keydown', onKey);
-  scrim.addEventListener('click', guard(() => dismiss()));
+  scrim.addEventListener('click', guard('pins', () => dismiss()));
   addEventListener('resize', place);
 
   function finish(): void {
@@ -310,8 +301,8 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
     close: (): void => {
       try {
         dismiss();
-      } catch {
-        // never into the page
+      } catch (err) {
+        fail('pins', err);
       }
     },
   };

@@ -5,7 +5,7 @@
 // buffers), for cacheSeconds. What an open uses is asked for again on every open, so a change made
 // in the dashboard shows the next time feedback opens; and again when the tab comes back after a
 // while (FRESH_ON_RETURN_MS).
-import type { CoreContext, Entry, PintivEvent, PintivEventProperties, PintivOptions, SdkConfig, UiModule, ViewRect } from '../shared/types.ts';
+import type { CoreContext, DiagnosticsPart, Entry, PintivEvent, PintivEventProperties, PintivOptions, SdkConfig, UiModule, ViewRect } from '../shared/types.ts';
 import { launchFor, rectOf } from './launch.ts';
 import { featureOn, parseConfig } from './config.ts';
 import { buildKind, installId, renewInstallId, resolveApiBase, tokenSaysTester } from './net.ts';
@@ -50,7 +50,7 @@ export interface PintivApi {
   readonly version: string;
 }
 
-type Settings = CoreContext['options'] & { onEvent?: (e: PintivEvent, p?: PintivEventProperties) => void };
+type Settings = CoreContext['options'] & { diagnostics: boolean; onEvent?: (e: PintivEvent, p?: PintivEventProperties) => void };
 
 /** The one warning a site whose domain isn't listed gets (403 `origin_not_allowed`). */
 export const ORIGIN_WARNING =
@@ -70,7 +70,7 @@ const PROP_NAMES: Record<string, string> = {
   on: 'feedback reply team_reply',
   from: 'pin_mode chip picker frequent search box similar',
   source: 'picker paste drop',
-  via: 'keep hide_part button label shortcut done esc',
+  via: 'keep hide_part button label shortcut done esc app pintiv',
   state: 'on off',
   reason: 'age limit signOut refused',
 };
@@ -91,6 +91,7 @@ export function cleanProperties(p: PintivEventProperties | undefined): PintivEve
   if (typeof e === 'string' && e.length < 33 && new TextEncoder().encode(e).length < 33 && ONE_EMOJI.test(e)) out.emoji = e;
   if (typeof p.drew === 'boolean') out.drew = p.drew;
   if (typeof p.updates === 'boolean') out.updates = p.updates;
+  if (typeof p.on === 'boolean') out.on = p.on;
   if (typeof p.loaded === 'boolean') out.loaded = p.loaded;
   return Object.keys(out).length ? out : undefined;
 }
@@ -99,11 +100,15 @@ export function cleanProperties(p: PintivEventProperties | undefined): PintivEve
 const isTextField = (t: unknown): boolean =>
   t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement || (t instanceof HTMLElement && t.isContentEditable);
 
-/** Runs `fn`, dropping anything it throws: pintiv never throws into the page. */
-function safe<T>(fn: () => T): T | undefined {
+/**
+ * Runs `fn`, dropping anything it throws: pintiv never throws into the page. With `fail` (a way
+ * into pintiv: a public method, a listener), what it throws is pintiv's own error: fail(e).
+ */
+function safe<T>(fn: () => T, fail?: (e: unknown) => void): T | undefined {
   try {
     return fn();
-  } catch {
+  } catch (e) {
+    fail?.(e);
     return undefined;
   }
 }
@@ -127,9 +132,31 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   let errors: ReturnType<typeof armPageErrors> | null = null;
   let ui: UiModule | null = null;
   let isOpen = false;
+  /** Set once pintiv's own code threw (fail): no button, no shortcut, no opens for this page load. */
+  let failed = false;
   /** Counts open() calls, so a superseded one can't clear a later one's state. */
   let opens = 0;
   let generation = 0;
+  /**
+   * pintiv's own code threw (a public method, a listener, the UI): it stays here. Everything pintiv
+   * shows closes and the button hides for this page load, rather than staying broken; and, unless
+   * `diagnostics: false`, the UI chunk reports it (once per kind, part and frame per page load).
+   * The reporter lives in the UI chunk: the page-load script stays within its budget.
+   */
+  function fail(where: DiagnosticsPart, e: unknown): void {
+    safe(() => {
+      if (!failed) {
+        failed = true;
+        closeAll();
+      }
+      const s = settings;
+      if (s?.diagnostics && !originRefused) {
+        Promise.resolve(ui || loadUi()).then((u) => u.report?.(apiBase, s.projectKey, where, e)).catch(() => undefined);
+      }
+    });
+  }
+  /** Runs `fn` at a way into pintiv: what it throws stays in pintiv (fail). */
+  const run = <T>(where: DiagnosticsPart, fn: () => T): T | undefined => safe(fn, (e) => fail(where, e));
   // As the server decides for a web call: a local host, or an identity token with tester: true.
   const tester = (): boolean => buildKind(location.hostname) === 'debug' || tokenSaysTester(identity);
 
@@ -180,7 +207,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   /** Shown while pintiv is on here; in its "on" look while feedback is open. */
   function refreshButton(): void {
     safe(() => {
-      const visible = !!config?.enabled && enabled && !originRefused;
+      const visible = !!config?.enabled && enabled && !originRefused && !failed;
       if ((!visible && !button) || buttonFailed) return;
       const r = ensureHost();
       if (!r || !settings) return;
@@ -188,7 +215,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
         // Drawn once; a browser that can't draw it (no constructable stylesheets) isn't asked again.
         buttonFailed = true;
         // Esc on the button: as Esc in pintiv's layer (a field or thread closes first).
-        button = drawButton(r, shortcut, (via) => toggle(via), () => safe(() => void (ui?.escape?.() || toggle('esc'))));
+        button = drawButton(r, shortcut, (via) => toggle(via), () => run('button', () => void (ui?.escape?.() || toggle('esc'))));
         buttonFailed = false;
       }
       button.setVisible(visible);
@@ -201,7 +228,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
    * off (`via` says which, for `commentsToggled`). Off closes everything pintiv shows.
    */
   function toggle(via: ButtonVia | 'shortcut' | 'esc'): void {
-    safe(() => {
+    run('button', () => {
       if (!isOpen) {
         if (!settings || !enabled || originRefused || !config?.enabled) return;
         emit('commentsToggled', { state: 'on', via });
@@ -269,7 +296,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     trimFetchTimes(now);
     const last = fetchTimes[fetchTimes.length - 1];
     const gap = Math.min(MIN_FETCH_GAP_MS, (config?.cacheSeconds ?? 0) * 1000);
-    if (last !== undefined && now - last < gap) return false;
+    // A config asked for with another token (identify() since) is asked for again at once.
+    if (last !== undefined && now - last < gap && (config?.updatesFor ?? null) === identity) return false;
     return fetchTimes.length < MAX_FETCHES_PER_HOUR;
   }
 
@@ -283,7 +311,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     if (!fresh) {
       const cached = readCache();
       if (cached) {
-        safe(() => applyConfig(cached.config, cached.at));
+        run('config', () => applyConfig(cached.config, cached.at));
         return Promise.resolve(cached.config);
       }
     }
@@ -294,11 +322,16 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     fetchTimes.push(now);
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = setTimeout(() => ctrl?.abort(), CONFIG_TIMEOUT_MS);
+    // With the identity token, the answer may say the person's update emails are covered
+    // (`updates`): kept in memory with the token it was asked with (the UI uses it only for that
+    // token's person), never in sessionStorage; a reset() meanwhile drops it.
+    const who = identity;
+    const gen = generation;
     // In a promise, so a fetch the page replaced that throws at once is a failed request like any other.
     configLoading = new Promise<Response>((resolve) =>
       resolve(
         fetch(`${apiBase}/v1/sdk/config`, {
-          headers: baseHeaders(),
+          headers: headers(),
           credentials: 'omit',
           cache: 'no-store',
           ...(ctrl ? { signal: ctrl.signal } : {}),
@@ -315,15 +348,17 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
         if (!res.ok) return null;
         const json: unknown = await res.json();
         const parsed = parseConfig(json);
-        // The config isn't the user's: a reset meanwhile doesn't drop it.
+        // The config isn't the user's (but `updates`): a reset meanwhile drops only that.
         if (parsed) {
+          parsed.updates = gen === generation ? (json as SdkConfig).updates : undefined;
+          parsed.updatesFor = who;
           safe(() =>
             sessionStorage.setItem(
               CONFIG_CACHE,
-              JSON.stringify({ base: apiBase, key: settings?.projectKey, at: Date.now(), until: Date.now() + parsed.cacheSeconds * 1000, json }),
+              JSON.stringify({ base: apiBase, key: settings?.projectKey, at: Date.now(), until: Date.now() + parsed.cacheSeconds * 1000, json: { ...(json as SdkConfig), updates: undefined } }),
             ),
           );
-          safe(() => applyConfig(parsed));
+          run('config', () => applyConfig(parsed));
         }
         return parsed;
       })
@@ -339,7 +374,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
 
   /** A tab that comes back asks for a config older than FRESH_ON_RETURN_MS (a site left open while its settings change). */
   function onVisible(): void {
-    safe(() => {
+    run('config', () => {
       if (document.visibilityState !== 'visible' || !settings || !config || originRefused) return;
       if (Date.now() - configAt > FRESH_ON_RETURN_MS) void fetchConfig(true);
       flushOutbox('visible');
@@ -347,12 +382,14 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (!shortcut || !config?.enabled || originRefused || !enabled || !matchShortcut(e, shortcut)) return;
-    // While on, typing in pintiv's own fields (⌥⇧F types a letter on a Mac) never turns it off.
-    if (isOpen && safe(() => isTextField(e.composedPath()[0]))) return;
-    e.preventDefault();
-    emit('shortcutUsed');
-    toggle('shortcut');
+    run('shortcut', () => {
+      if (!shortcut || !config?.enabled || originRefused || failed || !enabled || !matchShortcut(e, shortcut)) return;
+      // While on, typing in pintiv's own fields (⌥⇧F types a letter on a Mac) never turns it off.
+      if (isOpen && safe(() => isTextField(e.composedPath()[0]))) return;
+      e.preventDefault();
+      emit('shortcutUsed');
+      toggle('shortcut');
+    });
   }
 
   const headers = (): Record<string, string> => ({ ...baseHeaders(), ...(identity ? { Authorization: `Bearer ${identity}` } : {}) });
@@ -377,14 +414,14 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   function flushOutbox(trigger: 'load' | 'online' | 'visible' = 'load'): void {
     safe(() => {
       const s = settings;
-      if (!s || !config?.enabled || !enabled || originRefused || !waiting(s)) return;
+      if (!s || !config?.enabled || !enabled || originRefused || failed || !waiting(s)) return;
       const gen = generation;
       idle(() => {
         void (async () => {
           try {
             ui ??= await loadUi();
             if (gen !== generation || !enabled || originRefused) return;
-            await ui.flushOutbox?.({ apiBase, projectKey: s.projectKey, headers, emit }, trigger);
+            await ui.flushOutbox?.({ apiBase, projectKey: s.projectKey, headers, emit, fail }, trigger);
           } catch {
             // the chunk didn't load: the next trigger tries again
           }
@@ -400,6 +437,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       measureFrom: () => (launch.direct ? (rectOf(fromEl) ?? launch.from) : null),
       options: s,
       config: cfg,
+      latest: () => config,
       apiBase,
       headers,
       screen: () => screen,
@@ -416,14 +454,15 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
         refreshButton();
       },
       sdkVersion: SDK_VERSION,
+      fail,
     };
   }
 
   /** Every way in: open(), pinHere() and pointOut(). Same rules: configured, enabled, allowed, not open. */
   function start(entry: Entry, options: unknown): void {
-    safe(() => {
+    run('open', () => {
       const s = settings;
-      if (!s || isOpen || !enabled || originRefused) return;
+      if (!s || isOpen || !enabled || originRefused || failed) return;
       const fromEl: unknown = options && typeof options === 'object' ? (options as { from?: unknown }).from : null;
       // The button's box now; measured again just before the page freezes (it may have moved).
       const from = rectOf(fromEl);
@@ -457,11 +496,13 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           ui ??= await (uiLoading ?? loadUi());
           // A reset, isEnabled = false or the project turning feedback off while the UI loaded.
           // Or the origin refused by the open's own request, answered while the chunk loaded.
-          if (gen !== generation || id !== opens || !isOpen || !enabled || !config?.enabled || originRefused) return;
+          if (gen !== generation || id !== opens || !isOpen || !enabled || !config?.enabled || originRefused || failed) return;
           emit('opened', { entry });
           opened = true;
           // The newest config: a fresh one that came after OPEN_WAIT_MS but before the chunk is used.
-          ui.open(context(config ?? cfg, r, host, s, entry, from, fromEl));
+          const u = ui;
+          const h = host;
+          run('open', () => u.open(context(config ?? cfg, r, h, s, entry, from, fromEl)));
         } catch {
           // the chunk didn't load: nothing opens
         } finally {
@@ -478,7 +519,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   const api: PintivApi = {
     version: SDK_VERSION,
     init(options) {
-      safe(() => {
+      run('start', () => {
         if (!options || typeof options.projectKey !== 'string') return;
         if (settings) {
           // A second init for the same project (after the script tag's autostart) adds what it
@@ -503,6 +544,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           mask: Array.isArray(options.mask) ? options.mask.filter((m) => typeof m === 'string') : [],
           shortcut: sc,
           keepQuery: options.keepQuery === true,
+          diagnostics: options.diagnostics !== false,
           appVersion:
             typeof options.appVersion === 'string' && /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(options.appVersion.trim())
               ? options.appVersion.trim()
@@ -527,26 +569,34 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       start('point_out', options);
     },
     setScreen(name) {
-      screen = cleanScreen(name);
+      run('start', () => (screen = cleanScreen(name)));
     },
     identify(token) {
-      const before = identity;
-      identity = typeof token === 'string' && token.length > 0 && token.length <= 8192 && !/\s/.test(token) ? token : null;
-      safe(armErrors);
-      // Someone else is signed in: an open My feedback shows their waiting reports, not the last one's.
-      if (identity !== before) safe(() => ui?.identityChanged?.());
+      run('identity', () => {
+        const before = identity;
+        identity = typeof token === 'string' && token.length > 0 && token.length <= 8192 && !/\s/.test(token) ? token : null;
+        safe(armErrors);
+        // Someone else is signed in: an open My feedback shows their waiting reports, not the last one's;
+        // while open, the settings are asked for again with the new token (where updates go).
+        if (identity !== before) {
+          if (isOpen) void fetchConfig(true);
+          ui?.identityChanged?.();
+        }
+      });
     },
     reset() {
-      safe(() => {
+      run('identity', () => {
         generation++;
         identity = null;
+        // The person's update emails (the config's `updates`) are forgotten with them.
+        if (config) config.updates = undefined;
         armErrors();
         if (isOpen) ui?.close();
         isOpen = false;
         refreshButton();
         if (settings) renewInstallId(apiBase);
       });
-      safe(() => ui?.identityChanged?.());
+      run('identity', () => ui?.identityChanged?.());
       // Unsent feedback is the previous user's: deleted (the database, and the UI's copy in memory),
       // each one savedReportExpired (`signOut`).
       safe(() => {
@@ -564,7 +614,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     },
     set isEnabled(v: boolean) {
       enabled = v !== false;
-      safe(() => {
+      run('button', () => {
         if (!enabled && isOpen) ui?.close();
         refreshButton();
       });

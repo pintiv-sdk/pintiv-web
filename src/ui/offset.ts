@@ -14,6 +14,7 @@
 // ones are shrunk so their bottom stays on screen; popups a script places are left to it. The page
 // is read first and written after (no layout between each element), with its transitions off.
 import { pageScroller } from './capture.ts';
+import { guard } from './diagnostics.ts';
 
 /** At most this many of the page's elements are looked at when pin mode opens (the rest are left). */
 export const MAX_SCAN = 6000;
@@ -485,13 +486,16 @@ export function offsetPage(doc: Document, top: number, exclude: Element | null):
   };
 
   /** After a scroll, at most once every SCROLL_CHECK_MS (any scroller on the page fires it). */
-  const onScroll = (): void => {
+  const onScroll = guard('pins', (): void => {
     if (frame || ended) return;
-    frame = win.setTimeout(() => {
-      frame = 0;
-      check();
-    }, SCROLL_CHECK_MS);
-  };
+    frame = win.setTimeout(
+      guard('pins', () => {
+        frame = 0;
+        check();
+      }),
+      SCROLL_CHECK_MS,
+    );
+  });
 
   const scrollTo = (y: number): void => {
     try {
@@ -522,7 +526,7 @@ export function offsetPage(doc: Document, top: number, exclude: Element | null):
       opened = { from, at: scrollNow() };
     }
     win.addEventListener('scroll', onScroll, { capture: true, passive: true });
-    timer = win.setInterval(check, CHECK_MS);
+    timer = win.setInterval(guard('pins', check), CHECK_MS);
   } catch {
     restore();
     return NONE;

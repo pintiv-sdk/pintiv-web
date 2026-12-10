@@ -5,7 +5,7 @@
 // run time from the rest of the UI. It draws its own CSS through a constructable stylesheet on the
 // mount's root (no <style>, for strict CSPs). It never throws into the page: every listener is
 // guarded. What's typed in its search stays on the device; only a count of results is reported.
-import type { PickFrom, PickerHandle, PickerOpenOptions } from './load.ts';
+import type { PickFrom, PickerGuard, PickerHandle, PickerOpenOptions } from './load.ts';
 import { allEmoji, categories, lookup, searchEmoji, shortcodeOf, toned, TONE_COUNT, TONE_NAMES, type EmojiEntry } from './catalog.ts';
 import { readFrequent, readTone, recordFrequent, writeTone } from './store.ts';
 
@@ -110,6 +110,17 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
   let open = true;
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const cleanups: (() => void)[] = [];
+  /** The caller's guard (a throw goes to pintiv's handler), else one that drops it: never into the page. */
+  const safe: PickerGuard =
+    o.guard ??
+    ((fn) =>
+      (...args) => {
+        try {
+          return fn(...args);
+        } catch {
+          return undefined;
+        }
+      });
 
   const root = el('div', { class: 'pv-emo', role: 'dialog', 'aria-label': PICKER_TEXT.dialog, 'data-pintiv': 'emoji-picker', tabindex: '-1' });
   if (o.phone) root.classList.add('pv-emo-sheet');
@@ -220,14 +231,14 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
   };
   drawCats(CATS_FIRST);
   const later = (fn: () => void): void => {
-    const t = setTimeout(() => {
-      timers.delete(t);
-      try {
+    // A render that fails leaves the categories drawn so far.
+    const t = setTimeout(
+      safe(() => {
+        timers.delete(t);
         fn();
-      } catch {
-        // a render that fails leaves the categories drawn so far
-      }
-    }, 0);
+      }),
+      0,
+    );
     timers.add(t);
   };
   const renderRest = (): void => {
@@ -290,11 +301,8 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
     const n = pendingCount;
     pendingCount = null;
     if (n === null || !o.emitSearched) return;
-    try {
-      o.emitSearched(n);
-    } catch {
-      // the caller's analytics failing doesn't stop the picker
-    }
+    // the caller's analytics failing doesn't stop the picker
+    safe(() => o.emitSearched?.(n))();
   }
   function runSearch(): void {
     const q = input.value.trim();
@@ -327,13 +335,7 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
     scroll.scrollTop = 0;
     setActive(s.grid.firstElementChild as HTMLButtonElement | null, false);
     pendingCount = found.length;
-    settle = setTimeout(() => {
-      try {
-        flushSearched();
-      } catch {
-        // never into the page
-      }
-    }, SEARCH_SETTLE_MS);
+    settle = setTimeout(safe(flushSearched), SEARCH_SETTLE_MS);
   }
 
   // Keyboard: the grids in view, in order, and moving through them.
@@ -383,24 +385,12 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
     const from = (b.parentElement && fromOf.get(b.parentElement)) ?? 'picker';
     recordFrequent(emoji);
     close(true);
-    try {
-      o.onPick(emoji, from);
-    } catch {
-      // the caller's failure stays out of the page
-    }
+    // the caller's failure stays out of the page
+    safe(() => o.onPick(emoji, from))();
   }
 
-  const guard =
-    <E extends Event>(fn: (e: E) => void) =>
-    (e: E): void => {
-      try {
-        fn(e);
-      } catch {
-        // never into the page
-      }
-    };
   const on = <E extends Event>(target: EventTarget, type: string, fn: (e: E) => void, opts?: AddEventListenerOptions | boolean): void => {
-    const g = guard(fn) as EventListener;
+    const g = safe(fn) as EventListener;
     target.addEventListener(type, g, opts);
     cleanups.push(() => target.removeEventListener(type, g, opts));
   };
@@ -510,14 +500,13 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
   let frame = 0;
   const replace = (): void => {
     if (frame) return;
-    frame = requestAnimationFrame(() => {
-      frame = 0;
-      try {
+    // a place() that fails leaves it where it was
+    frame = requestAnimationFrame(
+      safe(() => {
+        frame = 0;
         if (open) place();
-      } catch {
-        // stays where it was
-      }
-    });
+      }),
+    );
   };
   on(window, 'resize', replace);
   // Any scroll may move the ☺ (the page's, or the thread's inside pintiv's shadow root, which the
@@ -536,11 +525,7 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
   function close(focusBack: boolean): void {
     if (!open) return;
     open = false;
-    try {
-      flushSearched();
-    } catch {
-      // never into the page
-    }
+    safe(flushSearched)();
     for (const t of timers) clearTimeout(t);
     timers.clear();
     for (const c of cleanups.splice(0)) {
@@ -558,11 +543,8 @@ export function mountPicker(o: PickerOpenOptions): PickerHandle {
         // the anchor is gone
       }
     }
-    try {
-      o.onClose?.();
-    } catch {
-      // the caller's failure stays out of the page
-    }
+    // the caller's failure stays out of the page
+    safe(() => o.onClose?.())();
   }
 
   try {

@@ -22,6 +22,7 @@
 // The math is pure (dockPlacement, pinScroll, sheetMaxHeight, answeredScroll, spacerSize) so it is
 // unit-tested on its own; keyboardDock and pageSpacer wire it to the browser. Nothing here throws into the page, and the work per event is a few style
 // writes, at most once a frame.
+import { guard } from './diagnostics.ts';
 
 /** The visual viewport as the browser reports it (CSS px, in the layout viewport's coordinates). */
 export interface VisualBox {
@@ -458,8 +459,10 @@ export function keyboardDock(o: {
     }
   };
 
-  const raf = (fn: () => void): number =>
-    typeof win.requestAnimationFrame === 'function' ? win.requestAnimationFrame(fn) : win.setTimeout(fn, 16);
+  const raf = (fn: () => void): number => {
+    const g = guard('thread', fn);
+    return typeof win.requestAnimationFrame === 'function' ? win.requestAnimationFrame(g) : win.setTimeout(g, 16);
+  };
   const unraf = (id: number): void => {
     if (typeof win.cancelAnimationFrame === 'function') win.cancelAnimationFrame(id);
     else win.clearTimeout(id);
@@ -478,23 +481,26 @@ export function keyboardDock(o: {
     onScroll();
     if (dead) return;
     win.clearTimeout(settle);
-    settle = win.setTimeout(() => {
-      settle = 0;
-      place();
-      const now = last;
-      const rose = now ? keyboardRose(settled, now) : false;
-      const turn = turned;
-      turned = false;
-      if (now) settled = now;
-      if (rose || turn) {
-        try {
-          o.onRise?.();
-        } catch {
-          // never into the page
+    settle = win.setTimeout(
+      guard('thread', () => {
+        settle = 0;
+        place();
+        const now = last;
+        const rose = now ? keyboardRose(settled, now) : false;
+        const turn = turned;
+        turned = false;
+        if (now) settled = now;
+        if (rose || turn) {
+          try {
+            o.onRise?.();
+          } catch {
+            // never into the page
+          }
+          keepPin();
         }
-        keepPin();
-      }
-    }, SETTLE_MS);
+      }),
+      SETTLE_MS,
+    );
   };
   const onTurn = (): void => {
     turned = true;
@@ -504,9 +510,11 @@ export function keyboardDock(o: {
   const on: [EventTarget, string, () => void][] = [];
   const listen = (t: EventTarget | null, type: string, fn: () => void): void => {
     if (!t) return;
+    // Made here, so the remover gets the same function.
+    const g = guard('thread', fn);
     try {
-      t.addEventListener(type, fn, { passive: true });
-      on.push([t, type, fn]);
+      t.addEventListener(type, g, { passive: true });
+      on.push([t, type, g]);
     } catch {
       // not listened to
     }
@@ -524,21 +532,23 @@ export function keyboardDock(o: {
     try {
       const RO = (win as Window & { ResizeObserver?: typeof ResizeObserver }).ResizeObserver;
       if (typeof RO === 'function') {
-        grown = new RO(() => {
-          if (dead) return;
-          try {
-            const hgt = o.el.getBoundingClientRect().height;
-            const grew = height >= 0 && hgt > height + 0.5;
-            height = hgt;
-            if (!grew || growFrame) return;
-            growFrame = raf(() => {
-              growFrame = 0;
-              keepPin();
-            });
-          } catch {
-            // never into the page
-          }
-        });
+        grown = new RO(
+          guard('thread', () => {
+            if (dead) return;
+            try {
+              const hgt = o.el.getBoundingClientRect().height;
+              const grew = height >= 0 && hgt > height + 0.5;
+              height = hgt;
+              if (!grew || growFrame) return;
+              growFrame = raf(() => {
+                growFrame = 0;
+                keepPin();
+              });
+            } catch {
+              // never into the page
+            }
+          }),
+        );
         grown.observe(o.el);
       }
     } catch {

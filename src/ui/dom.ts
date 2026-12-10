@@ -1,4 +1,5 @@
 import { svg, type Icon } from '../shared/svg.ts';
+import { guard } from './diagnostics.ts';
 
 // Small DOM helpers for the UI (no framework: the whole UI chunk has a 120 KB budget).
 
@@ -43,7 +44,7 @@ export function trapFocus(box: HTMLElement, extra: () => HTMLElement[] = () => [
       return [];
     }
   };
-  const onKey = (e: KeyboardEvent): void => {
+  const onKey = guard('sheet', (e: KeyboardEvent): void => {
     if (e.key !== 'Tab') return;
     // The innermost trap decides; an outer one (pin mode's) must not move focus again.
     e.stopPropagation();
@@ -67,7 +68,7 @@ export function trapFocus(box: HTMLElement, extra: () => HTMLElement[] = () => [
       e.preventDefault();
       (active === last || !inside ? first : items[own.length])?.focus();
     }
-  };
+  });
   box.addEventListener('keydown', onKey);
   const outs = outside();
   for (const el of outs) el.addEventListener('keydown', onKey);

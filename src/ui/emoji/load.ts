@@ -21,7 +21,15 @@ export interface PickerOpenOptions {
   onClose?: () => void;
   /** `emojiSearched` with the count of results only (never the text), once a search settles. */
   emitSearched?: (count: number) => void;
+  /**
+   * Wraps the picker's listeners and callbacks so what they throw goes to pintiv's own handler (the
+   * picker's chunk imports nothing, so the UI hands it in). Without it, what they throw is dropped.
+   */
+  guard?: PickerGuard;
 }
+
+/** A wrapper for the picker's listeners and callbacks: a throw is caught (and handled) inside. */
+export type PickerGuard = <A extends unknown[], R>(fn: (...args: A) => R) => (...args: A) => R | undefined;
 
 export interface PickerHandle {
   el: HTMLElement;
@@ -52,7 +60,9 @@ export function loadPicker(): Promise<PickerModule | null> {
 export async function openEmojiPicker(o: PickerOpenOptions): Promise<PickerHandle | null> {
   try {
     const m = await loadPicker();
-    return m ? m.mountPicker(o) : null;
+    if (!m) return null;
+    // Opening failing is pintiv's own error (the chunk not loading is not): the guard, when given, has it.
+    return (o.guard ? o.guard(m.mountPicker)(o) : m.mountPicker(o)) ?? null;
   } catch {
     return null;
   }

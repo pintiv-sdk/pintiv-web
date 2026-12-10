@@ -18,7 +18,7 @@
 // draws (pins, the drop, the open comment box, the drawing, the cards) follows the page. The
 // viewport is captured as the pin is dropped (the viewport version and the box's thumbnail), and
 // the full page is rendered after Send with the drop mapped at the scroll it was made at.
-import type { CoreContext, EntryOption, FlushContext, ViewRect } from '../shared/types.ts';
+import type { CoreContext, DiagnosticsPart, EntryOption, FlushContext, ViewRect } from '../shared/types.ts';
 import { onScreen, promptPlacement, SPREAD_EASING, SPREAD_MS, spreadCircle } from './prompt.ts';
 import { sheet } from '../core/button.ts';
 import { featureOn } from '../core/config.ts';
@@ -44,6 +44,7 @@ import { browserOffline, itemSize, keptHeaders, offlineResult, outbox, refusal, 
 import { OFFLINE_CSS, OFFLINE_TEXT, offlineNote, pageVisible, showPill, syncOfflineNote } from './offline.ts';
 import { OUTBOX_HINT } from '../shared/outbox-keys.ts';
 import { CARD_CSS, pinCard, placeCard } from './pin-card.ts';
+import { appUpdates, siteName, UPDATES_CSS, UPDATES_TEXT, updatesPopover } from './updates.ts';
 import { h, icon, isPhone, reducedMotion, trapFocus } from './dom.ts';
 import {
   ICON_BULB, ICON_CHEVRON, ICON_CLOSE, ICON_INFO, ICON_LINK, ICON_OUT, ICON_PIN_TILE, ICON_SUPPORT, LOGO_PIN, PIN_MARK,
@@ -61,6 +62,7 @@ import { imageTray, IMAGES_CSS, revoke as revokeImage, wireDropAndPaste, type Im
 import { charsBucket } from '../shared/buckets.ts';
 import type { PintivEvent } from '../shared/types.ts';
 import { PinPreview } from './preview.ts';
+import { fail, guard, setFail } from './diagnostics.ts';
 
 const BAR_H = 56;
 const DRAG_MIN = 6;
@@ -113,22 +115,32 @@ export const SHOT_TEXT = {
 let uiSheet: CSSStyleSheet | null = null;
 let session: Session | null = null;
 
+// pintiv's own errors (src/ui/diagnostics.ts): the core calls report() after one.
+export { report } from './diagnostics.ts';
+
 export function open(ctx: CoreContext): void {
   try {
+    setFail(ctx.fail);
     if (session) return;
     session = new Session(ctx);
     session.start();
-  } catch {
-    session?.end();
+  } catch (err) {
+    try {
+      session?.end();
+    } catch {
+      // ending what's half open
+    }
     session = null;
+    fail('open', err);
   }
 }
 
 export function close(): void {
   try {
     session?.end();
-  } catch {
+  } catch (err) {
     session = null;
+    fail('sheet', err);
   }
 }
 
@@ -138,7 +150,8 @@ export function escape(): boolean {
     if (!session) return false;
     session.escape();
     return true;
-  } catch {
+  } catch (err) {
+    fail('sheet', err);
     return false;
   }
 }
@@ -149,10 +162,12 @@ export function escape(): boolean {
  */
 export async function flushOutbox(ctx: FlushContext, trigger: 'load' | 'online' | 'visible' = 'load'): Promise<void> {
   try {
+    setFail(ctx.fail);
     const sent = await outbox().flush(ctx, trigger);
     if (sent > 0 && pageVisible()) showPill('sent', sent);
-  } catch {
-    // the rest waits for the next trigger
+  } catch (err) {
+    // The outbox handles its own storage and network failures: anything left is pintiv's own error.
+    fail('outbox', err);
   }
 }
 
@@ -169,8 +184,8 @@ export async function clearOutbox(): Promise<void> {
 export function identityChanged(): void {
   try {
     session?.identityChanged();
-  } catch {
-    // the next open shows the right person's
+  } catch (err) {
+    fail('identity', err);
   }
 }
 
@@ -335,6 +350,8 @@ class Session {
   private marks: HTMLElement[] = [];
   private composer: HTMLElement | null = null;
   private composerCleanup: (() => void) | null = null;
+  /** The open field's Updates switch looks again at who is covered (identify() changed the person). */
+  private composerIdentity: (() => void) | null = null;
   private cursor: Point | null = null;
   private cursorEl: HTMLElement | null = null;
   /** The bar's real height (56 px, plus the safe area on a notched phone). */
@@ -422,7 +439,7 @@ class Session {
 
   start(): void {
     const { root } = this.ctx;
-    uiSheet ??= sheet(UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS);
+    uiSheet ??= sheet(UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + UPDATES_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS);
     if (!root.adoptedStyleSheets.includes(uiSheet)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, uiSheet];
     root.append(this.layer);
     // Keys typed in pintiv never reach the page's own shortcuts.
@@ -455,9 +472,9 @@ class Session {
     this.layer.append(this.live);
     const entry = this.ctx.config.entry;
     // pinHere()/pointOut() with pins on: straight to pin mode, spreading from the button.
-    if (this.ctx.launch.direct) this.go(this.startPinMode(true), true);
+    if (this.ctx.launch.direct) this.go(this.startPinMode(true), true, 'pins');
     else if (entry.mode === 'choose') this.showChooser(entry.options, entry.title, entry.subtitle);
-    else this.go(this.startPinMode(), true);
+    else this.go(this.startPinMode(), true, 'pins');
   }
 
   end(): void {
@@ -495,9 +512,11 @@ class Session {
     if (this.ctx.button?.isConnected && this.ctx.button.offsetParent !== null) this.ctx.button.focus();
   }
 
-  private listen(target: EventTarget, type: string, fn: (e: Event) => void, opts?: AddEventListenerOptions): void {
-    target.addEventListener(type, fn, opts);
-    this.cleanups.push(() => target.removeEventListener(type, fn, opts));
+  /** Adds a listener (guarded: what it throws is pintiv's, never the page's) removed at the end. */
+  private listen(target: EventTarget, type: string, fn: (e: Event) => void, opts?: AddEventListenerOptions, where: DiagnosticsPart = 'sheet'): void {
+    const g = guard(where, fn);
+    target.addEventListener(type, g, opts);
+    this.cleanups.push(() => target.removeEventListener(type, g, opts));
   }
 
   private onKey(e: KeyboardEvent): void {
@@ -510,6 +529,7 @@ class Session {
   /** Someone else is signed in now: an open My feedback drops the previous person's cards at once. */
   identityChanged(): void {
     safe(() => this.myFeedback?.whoChanged());
+    safe(() => this.composerIdentity?.());
   }
 
   /** Esc: the innermost open thing closes; with nothing open, commenting turns off. */
@@ -543,10 +563,14 @@ class Session {
     return this.pinsOn || this.on('similar') || this.on('myFeedback');
   }
 
-  /** Runs an async step: a failure ends pintiv quietly (fatal) or is dropped, never reaching the page. */
-  private go(p: Promise<unknown>, fatal = false): void {
-    p.catch(() => {
+  /**
+   * Runs an async step: a failure never reaches the page. With `where` it's pintiv's own error
+   * (reported); without, an expected one (storage, network) and dropped. Fatal: pintiv ends too.
+   */
+  private go(p: Promise<unknown>, fatal = false, where?: DiagnosticsPart): void {
+    p.catch((err: unknown) => {
       if (fatal) safe(() => this.end());
+      if (where) fail(where, err);
     });
   }
 
@@ -559,7 +583,7 @@ class Session {
   private showChooser(options: EntryOption[], title?: string, subtitle?: string): void {
     const { ctx, phone } = this;
     const scrim = h('div', { class: phone ? 'pv-scrim pv-dim' : 'pv-scrim' });
-    scrim.addEventListener('click', () => this.turnOff('done'));
+    scrim.addEventListener('click', guard('sheet', () => this.turnOff('done')));
     const list = h('ul', { class: 'pv-opts' });
     let hasIdeas = false;
     for (const o of options) {
@@ -585,7 +609,7 @@ class Session {
         icon(trail),
       );
       if (o.kind === 'link') btn.setAttribute('aria-label', `${label} (opens in a new tab)`);
-      btn.addEventListener('click', () => this.choose(o));
+      btn.addEventListener('click', guard('sheet', () => this.choose(o)));
       list.append(h('li', {}, btn));
       // My feedback, right after the capture option (as on the phone sheet).
       if (o.kind === 'capture' && this.on('myFeedback') && !list.querySelector('[data-kind=myFeedback]')) {
@@ -597,7 +621,7 @@ class Session {
       }
     }
     const closeBtn = h('button', { type: 'button', class: 'pv-x', 'aria-label': 'Close' }, icon(ICON_CLOSE));
-    closeBtn.addEventListener('click', () => this.turnOff('done'));
+    closeBtn.addEventListener('click', guard('sheet', () => this.turnOff('done')));
     const pop = h(
       'div',
       {
@@ -617,7 +641,7 @@ class Session {
       phone && h('button', { type: 'button', class: 'pv-close-link' }, 'Close'),
       ctx.config.poweredBy && powered(),
     );
-    pop.querySelector('.pv-close-link')?.addEventListener('click', () => this.turnOff('done'));
+    pop.querySelector('.pv-close-link')?.addEventListener('click', guard('sheet', () => this.turnOff('done')));
     this.layer.append(scrim, pop);
     this.cleanups.push(trapFocus(pop));
     ctx.button?.setAttribute('aria-expanded', 'true');
@@ -751,7 +775,7 @@ class Session {
     }
     this.ctx.emit('chooserCaptureChosen');
     this.layer.replaceChildren(...(this.live ? [this.live] : []));
-    this.go(this.startPinMode(), true);
+    this.go(this.startPinMode(), true, 'pins');
   }
 
   // Pin mode. The page stays live under the tint and the bar (nothing is captured until
@@ -767,13 +791,13 @@ class Session {
     const phone = this.phone;
     const hint = phone ? 'Tap anywhere to leave feedback.' : FIELD_TEXT.hint;
     const leave = h('button', { type: 'button', class: 'pv-x', 'aria-label': 'Leave feedback mode' }, icon(ICON_CLOSE));
-    leave.addEventListener('click', () => this.turnOff('done'));
+    leave.addEventListener('click', guard('pins', () => this.turnOff('done')));
     this.leaveBtn = leave;
     // The bar: × and ✎ Draw on the left; Mine | All (computers only) and the filters on the right.
     this.drawBtn = this.on('drawing') && this.shots
       ? h('button', { type: 'button', class: 'pv-drawbtn', 'aria-pressed': 'false', 'aria-label': 'Draw', 'data-pintiv': 'draw' }, icon(ICON_DRAW), h('span', {}, 'Draw'))
       : null;
-    this.drawBtn?.addEventListener('click', () => this.toggleDrawing());
+    this.drawBtn?.addEventListener('click', guard('draw', () => this.toggleDrawing()));
     this.pinsOn = this.on('pins');
     const right = h('div', { class: 'pv-barright' });
     if (this.pinsOn) {
@@ -873,8 +897,8 @@ class Session {
       const right = ev.clientX + 14 + label.offsetWidth > innerWidth - 8;
       label.style.left = `${right ? ev.clientX - 14 - label.offsetWidth : ev.clientX + 14}px`;
       label.style.top = `${ev.clientY - this.barH + 14}px`;
-    }, { passive: true });
-    if (label) this.listen(document.documentElement, 'pointerleave', () => void (label.hidden = true), { passive: true });
+    }, { passive: true }, 'pins');
+    if (label) this.listen(document.documentElement, 'pointerleave', () => void (label.hidden = true), { passive: true }, 'pins');
     // `from` in stage coordinates (the page is live, so the stage's are the page's less barH).
     const fromStage = fromNow ? { ...fromNow, top: fromNow.top - this.barH } : null;
     // A button the bar covers has no prompt.
@@ -899,42 +923,42 @@ class Session {
         this.prompting = false;
         prompt.remove();
       };
-      this.listen(window, 'pointerdown', hide, { capture: true, passive: true });
-      this.listen(this.layer, 'keydown', hide);
+      this.listen(window, 'pointerdown', hide, { capture: true, passive: true }, 'pins');
+      this.listen(this.layer, 'keydown', hide, undefined, 'pins');
       // It points at the button where it was: a scroll moves the button away from it. From the next
       // frame (the scroll that moved the page below the bar is dispatched in this one).
-      requestAnimationFrame(() => {
-        if (!this.ended && this.prompting) this.listen(window, 'scroll', hide, { capture: true, passive: true });
-      });
+      requestAnimationFrame(guard('pins', () => {
+        if (!this.ended && this.prompting) this.listen(window, 'scroll', hide, { capture: true, passive: true }, 'pins');
+      }));
     } else if (phone) {
       const toast = h('div', { class: 'pv-toast pv-hinttoast', role: 'status' }, hint);
       this.toast = toast;
       this.layer.append(toast);
-      setTimeout(() => toast.remove(), 4000);
+      setTimeout(guard('pins', () => toast.remove()), 4000);
     }
-    this.go(this.loadPins());
+    this.go(this.loadPins(), false, 'pins');
     // A press on the page is pin mode's (the capture phase, before the page's own handlers);
     // the page never sees it. Wheel, scrollbars and touch drags are left to the page: nothing here
     // listens to wheel or touchmove on the page.
-    this.listen(window, 'pointerdown', (e) => this.onPagePointer(e as PointerEvent), { capture: true });
+    this.listen(window, 'pointerdown', (e) => this.onPagePointer(e as PointerEvent), { capture: true }, 'pins');
     // Leaving the page while a send is held: it goes now (kept in the outbox, as any unsent feedback is).
-    this.listen(window, 'pagehide', () => safe(() => this.commitHeld()));
+    this.listen(window, 'pagehide', () => safe(() => this.commitHeld()), undefined, 'upload');
     for (const type of PAGE_BLOCKED) {
       // touchstart and touchend can't cancel a scroll from a passive listener, and don't need to.
       const passive = type === 'touchstart' || type === 'touchend';
-      this.listen(window, type, (e) => this.blockPage(e), { capture: true, passive });
+      this.listen(window, type, (e) => this.blockPage(e), { capture: true, passive }, 'pins');
     }
     // A touch the browser took for a scroll (a drag) is no tap: it drops nothing.
-    this.listen(window, 'pointercancel', () => void (this.tapPending = null), { capture: true, passive: true });
-    this.listen(stage, 'keydown', (e) => this.onStageKey(e as KeyboardEvent));
+    this.listen(window, 'pointercancel', () => void (this.tapPending = null), { capture: true, passive: true }, 'pins');
+    this.listen(stage, 'keydown', (e) => this.onStageKey(e as KeyboardEvent), undefined, 'pins');
     // Keys that scroll, while focus is in pintiv's layer (not in a text field).
-    this.listen(this.layer, 'keydown', (e) => this.onScrollKey(e as KeyboardEvent));
+    this.listen(this.layer, 'keydown', (e) => this.onScrollKey(e as KeyboardEvent), undefined, 'pins');
     // No pins layer (it failed to start): the drop and the drawing follow the scroll themselves.
-    if (!this.pins) this.listen(window, 'scroll', () => this.follow(), { capture: true, passive: true });
+    if (!this.pins) this.listen(window, 'scroll', () => this.follow(), { capture: true, passive: true }, 'pins');
     let resizeTimer = 0;
     this.listen(window, 'resize', () => {
       clearTimeout(resizeTimer);
-      resizeTimer = window.setTimeout(() => {
+      resizeTimer = window.setTimeout(guard('pins', () => {
         // The page's scroller can change with the width (a shell on a computer, a document on a
         // phone); not while marks are kept at the old one's scroll.
         // The page's fixed and sticky elements and a shell's height, measured again. The bar's
@@ -956,12 +980,12 @@ class Session {
         }
         this.pins?.schedule();
         this.follow();
-      }, 250);
-    }, { passive: true });
+      }), 250);
+    }, { passive: true }, 'pins');
     this.cleanups.push(() => clearTimeout(resizeTimer));
     // Leaving the page (a navigation, or into the back-forward cache): pintiv closes, and the page's
     // layout is put back as it goes.
-    this.listen(window, 'pagehide', () => this.end());
+    this.listen(window, 'pagehide', () => this.end(), undefined, 'pins');
     safe(() => this.setPageCursor());
     // The pintiv button (outside the layer) stays in Tab's cycle while comments are on.
     this.cleanups.push(trapFocus(this.layer, () => (this.ctx.button ? [this.ctx.button] : [])));
@@ -1197,7 +1221,7 @@ class Session {
       // then. Any other failure (or an older API that refuses even yours): none this time, quietly.
       if (r.featureOff && on) {
         this.pinsOff();
-        this.go(this.loadPins());
+        this.go(this.loadPins(), false, 'pins');
       }
       return;
     }
@@ -1301,7 +1325,7 @@ class Session {
     saveFilters(storageKey(this.ctx.options.projectKey, this.ctx.apiBase), this.filters);
     this.filterBtn?.setCount(this.badge());
     this.ctx.emit('pinsScopeChanged', { scope });
-    this.go(this.loadPins());
+    this.go(this.loadPins(), false, 'pins');
   }
 
   private showFilters(): void {
@@ -1328,7 +1352,7 @@ class Session {
         this.filterBtn?.setCount(this.badge());
         if (scopeChanged) this.ctx.emit('pinsScopeChanged', { scope: next.scope });
         this.ctx.emit('pinsFiltersApplied', { count: this.badge() });
-        this.go(this.loadPins());
+        this.go(this.loadPins(), false, 'pins');
       },
       onClose: () => {
         this.filtersPanel = null;
@@ -1370,7 +1394,7 @@ class Session {
         this.closeThread();
         this.pinList = this.pinList.filter((p) => p.id !== pin.id);
         safe(() => this.drawPins());
-        this.go(this.loadPins());
+        this.go(this.loadPins(), false, 'pins');
       },
       onChange: (st) => {
         pin.upvotes = st.upvotes;
@@ -1492,7 +1516,7 @@ class Session {
     // page's scroller under the pointer. Non-passive, and only while drawing: it has to cancel the
     // wheel's own scroll (which would move the document under a shell's main panel) to move that
     // scroller instead.
-    const wheel = (e: Event): void => this.onDrawWheel(e as WheelEvent);
+    const wheel = guard('draw', (e: Event): void => this.onDrawWheel(e as WheelEvent));
     stage.addEventListener('wheel', wheel, { passive: false });
     this.drawing = openDrawing({
       stage,
@@ -1553,7 +1577,7 @@ class Session {
     const id = e.pointerId;
     let box: HTMLElement | null = null;
     let end = start;
-    const move = (ev: Event): void => {
+    const move = guard('pins', (ev: Event): void => {
       const p = ev as PointerEvent;
       if (p.pointerId !== id) return;
       end = { x: clamp(p.clientX, 0, stage.clientWidth), y: clamp(p.clientY, barH, barH + stage.clientHeight) };
@@ -1564,7 +1588,7 @@ class Session {
         this.marks.push(box);
       }
       placeBox(box, { x: start.x, y: start.y - barH }, { x: end.x, y: end.y - barH });
-    };
+    });
     const off = (): void => {
       window.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointercancel', cancel, true);
@@ -1589,14 +1613,14 @@ class Session {
         this.drop(start, null);
       }
     };
-    const cancel = (ev: Event): void => {
+    const cancel = guard('pins', (ev: Event): void => {
       if ((ev as PointerEvent).pointerId !== id) return;
       off();
       if (box) {
         box.remove();
         this.marks = this.marks.filter((m) => m !== box);
       }
-    };
+    });
     window.addEventListener('pointermove', move, true);
     window.addEventListener('pointercancel', cancel, true);
     this.gestureUp = up;
@@ -1790,19 +1814,90 @@ class Session {
     const drawChip = this.drawBtn
       ? chip({ icon: CHIP_ICONS.draw, text: FIELD_TEXT.draw, label: FIELD_TEXT.drawLabel, toggle: true, on: this.drawModel.marks.length > 0, data: 'chip-draw', onClick: () => this.toggleDrawing() })
       : null;
-    // Updates: only someone identified can get them by email (anonymous visitors get none).
+    // Updates: only someone identified can get them by email (anonymous visitors get none). When
+    // the site's own identity covers them (the config's `updates`, for this person), they start on
+    // and go to that email: clicking the switch while on says where (the popover), and the popover
+    // turns them off for this feedback; the switch turns them back on. No sign-in either way.
+    // Who is covered is asked again on each click and when identify() changes the person (the
+    // newest config, the token now): never someone else's email.
     const identified = tokenOf(safe(() => ctx.headers())) !== null;
+    const coverNow = (): { email: string } | null =>
+      safe(() => appUpdates(ctx.latest?.() ?? ctx.config, tokenOf(ctx.headers()))) ?? null;
+    let covered = coverNow();
     if (identified && updates === null) updates = true;
+    let updatesPop: Popover | null = null;
+    const renderUpdates = (): void => {
+      if (!updatesChip) return;
+      const on = updates === true;
+      updatesChip.set(on);
+      updatesChip.label(covered && on ? UPDATES_TEXT.onCovered : FIELD_TEXT.updates, covered ? UPDATES_TEXT.coveredLabel : FIELD_TEXT.updatesLabel);
+      updatesChip.el.dataset.covered = String(covered !== null);
+      // A popup only while a click opens one (covered and on).
+      if (covered && on) {
+        updatesChip.el.setAttribute('aria-haspopup', 'true');
+        updatesChip.el.setAttribute('aria-expanded', String(updatesPop !== null));
+      } else {
+        updatesChip.el.removeAttribute('aria-haspopup');
+        updatesChip.el.removeAttribute('aria-expanded');
+      }
+    };
+    const setUpdates = (on: boolean): void => {
+      updates = on;
+      renderUpdates();
+      ctx.emit('updatesToggled', { on, via: covered ? 'app' : 'pintiv' });
+      if (covered) this.announce(on ? UPDATES_TEXT.on : UPDATES_TEXT.off);
+    };
+    const openUpdates = (): void => {
+      const c = covered;
+      if (!c || !updatesChip) return;
+      closePop();
+      const p = updatesPopover({
+        anchor: updatesChip.el,
+        layer: this.layer,
+        email: c.email,
+        site: siteName(),
+        phone,
+        onTurnOff: () => {
+          setUpdates(false);
+          if (!phone) updatesChip.el.focus({ preventScroll: true });
+        },
+        onClose: () => {
+          if (pop === p) pop = null;
+          if (updatesPop === p) updatesPop = null;
+        },
+      });
+      pop = p;
+      updatesPop = p;
+      // On a phone the field keeps the focus (and the keyboard): the popover's words are said.
+      if (phone) this.announce(p.el.getAttribute('aria-label') ?? '');
+      ctx.emit('updatesPopoverShown');
+    };
+    /** The person may have changed (identify()), or a newer config come: covered again, or not. */
+    const recover = (): void => {
+      const now = coverNow();
+      if (now?.email === covered?.email) return;
+      if (updatesPop) closePop();
+      covered = now;
+      renderUpdates();
+    };
     const updatesChip = identified
       ? chip({ icon: CHIP_ICONS.updates, text: FIELD_TEXT.updates, label: FIELD_TEXT.updatesLabel, toggle: true, on: updates === true, data: 'chip-updates', onClick: () => {
-          updates = !(updates ?? true);
-          updatesChip?.set(updates);
+          recover();
+          if (covered && updates === true) {
+            // On: the popover says where they go (a second click closes it).
+            if (updatesPop) closePop();
+            else openUpdates();
+            return;
+          }
+          setUpdates(!(updates ?? true));
         } })
       : null;
+    renderUpdates();
+    this.composerIdentity = recover;
     f.switches.append(...[shotChip.el, tray ? imagesChip.el : null, drawChip?.el ?? null, updatesChip?.el ?? null].filter((e): e is HTMLButtonElement => e !== null));
     this.composerDraw = drawChip;
     renderShot();
-    capP.then((c) => {
+    capP.then(guard('sheet', (c: Capture | null) => {
       cap = c;
       if (this.composer !== box_) return;
       // The capture failed (or the page moved first): no screenshot to review.
@@ -1812,7 +1907,7 @@ class Session {
         shotChip.label(FIELD_TEXT.noScreenshot);
         shotChip.el.setAttribute('aria-label', FIELD_TEXT.noScreenshot);
       }
-    }, () => undefined);
+    }), () => undefined);
     const sentWith = [
       safe(() => new URL(location.href).pathname) ?? '/',
       ua.browser,
@@ -1962,31 +2057,31 @@ class Session {
       };
       discard.addEventListener('click', () => safe(() => this.closeComposer()));
       keep.addEventListener('click', () => safe(stopAsking));
-      asking.addEventListener('keydown', (e) => {
+      asking.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
         if (e.key !== 'Escape') return;
         e.preventDefault();
         e.stopPropagation();
         // A second Esc: discard, as the first one asked.
         safe(() => this.closeComposer());
-      });
+      }));
       box_.insertBefore(asking, f.similarBox);
       place();
       keep.focus({ preventScroll: true });
     };
     // Safari sends the Enter that commits a composition after compositionend: skip that one too.
     let composing = false;
-    text.addEventListener('compositionstart', () => void (composing = true));
-    text.addEventListener('compositionend', () => void setTimeout(() => (composing = false), 0));
-    text.addEventListener('keydown', (e) => {
+    text.addEventListener('compositionstart', guard('sheet', () => void (composing = true)));
+    text.addEventListener('compositionend', guard('sheet', () => void setTimeout(guard('sheet', () => (composing = false)), 0)));
+    text.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
       if (isSendKey(e, composing)) {
         e.preventDefault();
         safe(submit);
       }
-    });
+    }));
     // Esc anywhere in the field (the text, ⋯, Send, a switch, an image's ✕): an open ⋯ popover
     // closes first (focus back on ⋯); else with text or images it asks first; else it bubbles to
     // the session, which closes the field.
-    box_.addEventListener('keydown', (e) => {
+    box_.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
       safe(() => {
         if (pop) {
@@ -2003,7 +2098,7 @@ class Session {
           ask();
         }
       });
-    });
+    }));
     const unwire = tray ? safe(() => wireDropAndPaste(box_, tray)) : null;
     // On a phone the page stays undimmed behind the dock, and a tap outside the field while the
     // keyboard is up only puts the keyboard away (the dock drops to the bottom, a tap on the field
@@ -2032,6 +2127,7 @@ class Session {
     this.composerCleanup = () => {
       untrap();
       closePop();
+      if (this.composerIdentity === recover) this.composerIdentity = null;
       dock?.destroy();
       dock = null;
       spacer?.remove();
@@ -2051,6 +2147,8 @@ class Session {
       const pt = this.dropPoint(drop);
       const r = drop.el?.isConnected ? drop.el.getBoundingClientRect() : null;
       positionComposer(box_, pt, r, this.barH);
+      // The Updates popover follows its switch (the field follows its pin as the page scrolls).
+      if (updatesPop) updatesPop.place?.();
     };
     this.placeComposer = place;
     if (phone) {
@@ -2358,7 +2456,7 @@ class Session {
     if (!this.sentAny) {
       this.sentAny = true;
       const done = h('button', { type: 'button', class: 'pv-done', 'data-pintiv': 'done' }, h('span', { class: 'pv-done-tick', 'aria-hidden': 'true' }, '✓'), SEND_TEXT.done);
-      done.addEventListener('click', () => this.turnOff('done'));
+      done.addEventListener('click', guard('sheet', () => this.turnOff('done')));
       if (this.leaveBtn?.isConnected) this.leaveBtn.replaceWith(done);
       this.leaveBtn = done;
     }
@@ -2395,7 +2493,7 @@ class Session {
       this.hintEl?.parentElement?.classList.add('pv-bar-sent');
     }
     this.pins?.schedule();
-    this.noteTimer = window.setTimeout(() => {
+    this.noteTimer = window.setTimeout(guard('sheet', () => {
       this.sentToast?.close();
       this.sentToast = null;
       this.sentNote = null;
@@ -2403,7 +2501,7 @@ class Session {
       this.hintEl?.parentElement?.classList.remove('pv-bar-sent');
       this.setHint(phone ? '' : FIELD_TEXT.hint);
       this.pins?.schedule();
-    }, SENT_NOTE_MS);
+    }), SENT_NOTE_MS);
   }
 
   /** The bar's usual hint; shown now unless a comment box or thread has its own. */
@@ -2457,9 +2555,9 @@ class Session {
       return;
     }
     clearTimeout(this.fullIdle);
-    this.fullIdle = window.setTimeout(() => {
+    this.fullIdle = window.setTimeout(guard('upload', () => {
       if (this.fullCache === e && e.users === 0) this.dropFull();
-    }, FULL_IDLE_MS);
+    }), FULL_IDLE_MS);
   }
 
   /** The meta for a send, with the shot (or none). */
@@ -2701,7 +2799,7 @@ class Session {
     this.restyle();
     this.renderNotice();
     // The server's number: the pins again, and the sent one swaps in.
-    if (job.state === 'sent') this.go(this.loadPins());
+    if (job.state === 'sent') this.go(this.loadPins(), false, 'pins');
   }
 
   /** This page's saved sends that are no longer kept (another tab sent or dropped them): their pins follow. */
@@ -2711,10 +2809,10 @@ class Session {
       const key = job.item?.key ?? job.key;
       if (ob.leasedElsewhere(key)) {
         // Another tab is sending it now: look again once it's done (its hint may not change again).
-        if (!this.ended && !this.recheckTimer) this.recheckTimer = window.setTimeout(() => {
+        if (!this.ended && !this.recheckTimer) this.recheckTimer = window.setTimeout(guard('upload', () => {
           this.recheckTimer = 0;
           this.go(this.recheckSaved());
-        }, OTHER_POLL_MS);
+        }), OTHER_POLL_MS);
         continue;
       }
       if (await ob.has(key)) continue;
@@ -2728,7 +2826,7 @@ class Session {
     if (this.ended) return;
     safe(() => this.drawPins());
     this.renderNotice();
-    this.go(this.loadPins());
+    this.go(this.loadPins(), false, 'pins');
   }
 
   /**
@@ -2745,7 +2843,7 @@ class Session {
       if (this.ended) return;
       this.restyle();
       this.renderNotice();
-      this.go(this.loadPins());
+      this.go(this.loadPins(), false, 'pins');
       return;
     }
     if (c.why === 'refused') {
@@ -2790,7 +2888,7 @@ class Session {
         return;
       }
       if (ob.leasedElsewhere(key)) {
-        if (!this.ended) setTimeout(() => this.go(look()), OTHER_POLL_MS);
+        if (!this.ended) setTimeout(guard('upload', () => this.go(look())), OTHER_POLL_MS);
         return;
       }
       const kept = (await ob.list()).find((i) => i.key === key);
@@ -2812,13 +2910,13 @@ class Session {
       if (this.ended) return;
       this.restyle();
       this.renderNotice();
-      if (job.state === 'sending') this.go(this.loadPins());
+      if (job.state === 'sending') this.go(this.loadPins(), false, 'pins');
     };
     if (!this.ended) {
       this.restyle();
       this.renderNotice();
     }
-    setTimeout(() => this.go(look()), OTHER_POLL_MS);
+    setTimeout(guard('upload', () => this.go(look())), OTHER_POLL_MS);
   }
 
   private restyle(): void {
@@ -2846,8 +2944,8 @@ class Session {
     const canRetry = failed.some((j) => !j.refused);
     const retry = canRetry ? h('button', { type: 'button', class: 'pv-nbtn', 'data-pintiv': 'notice-retry' }, SEND_TEXT.retry) : null;
     const discard = h('button', { type: 'button', class: 'pv-nbtn', 'data-pintiv': 'notice-discard' }, SEND_TEXT.discard);
-    retry?.addEventListener('click', () => this.retryFailed());
-    discard.addEventListener('click', () => this.discardFailed());
+    retry?.addEventListener('click', guard('upload', () => this.retryFailed()));
+    discard.addEventListener('click', guard('upload', () => this.discardFailed()));
     const el = this.noticeEl ?? h('div', { class: 'pv-notice', role: 'alert', 'data-pintiv': 'send-notice' });
     el.replaceChildren(...[h('span', { class: 'pv-ntext' }, msg + more), retry, discard].filter((e): e is HTMLElement => e !== null));
     el.style.top = `${this.barH + 8}px`;

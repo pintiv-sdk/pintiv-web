@@ -4,6 +4,7 @@
 // Bounded: 3 tries at most, 30 s each. The result says how it ended, so a send the server refused
 // (a 4xx other than 408 or 429: it would refuse it again) is told apart from one that may still go.
 import { appendImages } from './api.ts';
+import { guard } from './diagnostics.ts';
 
 export const MAX_TRIES = 3;
 const TIMEOUT_MS = 30_000;
@@ -15,7 +16,7 @@ export function idempotencyKey(): string {
     : Array.from(c.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(guard('upload', r), ms));
 
 /** Whether a status is worth another try with the same key. */
 export const retryable = (status: number): boolean => status === 0 || status === 408 || status === 429 || status >= 500;
@@ -79,7 +80,7 @@ export async function sendSubmission(
   for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
     if (stop()) break;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const timer = setTimeout(guard('upload', () => ctrl.abort()), TIMEOUT_MS);
     code = null;
     try {
       const body = new FormData();

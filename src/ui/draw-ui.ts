@@ -4,6 +4,7 @@
 // DrawingMode, DrawingViews and DrawingStrings. Every listener catches its own errors.
 import type { CoreContext } from '../shared/types.ts';
 import type { Icon } from '../shared/svg.ts';
+import { guard } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 import { DRAW_COLORS, DRAW_HEX, DRAW_TOOLS, rectOf, type DrawColor, type DrawingModel, type DrawMark, type DrawTool } from './draw.ts';
 
@@ -192,13 +193,7 @@ export function openDrawing(o: DrawingOptions): DrawingHandle {
   };
   const offs: (() => void)[] = [];
   const on = (t: EventTarget, type: string, fn: (e: Event) => void, opts?: AddEventListenerOptions): void => {
-    const safe = (e: Event): void => {
-      try {
-        fn(e);
-      } catch {
-        // dropped
-      }
-    };
+    const safe = guard('draw', fn);
     t.addEventListener(type, safe, opts);
     offs.push(() => t.removeEventListener(type, safe, opts));
   };
@@ -296,7 +291,7 @@ export function openDrawing(o: DrawingOptions): DrawingHandle {
   };
   const schedule = (): void => {
     if (frame) return;
-    if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(paint);
+    if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(guard('draw', paint));
     else paint();
   };
   const stopFrame = (): void => {

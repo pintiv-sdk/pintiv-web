@@ -4,16 +4,17 @@
 // images. Each message's text, images and reactions start under its author's name (the 24 px avatar
 // and the 8 px gap); a reaction shows as a chip once someone gave it (any emoji), and ☺ (after the
 // chips, or on a hovered message) opens the emoji picker. Never anyone else's screenshot or images:
-// the thread has none. Every listener and async path catches its errors; nothing is logged; requests
-// are only ever made on open or on a click (no retry loop), and at most one per comment and emoji,
-// one upvote, one reply, one edit or delete at a time.
+// the thread has none. Every listener and async path catches its errors (pintiv's own go to
+// diagnostics.ts); nothing is logged; requests are only ever made on open or on a click (no retry
+// loop), and at most one per comment and emoji, one upvote, one reply, one edit or delete at a time.
 import type { CoreContext, PintivEvent, PintivEventProperties, SdkConfig } from '../shared/types.ts';
 import type { Icon } from '../shared/svg.ts';
-import { api, emojiKey, type Author, type Reaction, type ReactionFrom, type Thread, type ThreadImage } from './api.ts';
+import { api, emojiKey, type Author, type Byline, type Reaction, type ReactionFrom, type Thread, type ThreadImage } from './api.ts';
 import { statusChip } from './chip.ts';
 import { openEmojiPicker, type PickerHandle, type PickFrom } from './emoji/load.ts';
 import { isUpvoteEmoji, REACTION_TEXT, reactedIn, setChip, shownReactions, UPVOTE_EMOJI, withReaction } from './reactions.ts';
 import { setUpvoteBox, upvoteBox } from './upvote.ts';
+import { guard, settle } from './diagnostics.ts';
 import { h, icon, trapFocus } from './dom.ts';
 import { CHIP_ICONS, growField, isSendKey } from './field.ts';
 import { ICON_CLOSE, ICON_MARK, ICON_SEND } from './icons.ts';
@@ -67,12 +68,24 @@ export const THREAD_TEXT = {
 export { reactionLabel } from './reactions.ts';
 
 /**
- * Who wrote it, as people see it (no tester is ever named): the feedback's own author is "A tester"
- * (or "You"); another tester's reply is "Another tester"; "You" and "The team" either way.
+ * Someone else's byline the server named (`identified`: a person the site identified, with the
+ * name it gives), or its "A tester" / "Another tester" (`tester`); null for anything else, and for
+ * your own and the team's messages, which show as before whatever a byline says.
  */
-export function authorLabel(author: Author, as: 'comment' | 'reply'): string {
+const otherByline = (author: Author, byline: Byline | null | undefined): Byline | null =>
+  author === 'tester' && (byline?.kind === 'identified' || byline?.kind === 'tester') ? byline : null;
+
+/**
+ * Who wrote it, as people see it. Someone else's message shows the server's byline as it comes
+ * (a person the site identified by the name the server gives, or "A tester"); with none (an older
+ * server), the feedback's own author is "A tester" and another tester's reply "Another tester".
+ * "You" and "The team" either way.
+ */
+export function authorLabel(author: Author, as: 'comment' | 'reply', byline?: Byline | null): string {
   if (author === 'you') return THREAD_TEXT.you;
   if (author === 'team') return THREAD_TEXT.team;
+  const b = otherByline(author, byline);
+  if (b) return b.name;
   return as === 'reply' ? THREAD_TEXT.anotherTester : THREAD_TEXT.tester;
 }
 
@@ -86,10 +99,13 @@ const firstLetter = (s: string): string => (Array.from(s.trim())[0] ?? '').toUpp
 
 /**
  * The avatar: the pintiv mark for you (white on brand blue) and for testers (grey); the
- * team's initial. Decorative: the name is beside it.
+ * team's initial; a person the site identified gets the initial the server gives, in a round
+ * avatar of their own. Decorative: the name is beside it.
  */
-export function avatar(who: Author, teamInitial: string | null = null): HTMLElement {
+export function avatar(who: Author, teamInitial: string | null = null, byline?: Byline | null): HTMLElement {
   if (who === 'team') return h('span', { class: 'pv-av pv-av-team', 'aria-hidden': 'true' }, firstLetter(teamInitial ?? THREAD_TEXT.team) || 'T');
+  const b = otherByline(who, byline);
+  if (b?.kind === 'identified') return h('span', { class: 'pv-av pv-av-id', 'aria-hidden': 'true', 'data-initial': '' }, b.initial);
   return h('span', { class: who === 'you' ? 'pv-av pv-av-me' : 'pv-av', 'aria-hidden': 'true', 'data-mark': '' }, icon(ICON_MARK(11, 13)));
 }
 
@@ -150,6 +166,8 @@ export interface ThreadPreview {
   createdAt?: string | null;
   editedAt?: string | null;
   reactions?: Reaction[];
+  /** Who wrote it, as the server gives it (a Pin has it from newer servers). */
+  byline?: Byline;
 }
 
 export interface ThreadState {
@@ -221,6 +239,8 @@ interface Msg {
   createdAt: string | null;
   editedAt: string | null;
   images?: ThreadImage[] | undefined;
+  /** Who wrote it, as the server gives it (absent from older servers). */
+  byline?: Byline | undefined;
 }
 
 const ICON_MORE: Icon = [16, 16, '0 0 24 24', ['circle', { cx: 5, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 12, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 19, cy: 12, r: 2, fill: 'currentColor' }]];
@@ -276,22 +296,13 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     return 'activeElement' in r ? ((r as Document | ShadowRoot).activeElement ?? null) : null;
   };
 
-  const guard =
-    <E extends Event>(fn: (e: E) => void) =>
-    (e: E): void => {
-      try {
-        fn(e);
-      } catch {
-        // never into the page
-      }
-    };
   const on = <E extends Event>(t: EventTarget, type: string, fn: (e: E) => void): void => {
-    const g = guard(fn) as EventListener;
+    const g = guard('thread', fn) as EventListener;
     t.addEventListener(type, g);
     cleanups.push(() => t.removeEventListener(type, g));
   };
   /** For elements rebuilt on each render: dropped with them (no cleanup to keep). */
-  const onEl = <E extends Event>(t: EventTarget, type: string, fn: (e: E) => void): void => t.addEventListener(type, guard(fn) as EventListener);
+  const onEl = <E extends Event>(t: EventTarget, type: string, fn: (e: E) => void): void => t.addEventListener(type, guard('thread', fn) as EventListener);
   const emit = (event: PintivEvent, props?: PintivEventProperties): void => {
     try {
       ctx.emit(event, props);
@@ -371,7 +382,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   }
 
   const author = (): Author => (thread ? thread.author : pv?.mine ? 'you' : 'tester');
-  const nameOf = (a: Author, as: 'comment' | 'reply'): string => (a === 'team' ? (teamName ?? THREAD_TEXT.team) : authorLabel(a, as));
+  const nameOf = (a: Author, as: 'comment' | 'reply', b?: Byline): string => (a === 'team' ? (teamName ?? THREAD_TEXT.team) : authorLabel(a, as, b));
   /** The team acted after this message (a team reply after it): the server would say edit_closed. */
   const teamAfter = (id: string): boolean => {
     const rs = thread?.replies ?? [];
@@ -381,7 +392,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   const canManage = (id: string): boolean => load === 'loaded' && !closedIds.has(id) && !teamAfter(id);
   const msgOf = (id: string): Msg | null => {
     if (!thread) return null;
-    if (id === feedbackId) return { id, author: thread.author, as: 'comment', text: thread.comment, createdAt: thread.createdAt, editedAt: thread.editedAt, images: thread.images };
+    if (id === feedbackId) return { id, author: thread.author, as: 'comment', text: thread.comment, createdAt: thread.createdAt, editedAt: thread.editedAt, images: thread.images, byline: thread.byline };
     const r = thread.replies.find((x) => x.id === id);
     return r ? { ...r, as: 'reply' } : null;
   };
@@ -478,6 +489,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     pickerTok = tok;
     void openEmojiPicker({
       anchor: btn,
+      // The picker's listeners and callbacks: what they throw is pintiv's own error.
+      guard: (fn) => guard('sheet', fn),
       // A phone's sheet goes in pintiv's layer: the docked box is transformed and clips its
       // overflow, so a fixed sheet inside it would be placed against the box and cut off.
       mount: phone ? o.layer : box,
@@ -612,10 +625,10 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     onEl<KeyboardEvent>(ta, 'keydown', (e) => {
       if (!isSendKey(e, composing)) return;
       e.preventDefault();
-      void saveEdit(m.id);
+      settle('thread', saveEdit(m.id));
     });
     onEl(cancel, 'click', () => endMode(m.id));
-    onEl(save, 'click', () => void saveEdit(m.id));
+    onEl(save, 'click', () => settle('thread', saveEdit(m.id)));
     return h('div', { class: 'pv-th-editw' }, ta, h('div', { class: 'pv-th-btns' }, cancel, save));
   };
 
@@ -625,7 +638,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     const del = h('button', { type: 'button', class: 'pv-th-btn pv-th-del', disabled: busy }, THREAD_TEXT.del);
     if (busy) del.setAttribute('aria-busy', 'true');
     onEl(cancel, 'click', () => endMode(m.id));
-    onEl(del, 'click', () => void remove(m.id));
+    onEl(del, 'click', () => settle('thread', remove(m.id)));
     return h('div', { class: 'pv-th-confirm', role: 'group', 'aria-label': q }, h('p', {}, q), h('div', { class: 'pv-th-btns' }, cancel, del));
   };
 
@@ -635,8 +648,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     const who = h(
       'div',
       { class: 'pv-th-who' },
-      avatar(m.author, teamName),
-      h('b', {}, nameOf(m.author, m.as)),
+      avatar(m.author, teamName, m.byline),
+      h('b', {}, nameOf(m.author, m.as, m.byline)),
       m.author === 'team' && h('span', { class: 'pv-th-tag' }, THREAD_TEXT.teamTag),
       age && h('span', { class: 'pv-th-age' }, age),
     );
@@ -684,6 +697,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
           text: pv?.preview ?? '',
           createdAt: pv?.createdAt ?? null,
           editedAt: pv?.editedAt ?? null,
+          byline: pv?.byline,
         },
       ),
     );
@@ -732,7 +746,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     errBox.replaceChildren();
     if (!replyFailed) return;
     const retry = h('button', { type: 'button', class: 'pv-th-retry' }, THREAD_TEXT.replyFailed);
-    onEl(retry, 'click', () => void submit());
+    onEl(retry, 'click', () => settle('thread', submit()));
     errBox.append(retry);
   };
 
@@ -1119,7 +1133,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   on(closeBtn, 'click', () => o.onClose());
   on(headMore, 'click', () => (menuBtn === headMore ? closeMenu(true) : openMenu(feedbackId, headMore)));
   on(attach, 'click', () => tray?.openPicker());
-  on(send, 'click', () => void submit());
+  on(send, 'click', () => settle('thread', submit()));
   on(text, 'input', () => {
     // The field grows with the text (up to 4 lines); at most MAX_REPLY code points.
     if (text.value.length > MAX_REPLY && Array.from(text.value).length > MAX_REPLY) text.value = Array.from(text.value).slice(0, MAX_REPLY).join('');
@@ -1134,13 +1148,13 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   // Safari sends the Enter that commits a composition after compositionend: skip that one too.
   const wireComposing = (ta: HTMLTextAreaElement, add: typeof onEl): void => {
     add(ta, 'compositionstart', () => void (composing = true));
-    add(ta, 'compositionend', () => void setTimeout(() => (composing = false), 0));
+    add(ta, 'compositionend', () => void setTimeout(guard('thread', () => (composing = false)), 0));
   };
   wireComposing(text, on);
   on<KeyboardEvent>(text, 'keydown', (e) => {
     if (isSendKey(e, composing)) {
       e.preventDefault();
-      void submit();
+      settle('thread', submit());
     }
   });
   // A click outside the open menu or picker closes it.
@@ -1184,7 +1198,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   // read earlier still, on the window.
   let pickerAtPress = false;
   if (scrim) {
-    const atPress = guard(() => void (pickerAtPress = pickerOpen()));
+    const atPress = guard('thread', () => void (pickerAtPress = pickerOpen()));
     window.addEventListener('pointerdown', atPress, true);
     cleanups.push(() => window.removeEventListener('pointerdown', atPress, true));
   }
@@ -1285,7 +1299,7 @@ export const THREAD_CSS = `
 .pv-th-reacts .pv-th-add[data-tip]:hover::after,.pv-th-reacts .pv-th-add[data-tip]:focus-visible::after{left:0;right:auto}
 .pv-th-mw .pv-th-add[aria-expanded=true]::after{display:none}
 .pv-th-who{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--pv-muted)}
-.pv-th-who b{font-size:13px;font-weight:600;color:var(--pv-ink)}
+.pv-th-who b{font-size:13px;font-weight:600;color:var(--pv-ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv-th-who .pv-th-mw{margin-left:auto}
 .pv-th-msg .pv-th-who .pv-th-more{opacity:0}
 .pv-th-msg:hover .pv-th-more,.pv-th-msg .pv-th-more:focus-visible,.pv-th-msg .pv-th-more[aria-expanded=true]{opacity:1}
@@ -1293,6 +1307,7 @@ export const THREAD_CSS = `
 .pv-av{width:24px;height:24px;border-radius:50%;flex:none;display:grid;place-items:center;background:#e8eaf2;color:#7a7f9c;font-size:11px;font-weight:700}
 .pv-av svg{width:11px;height:13px}
 .pv-av-me,.pv-av-team{background:var(--pv-blue);color:#fff}
+.pv-av-id{background:#fde2c8;color:#040838;font-size:12px;font-weight:600;overflow:hidden}
 .pv-th-tag{background:var(--pv-tile);color:var(--pv-link);border-radius:10px;padding:3px 8px;font-size:12px;font-weight:500}
 .pv-th-body{font-size:14px;line-height:1.3;white-space:pre-wrap;overflow-wrap:anywhere}
 .pv-th-edited{color:var(--pv-muted);font-size:12px}

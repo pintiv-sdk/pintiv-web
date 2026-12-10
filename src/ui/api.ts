@@ -4,6 +4,7 @@
 // quiet; `403 feature_off` comes back as `featureOff` so the caller falls back quietly.
 import type { CoreContext } from '../shared/types.ts';
 import { ONE_EMOJI } from '../shared/emoji.ts';
+import { guard } from './diagnostics.ts';
 
 const TIMEOUT_MS = 15_000;
 /** A multipart upload (images) gets TIMEOUT_MS plus this per MB of body, at most UPLOAD_MAX_MS. */
@@ -14,6 +15,20 @@ const MAX_BODY = 512 * 1024;
 
 export type FeedbackType = 'idea' | 'problem' | null;
 export type Author = 'tester' | 'you' | 'team';
+
+/**
+ * Who wrote it, as the SDK shows it to this caller (the API's SdkByline): the server works out the
+ * name and its initial, and the SDK shows them as they are, with no naming rules of its own.
+ * `identified`: someone the site identified (a name from its identity token); `tester`: anyone
+ * else ("A tester", "Another tester"); `you` and `team` as before. Absent from older servers.
+ */
+export interface Byline {
+  kind: 'you' | 'identified' | 'tester' | 'team';
+  /** The display name (1 to 160 code points). */
+  name: string;
+  /** The name's first character, for the avatar (1 to 16 code points). */
+  initial: string;
+}
 
 export interface PinAnchor {
   target: string;
@@ -48,6 +63,8 @@ export interface Pin {
   editedAt: string | null;
   /** The feedback's reactions: each emoji's count and whether the caller gave it (👍 is the upvote); empty when the server didn't say. */
   reactions: Reaction[];
+  /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
+  byline?: Byline;
 }
 
 /** Deprecated: the five fixed reactions' old keys, still on those five emoji's entries. Read `emoji`. */
@@ -103,6 +120,8 @@ export interface ThreadReply {
   images?: ThreadImage[];
   /** Its reactions (👍 here is an ordinary reaction); empty when it has none or the server didn't say. */
   reactions: Reaction[];
+  /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
+  byline?: Byline;
 }
 
 export interface Thread {
@@ -122,6 +141,8 @@ export interface Thread {
   /** The comment's images, only when it's the caller's own (absent otherwise). */
   images?: ThreadImage[];
   replies: ThreadReply[];
+  /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
+  byline?: Byline;
 }
 
 export interface UpvoteState {
@@ -135,6 +156,8 @@ export interface SimilarItem {
   statusId: string | null;
   upvotes: number;
   upvoted: boolean;
+  /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
+  byline?: Byline;
 }
 
 export interface MyFeedbackItem {
@@ -145,6 +168,8 @@ export interface MyFeedbackItem {
   teamReplies: number;
   hasNewReply: boolean;
   createdAt: string;
+  /** Always "You" here (every item is the caller's own); absent from older servers. */
+  byline?: Byline;
 }
 
 /**
@@ -208,6 +233,24 @@ const optText = (v: unknown, max: number): string | null => (typeof v === 'strin
 const kind = (v: unknown): FeedbackType => (v === 'idea' || v === 'problem' ? v : null);
 const date = (v: unknown): string | null => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null);
 const statusId = (v: unknown): string | null => (uuid(v) ? v.toLowerCase() : null);
+const BYLINE_KINDS: readonly unknown[] = ['you', 'identified', 'tester', 'team'];
+/** A string of 1 to `max` code points, as the server sent it (never trimmed or cut); else null. */
+const exact = (v: unknown, max: number): string | null => (typeof v === 'string' && v.length > 0 && Array.from(v).length <= max ? v : null);
+
+/** A byline (SdkByline) as the server sent it, or null when it's absent or malformed (then the SDK shows what it showed before). */
+export function parseByline(v: unknown): Byline | null {
+  if (!isObj(v) || !BYLINE_KINDS.includes(v.kind)) return null;
+  const name = exact(v.name, 160);
+  const initial = exact(v.initial, 16);
+  return name && initial && name.trim() && initial.trim() ? { kind: v.kind as Byline['kind'], name, initial } : null;
+}
+
+/** `{ byline }` when the answer has a valid one, else nothing (absent stays absent). */
+const withByline = (v: Obj): { byline?: Byline } => {
+  const b = parseByline(v.byline);
+  return b ? { byline: b } : {};
+};
+
 const isReactionKey = (v: unknown): v is ReactionKey => typeof v === 'string' && (REACTION_KEYS as readonly string[]).includes(v);
 
 /** UTF-8 bytes of a string (no encoder needed: surrogate pairs are 4, the rest by code unit range). */
@@ -331,6 +374,7 @@ export function parsePin(v: unknown): Pin | null {
     viewport: parseFracRect(v.viewport),
     editedAt: date(v.editedAt),
     reactions: parseReactions(v.reactions),
+    ...withByline(v),
   };
 }
 
@@ -360,7 +404,7 @@ function parseReply(v: unknown): ThreadReply | null {
   const t = text(v.text, 5000);
   const at = date(v.createdAt);
   if (!author || !t || !at) return null;
-  const reply: ThreadReply = { id: v.id.toLowerCase(), author, text: t, createdAt: at, editedAt: date(v.editedAt), reactions: parseReactions(v.reactions) };
+  const reply: ThreadReply = { id: v.id.toLowerCase(), author, text: t, createdAt: at, editedAt: date(v.editedAt), reactions: parseReactions(v.reactions), ...withByline(v) };
   // Images come only on the caller's own reply; absent stays absent.
   if (author === 'you' && Array.isArray(v.images)) reply.images = parseImages(v.images);
   return reply;
@@ -384,6 +428,7 @@ export function parseThread(v: unknown): Thread | null {
     reactions: parseReactions(v.reactions),
     editedAt: date(v.editedAt),
     replies: Array.isArray(v.replies) ? v.replies.slice(-200).map(parseReply).filter((r): r is ThreadReply => r !== null) : [],
+    ...withByline(v),
   };
   // Images come only on the caller's own comment; absent stays absent.
   if (thread.author === 'you' && Array.isArray(v.images)) thread.images = parseImages(v.images);
@@ -446,7 +491,7 @@ export function parseSimilar(v: unknown): SimilarItem[] | null {
     .slice(0, 3)
     .map((i): SimilarItem | null =>
       isObj(i) && uuid(i.id)
-        ? { id: i.id.toLowerCase(), preview: text(i.preview, 140) ?? '', statusId: statusId(i.statusId), upvotes: count(i.upvotes), upvoted: i.upvoted === true }
+        ? { id: i.id.toLowerCase(), preview: text(i.preview, 140) ?? '', statusId: statusId(i.statusId), upvotes: count(i.upvotes), upvoted: i.upvoted === true, ...withByline(i) }
         : null,
     )
     .filter((i): i is SimilarItem => i !== null);
@@ -468,6 +513,7 @@ export function parseMyFeedback(v: unknown): MyFeedbackItem[] | null {
         teamReplies: count(i.teamReplies),
         hasNewReply: i.hasNewReply === true,
         createdAt: at,
+        ...withByline(i),
       };
     })
     .filter((i): i is MyFeedbackItem => i !== null)
@@ -568,8 +614,8 @@ export async function call<T>(
   const ctrl = new AbortController();
   // A FormData goes as is, without a Content-Type: the browser sets it, with the boundary.
   const form = typeof FormData !== 'undefined' && body instanceof FormData;
-  const timer = setTimeout(() => ctrl.abort(), form ? timeoutFor(formBytes(body)) : TIMEOUT_MS);
-  const onAbort = (): void => ctrl.abort();
+  const timer = setTimeout(guard('network', () => ctrl.abort()), form ? timeoutFor(formBytes(body)) : TIMEOUT_MS);
+  const onAbort = guard('network', (): void => ctrl.abort());
   signal?.addEventListener('abort', onAbort);
   try {
     const headers: Record<string, string> = { ...ctx.headers() };

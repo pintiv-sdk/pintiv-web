@@ -4,6 +4,7 @@
 // marks are here; nothing here throws into the page.
 import type { Icon } from '../shared/svg.ts';
 import { sheet } from '../core/button.ts';
+import { guard } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 
 /** How long the Saved and Sent pills show. */
@@ -119,7 +120,7 @@ export function showPill(kind: 'saved' | 'sent', count = 0, root: ShadowRoot | n
       h('span', {}, kind === 'saved' ? OFFLINE_TEXT.saved : OFFLINE_TEXT.sent(Math.max(1, Math.floor(count)))),
     );
     root.append(el);
-    shown = { el, timer: setTimeout(hidePill, PILL_MS) };
+    shown = { el, timer: setTimeout(guard('outbox', hidePill), PILL_MS) };
     return el;
   } catch {
     return null;

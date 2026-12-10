@@ -35,6 +35,7 @@ pintiv.init({
   mask: ['.account-balance'],     // extra CSS selectors to mask in screenshots
   shortcut: 'alt+shift+f',        // the default; false turns it off
   appVersion: '2026.12.1',        // your site's release (1 to 64 characters)
+  diagnostics: true,              // the default; false turns pintiv's error reports off
 });
 ```
 
@@ -69,6 +70,57 @@ document.getElementById('report')?.addEventListener('click', (e) => {
 Each does nothing before `init`, while `pintiv.isEnabled` is false, or when the project turned
 feedback off. Also: `pintiv.setScreen(name)`, `pintiv.identify(token)`, `pintiv.reset()` and
 `pintiv.version`.
+
+## Identify the user, and reset
+
+If your site has its own signed-in users, pass an identity token your backend makes for them:
+
+```ts
+pintiv.identify(token); // null forgets it
+```
+
+The token is an HS256 JWT signed with one of the project's identity secrets, with the claims `sub`
+(the user ID), `iat` and `exp` (at most an hour after `iat`); `nbf`, `orgId`, `orgName`, `name`,
+`email` and `tester` are optional. Make it on your backend, never in the browser, and pass a new
+one before it expires. The SDK keeps it in memory only.
+
+- **`name`**: other people on your site see it on this person's pins (the hover preview) and threads, with a round
+  avatar of its initial, as the project's Names on pins setting shapes it ("Sam R." by default,
+  the full name, or "A tester" when it's off). The server works the name out; the SDK shows it as
+  it comes. The person sees their own as "You", and the team's replies show the team's name.
+- **`email`**: the comment field's Updates switch starts on, and the team's replies and status
+  changes go to that email, with no sign-in. A click on the switch shows "Updates go to <email>"
+  and "From your <site> account. Click to turn off." ("Tap" on phones; <site> is the page's host
+  name without `www.`); a click on
+  that turns updates off for this feedback, and the switch turns them back on. Put an `email` in
+  the token only when your site has verified that the person owns it. Without one, the switch
+  works as before.
+
+Other people never see the email, and neither the name nor the email goes into an event
+(`updatesPopoverShown`, `updatesToggled` with `on` and `via`: `app` or `pintiv`), a log or the
+browser's storage.
+
+Call `pintiv.reset()` when the user signs out. It forgets the identity token and where their update
+emails go, deletes the unsent feedback pintiv keeps for this site, and gives the browser a new
+install ID, so the next person starts anonymous and My feedback shows them nothing of the last
+person's.
+
+## When pintiv hits an error
+
+Nothing pintiv does throws into your page. If pintiv's own code hits an error (in a call of yours,
+its button, its listeners or its feedback UI), the error stays inside pintiv: everything pintiv
+shows closes and its button hides until the page is loaded again, rather than staying on screen
+broken.
+
+pintiv then sends itself one short report per kind of error per page load (at most 10, never
+retried and never stored), with only: `platform` (`web`), `sdkVersion`, `osName` and `osVersion`
+(from the browser's user agent), `kind` (the error's type, such as `TypeError`), `where` (the
+part of pintiv, such as `button` or `capture`), `stack` (pintiv's own stack frames, at most 20:
+never your code's, never a URL or a path) and `count`. No message, nothing about the page,
+nothing about the person and no screenshot; its only pintiv header is `X-Project-Key`.
+
+`diagnostics: false` in `init` (or `data-diagnostics="false"` on the script tag) turns the
+reports off; pintiv still catches its errors and hides its button after one.
 
 ## Masking
 

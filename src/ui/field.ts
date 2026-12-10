@@ -9,7 +9,9 @@
 //   Undo and ✕. The upload waits UNDO_MS, so Undo sends nothing (the session holds the send).
 //
 // The session (index.ts) owns the state; these build the DOM and hold the small rules, so they can
-// be tested on their own. Nothing here throws into the page: every handler is wrapped.
+// be tested on their own. Nothing here throws into the page: every handler is wrapped, and what one
+// throws goes to diagnostics.ts.
+import { guard } from './diagnostics.ts';
 import { h, icon, trapFocus } from './dom.ts';
 import { ICON_CLOSE, ICON_SEND } from './icons.ts';
 import { ICON_CLOUD_OFF, OFFLINE_TEXT } from './offline.ts';
@@ -84,15 +86,6 @@ const ICON_PEN: Icon = [14, 14, '0 0 24 24', ['path', { d: 'M15 5l4 4M3 21v-4L16
 const ICON_BELL: Icon = [14, 14, '0 0 24 24', ['path', { d: 'M6 9a6 6 0 0 1 12 0c0 6 2.5 8 2.5 8h-17S6 15 6 9zM10 20.5a2.2 2.2 0 0 0 4 0', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }]];
 const ICON_MORE: Icon = [16, 16, '0 0 24 24', ['circle', { cx: 5, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 12, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 19, cy: 12, r: 2, fill: 'currentColor' }]];
 
-/** Runs a handler, dropping anything it throws. */
-const guard = <A extends unknown[]>(fn: (...a: A) => void) => (...a: A): void => {
-  try {
-    fn(...a);
-  } catch {
-    // never into the page
-  }
-};
-
 /** The field's height for its content: one line up to FIELD_MAX_LINES, then it scrolls. */
 export function fieldHeight(scrollHeight: number, padding = 0, lineHeight = FIELD_LINE_PX, maxLines = FIELD_MAX_LINES): { height: number; scrolls: boolean } {
   const max = lineHeight * maxLines + padding;
@@ -159,7 +152,7 @@ export function chip(o: { icon: Icon; text: string; label: string; on?: boolean;
     if (o.toggle) el.setAttribute('aria-pressed', String(on));
   };
   set(o.on ?? false);
-  el.addEventListener('click', guard(() => o.onClick()));
+  el.addEventListener('click', guard('sheet', () => o.onClick()));
   const label = (t: string, aria?: string): void => {
     span.textContent = t;
     if (aria !== undefined) el.setAttribute('aria-label', aria);
@@ -204,7 +197,7 @@ export function fieldParts(o: { phone: boolean; hasImages: () => boolean; onMore
   });
   const send = h('button', { type: 'button', class: 'pv-send pv-fsend', 'aria-label': FIELD_TEXT.send, disabled: true, 'data-pintiv': 'send' }, icon(ICON_SEND));
   const more = h('button', { type: 'button', class: 'pv-fmore', 'aria-label': FIELD_TEXT.sentWith, 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'data-pintiv': 'field-more' }, icon(ICON_MORE));
-  more.addEventListener('click', guard(() => o.onMore()));
+  more.addEventListener('click', guard('sheet', () => o.onMore()));
   const trayBox = h('div', { class: 'pv-ftray' });
   const switches = h('div', { class: 'pv-fsw', role: 'group', 'aria-label': 'Send with it', hidden: true });
   const similarBox = h('div', { class: 'pv-fsim' });
@@ -293,7 +286,7 @@ export function sentWithPopover(o: { anchor: HTMLElement; layer: HTMLElement; it
     o.anchor.setAttribute('aria-expanded', 'false');
     o.onClose();
   };
-  el.addEventListener('keydown', guard((e: KeyboardEvent) => {
+  el.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
     if (e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
@@ -301,7 +294,7 @@ export function sentWithPopover(o: { anchor: HTMLElement; layer: HTMLElement; it
     o.anchor.focus({ preventScroll: true });
   }));
   el.focus({ preventScroll: true });
-  return { el, close, place: guard(place) };
+  return { el, close, place: guard('sheet', place) };
 }
 
 /**
@@ -342,20 +335,20 @@ export function shotReview(o: {
     done();
     o.onClose();
   };
-  close.addEventListener('click', guard(shut));
-  hide.addEventListener('click', guard(() => {
+  close.addEventListener('click', guard('sheet', shut));
+  hide.addEventListener('click', guard('sheet', () => {
     done();
     o.onHide();
   }));
-  draw?.addEventListener('click', guard(() => {
+  draw?.addEventListener('click', guard('sheet', () => {
     done();
     o.onDraw?.();
   }));
-  remove.addEventListener('click', guard(() => {
+  remove.addEventListener('click', guard('sheet', () => {
     done();
     o.onRemove();
   }));
-  el.addEventListener('keydown', guard((e: KeyboardEvent) => {
+  el.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
     if (e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
@@ -401,12 +394,12 @@ export function removeConfirm(o: { layer: HTMLElement; anchor: DOMRect | null; o
     scrim.remove();
     o.onChoose(c);
   };
-  remove.addEventListener('click', guard(() => choose('remove')));
-  hide.addEventListener('click', guard(() => choose('hide_part')));
-  keep.addEventListener('click', guard(() => choose('keep')));
+  remove.addEventListener('click', guard('sheet', () => choose('remove')));
+  hide.addEventListener('click', guard('sheet', () => choose('hide_part')));
+  keep.addEventListener('click', guard('sheet', () => choose('keep')));
   // Clicking outside is Keep it too: nothing is lost by accident.
-  scrim.addEventListener('click', guard(() => choose('keep')));
-  el.addEventListener('keydown', guard((e: KeyboardEvent) => {
+  scrim.addEventListener('click', guard('sheet', () => choose('keep')));
+  el.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
     if (e.isComposing) return;
     // Esc keeps it; Enter keeps it unless another button has the focus (then that button's own).
     const focused = (el.getRootNode() as Document | ShadowRoot).activeElement;
@@ -462,12 +455,12 @@ export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo: () 
     el.remove();
   };
   // Each once: a closed toast's buttons do nothing (one choice per send).
-  undo.addEventListener('click', guard(() => {
+  undo.addEventListener('click', guard('sheet', () => {
     if (closed) return;
     close();
     o.onUndo();
   }));
-  x.addEventListener('click', guard(() => {
+  x.addEventListener('click', guard('sheet', () => {
     if (closed) return;
     close();
     o.onDismiss();

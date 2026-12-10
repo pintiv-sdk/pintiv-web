@@ -5,9 +5,11 @@
 // The data: the thread's own request (GET /v1/sdk/feedback/{id}/thread), one at a time, aborted
 // when the card goes; each pin's answer kept CACHE_MS (at most MAX_CACHED pins), and dropped after
 // you reply, react, edit or delete. The pin list's first comment shows at once while the rest loads;
-// a failure keeps it, quietly. Every step catches its own errors: nothing reaches the page.
+// a failure keeps it, quietly. Every step catches its own errors: nothing reaches the page, and
+// pintiv's own error goes to diagnostics.ts.
 import type { PintivEvent, PintivEventProperties } from '../shared/types.ts';
 import type { Pin, Thread } from './api.ts';
+import { fail, guard, settle } from './diagnostics.ts';
 
 export const REST_MS = 150;
 export const GRACE_MS = 100;
@@ -44,8 +46,9 @@ export interface Shown {
 const quiet = (fn: () => void): void => {
   try {
     fn();
-  } catch {
-    // never into the page
+  } catch (err) {
+    // never into the page: to diagnostics
+    fail('pins', err);
   }
 };
 
@@ -108,16 +111,14 @@ export class PinPreview {
     this.card = card;
     this.d.emit('pinHovered');
     // The card takes the pointer: on it, it stays; off it, the grace starts. A click opens the thread.
-    el.addEventListener('pointerenter', () => clearTimeout(this.grace));
-    el.addEventListener('pointerleave', () => this.leave());
-    el.addEventListener('click', (e) => {
+    el.addEventListener('pointerenter', guard('pins', () => clearTimeout(this.grace)));
+    el.addEventListener('pointerleave', guard('pins', () => this.leave()));
+    el.addEventListener('click', guard('pins', (e: MouseEvent) => {
       e.stopPropagation();
-      quiet(() => {
-        if (this.card !== card) return;
-        this.close();
-        this.d.open(pin);
-      });
-    });
+      if (this.card !== card) return;
+      this.close();
+      this.d.open(pin);
+    }));
     if (cached) this.report(card, cached.replies.length + 1, true);
     else if (this.d.loadable(pin)) this.fetch(card);
     // A pin still sending has no thread yet: its first comment is all there is.
@@ -195,7 +196,8 @@ export class PinPreview {
     } catch {
       p = Promise.resolve({ ok: false });
     }
-    void p
+    // A failed load is quiet (the .catch below); only an error of pintiv's own goes on.
+    settle('pins', p
       .then((r) => {
         if (ctrl.signal.aborted || this.dead) return;
         if (this.req === ctrl) this.req = null;
@@ -216,6 +218,6 @@ export class PinPreview {
       })
       .catch(() => {
         if (this.card === card && !ctrl.signal.aborted) this.report(card, 1, false);
-      });
+      }));
   }
 }

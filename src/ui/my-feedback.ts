@@ -1,8 +1,9 @@
 // My feedback (the chooser's option and its list; the mobile SDKs' MyFeedback*): the person's own
 // feedback, newest first, with its status, the team's replies, a new-reply marker and the version
 // a fix shipped in. Opening an item marks it seen (POST .../seen) and hands it to the thread.
-// Status chips are chip.ts's (CHIP_CSS). Every listener and async path drops its errors; at
-// most 100 items; superseded loads are aborted.
+// Status chips are chip.ts's (CHIP_CSS). An error in a listener or an async path goes to
+// diagnostics.ts (never the page), a failed request or read of this browser's storage just shows
+// nothing new; at most 100 items; superseded loads are aborted.
 //
 // Offline: above them, "Waiting to send · N": the person's own reports saved in this browser
 // (read from the outbox, IndexedDB), newest first, each with its masked screenshot's thumbnail,
@@ -12,6 +13,7 @@ import type { CoreContext } from '../shared/types.ts';
 import type { Icon } from '../shared/svg.ts';
 import { api, type MyFeedbackItem, type Result } from './api.ts';
 import { statusChip } from './chip.ts';
+import { fail, guard, settle } from './diagnostics.ts';
 import { h, icon, trapFocus } from './dom.ts';
 import { ICON_CHEVRON, ICON_CLOSE } from './icons.ts';
 import { ICON_CLOUD_OFF, OFFLINE_TEXT, savedAge } from './offline.ts';
@@ -103,13 +105,7 @@ export function chooserOption(args: { ctx: CoreContext; onOpen: () => void }): C
     h('span', {}, h('b', {}, MY_FEEDBACK_TEXT.optionTitle), h('small', {}, MY_FEEDBACK_TEXT.optionSubtitle), sr),
     badge,
   );
-  btn.addEventListener('click', () => {
-    try {
-      onOpen();
-    } catch {
-      // the host page never sees it
-    }
-  });
+  btn.addEventListener('click', guard('sheet', () => onOpen()));
   const el = h('li', {}, btn);
   let list: MyFeedbackItem[] | null = null;
   let off = false;
@@ -137,9 +133,9 @@ export function chooserOption(args: { ctx: CoreContext; onOpen: () => void }): C
           }
           render();
         })
-        .catch(() => undefined);
-    } catch {
-      // dropped
+        .catch((err: unknown) => fail('sheet', err));
+    } catch (err) {
+      fail('sheet', err);
     }
   };
   const option = {
@@ -217,11 +213,12 @@ export interface OpenArgs {
 /** The My feedback list, a popover like the chooser (a sheet on a phone). */
 export function openMyFeedback(args: OpenArgs): MyFeedbackView {
   const { ctx, layer, phone } = args;
+  // pintiv's own error in a step (never the page's): to diagnostics, and the rest goes on.
   const call = (fn: () => void): void => {
     try {
       fn();
-    } catch {
-      // dropped
+    } catch (err) {
+      fail('sheet', err);
     }
   };
   let items: MyFeedbackItem[] = [];
@@ -254,12 +251,12 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
     body,
     closeLink,
   );
-  pop.addEventListener('keydown', (e) => {
+  pop.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
     call(args.onClose);
-  });
+  }));
   const scrim = h('div', { class: phone ? 'pv-scrim pv-dim' : 'pv-scrim' });
   scrim.addEventListener('click', () => call(args.onClose));
 
@@ -290,12 +287,12 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       replies && h('span', { class: 'pv-mf-replies' }, replies),
     );
     btn.addEventListener('click', () => call(() => openItem(item.id)));
-    btn.addEventListener('keydown', (e) => {
+    btn.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
       if (e.key !== 'Enter' || e.isComposing) return;
       // The browser's own click on Enter is skipped, so the item opens once.
       e.preventDefault();
       call(() => openItem(item.id));
-    });
+    }));
     return h('li', {}, btn);
   };
 
@@ -353,26 +350,30 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
     };
     discard.addEventListener('click', () => call(() => ask(true)));
     keep.addEventListener('click', () => call(() => ask(false)));
-    confirm.addEventListener('keydown', (e) => {
+    confirm.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing) return;
       // Esc closes the question only, not My feedback.
       e.preventDefault();
       e.stopPropagation();
       call(() => ask(false));
-    });
+    }));
     yes.addEventListener('click', () =>
       call(() => {
         yes.disabled = true;
         const src = args.waiting;
         if (!src) return;
-        void src
-          .discard(w.key)
-          .catch(() => false)
-          .then(() => {
-            if (closed) return;
-            // Focus stays in the list: the header once its card is gone.
-            loadWaiting(true);
-          });
+        // A failed discard (this browser's storage) just reloads the list.
+        settle(
+          'sheet',
+          src
+            .discard(w.key)
+            .catch(() => false)
+            .then(() => {
+              if (closed) return;
+              // Focus stays in the list: the header once its card is gone.
+              loadWaiting(true);
+            }),
+        );
       }),
     );
     const li = h(
@@ -465,7 +466,7 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
             if (focused) li.querySelector('button')?.focus();
           }
         })
-        .catch(() => undefined);
+        .catch((err: unknown) => fail('sheet', err));
     }
     args.onOpenItem(item);
   };
@@ -491,7 +492,7 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
         serverBox.removeAttribute('aria-busy');
         apply(r);
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => fail('sheet', err));
   }
 
   layer.append(scrim, pop);
@@ -508,10 +509,13 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
         // One went: the server's list has it now (once per burst of sends).
         if (sent && !sentSince) {
           sentSince = true;
-          setTimeout(() => {
-            sentSince = false;
-            call(load);
-          }, 500);
+          setTimeout(
+            guard('sheet', () => {
+              sentSince = false;
+              call(load);
+            }),
+            500,
+          );
         }
       }),
     );

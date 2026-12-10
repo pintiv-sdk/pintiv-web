@@ -2,9 +2,10 @@
 // left on this page that sounds alike, each with its upvote, in the upvote box's chevron-and-count
 // look (the iOS SDK's SimilarLookup and SimilarCard). The draft goes to the server only for this
 // (`POST /v1/sdk/similar`); it is never logged or put in an event. Failures stay quiet: no list and
-// no error.
+// no error (pintiv's own errors go to diagnostics.ts).
 import type { CoreContext, SdkStatus } from '../shared/types.ts';
 import { api, type SimilarItem } from './api.ts';
+import { fail, guard, settle } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 import { ICON_CHEVRON } from './upvote.ts';
 
@@ -139,13 +140,7 @@ export function createSimilar(opts: SimilarOptions): Similar {
         'aria-disabled': upvoting !== null || item.upvoted ? 'true' : null,
         'aria-busy': upvoting === item.id ? 'true' : null,
       }, icon(ICON_CHEVRON, 'pv-ic pv-up-ch'), h('span', { class: 'pv-up-n' }, String(n)));
-      btn.addEventListener('click', () => {
-        try {
-          upvote(item.id);
-        } catch {
-          // never into the page
-        }
-      });
+      btn.addEventListener('click', guard('sheet', () => upvote(item.id)));
       return h('li', { class: 'pv-sim-item' },
         h('div', { class: 'pv-sim-body' },
           h('p', { class: 'pv-sim-text' }, item.preview),
@@ -241,10 +236,14 @@ export function createSimilar(opts: SimilarOptions): Similar {
       show(known);
       return;
     }
-    timer = setTimeout(() => {
-      timer = null;
-      ask(text).catch(() => undefined);
-    }, SIMILAR_PAUSE_MS);
+    // ask() never rejects on the network (api.ts answers a Result): a rejection is pintiv's own.
+    timer = setTimeout(
+      guard('sheet', () => {
+        timer = null;
+        settle('sheet', ask(text));
+      }),
+      SIMILAR_PAUSE_MS,
+    );
   }
 
   function upvote(id: string): void {
@@ -253,7 +252,8 @@ export function createSimilar(opts: SimilarOptions): Similar {
     if (!item || item.upvoted) return;
     upvoting = id;
     render();
-    api
+    // api.ts answers a Result, never a rejection: one here is pintiv's own.
+    settle('sheet', api
       .upvote(ctx, id, true)
       .then((res) => {
         if (destroyed) return;
@@ -272,10 +272,11 @@ export function createSimilar(opts: SimilarOptions): Similar {
         }
         resized();
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         upvoting = null;
         if (!destroyed) render();
-      });
+        fail('sheet', err);
+      }));
   }
 
   try {
@@ -289,8 +290,8 @@ export function createSimilar(opts: SimilarOptions): Similar {
     input(text: string): void {
       try {
         input(text);
-      } catch {
-        // never into the page
+      } catch (err) {
+        fail('sheet', err);
       }
     },
     destroy(): void {

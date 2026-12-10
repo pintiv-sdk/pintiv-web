@@ -1,12 +1,13 @@
 // The preview beside any pin, on hover (a mouse) or focus (the keyboard): a dark card
 // with the whole thread in order (the comment and every reply): who ("You", "A tester", "Another
-// tester" or the team, with the pintiv mark or the team's initial), the age, the full text and each
+// tester", the name the server gives a person the site identified, with their initial, or the
+// team, with the pintiv mark or the team's initial), the age, the full text and each
 // comment's reactions someone gave (read-only chips; the feedback's upvote as its own box at the
 // right of the first comment, never a 👍 chip). Never the screenshot or images. Long threads scroll inside it (360 px at
 // most). It takes the pointer (the lead keeps it while the pointer is on the pin or on it, and a
 // click on it opens the thread). Until the thread is in, the pin list's first comment shows.
 import type { SdkStatus } from '../shared/types.ts';
-import type { Author, Pin, Reaction, Thread } from './api.ts';
+import type { Author, Byline, Pin, Reaction, Thread } from './api.ts';
 import { statusChip } from './chip.ts';
 import { OFFLINE_TEXT } from './offline.ts';
 import { h } from './dom.ts';
@@ -22,10 +23,11 @@ export const CARD_CSS = `
 .pv-card-list{overflow-y:auto;overscroll-behavior:contain;min-height:0;flex:1 1 auto}
 .pv-card-msg{display:grid;gap:4px;padding:8px 12px}
 .pv-card-top{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:#9a9fb5}
-.pv-card-top b{font-size:13px;font-weight:600;color:#fff}
+.pv-card-top b{font-size:13px;font-weight:600;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv-card .pv-av{width:22px;height:22px;background:#2a2f55;color:#c9ccd8;font-size:10px}
 .pv-card .pv-av svg{width:10px;height:12px}
 .pv-card .pv-av-me,.pv-card .pv-av-team{background:var(--pv-blue);color:#fff}
+.pv-card .pv-av-id{background:#fde2c8;color:#040838;font-size:11px}
 .pv-card-bd{display:grid;gap:6px;padding-left:30px;min-width:0}
 .pv-card-text{font-size:13px;line-height:18px;overflow-wrap:anywhere;white-space:pre-wrap}
 .pv-card-chips{display:flex;flex-wrap:wrap;gap:6px}
@@ -74,13 +76,13 @@ export function reactionSummary(list: readonly Reaction[] | undefined, feedback:
 }
 
 /** One message: the avatar, who and when; under the name, the text and the reactions given; the feedback's upvote box at the right. */
-function message(author: Author, as: 'comment' | 'reply', text: string, createdAt: string | null, now: number, reactions: readonly Reaction[] | undefined, up: HTMLElement | null): HTMLElement {
+function message(author: Author, as: 'comment' | 'reply', text: string, createdAt: string | null, now: number, reactions: readonly Reaction[] | undefined, up: HTMLElement | null, byline?: Byline): HTMLElement {
   const age = createdAt ? relativeAge(createdAt, now) : null;
   const chips = reactionSummary(reactions, as === 'comment').map((r) => staticChip(r, 'pv-card-re'));
   return h(
     'div',
     { class: up ? 'pv-card-msg pv-card-hasup' : 'pv-card-msg' },
-    h('div', { class: 'pv-card-top' }, avatar(author), h('b', {}, authorLabel(author, as)), age && h('span', {}, age)),
+    h('div', { class: 'pv-card-top' }, avatar(author, null, byline), h('b', {}, authorLabel(author, as, byline)), age && h('span', {}, age)),
     h('div', { class: 'pv-card-bd' }, text ? h('p', { class: 'pv-card-text' }, text) : null, chips.length > 0 && h('div', { class: 'pv-card-chips' }, ...chips)),
     up,
   );
@@ -92,8 +94,8 @@ export function cardMessages(o: CardOptions): HTMLElement[] {
   const t = o.thread ?? null;
   const up = upvoteBox({ count: t ? t.upvotes : o.pin.upvotes, upvoted: t ? t.upvoted : o.pin.upvoted, interactive: false });
   const own: Author = o.pin.mine ? 'you' : 'tester';
-  const first = message(t ? t.author : own, 'comment', t ? t.comment : o.pin.preview, t ? t.createdAt : o.pin.createdAt, now, t ? t.reactions : o.pin.reactions, up);
-  return [first, ...(t?.replies ?? []).map((r) => message(r.author, 'reply', r.text, r.createdAt, now, r.reactions, null))];
+  const first = message(t ? t.author : own, 'comment', t ? t.comment : o.pin.preview, t ? t.createdAt : o.pin.createdAt, now, t ? t.reactions : o.pin.reactions, up, t ? t.byline : o.pin.byline);
+  return [first, ...(t?.replies ?? []).map((r) => message(r.author, 'reply', r.text, r.createdAt, now, r.reactions, null, r.byline))];
 }
 
 export function pinCard(o: CardOptions): HTMLElement {
