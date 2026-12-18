@@ -44,7 +44,7 @@ export function tokenSaysTester(token: string | null): boolean {
   }
 }
 
-const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const memory = new Map<string, string>();
 
 function newId(): string {

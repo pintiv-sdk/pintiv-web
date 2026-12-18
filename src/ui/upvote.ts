@@ -59,12 +59,12 @@ export const UPVOTE_CSS = `
 button.pv-up{cursor:pointer}
 button.pv-up:hover{background:var(--pv-th-hover2,#ecedf3)}
 .pv-up .pv-up-ch svg{width:12px;height:7px}
-.pv-up.pv-up-on{border-color:var(--pv-blue);background:#f4f2ff;color:var(--pv-blue)}
+.pv-up.pv-up-on{border-color:var(--pv-ring,var(--pv-blue));background:var(--pv-tint,#f4f2ff);color:var(--pv-atext,var(--pv-blue))}
 .pv-up[aria-busy=true]{opacity:.8}
 .pv-up-sm{flex-direction:row;min-width:0;height:22px;padding:0 7px;gap:4px;border-width:1px;border-radius:8px;font-size:12px}
 /* The layer's buttons inherit the ink color; the box keeps its own. */
 .pv-layer .pv-up{color:var(--pv-muted)}
-.pv-layer .pv-up.pv-up-on{color:var(--pv-blue)}
-button.pv-up:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-layer .pv-up.pv-up-on{color:var(--pv-atext,var(--pv-blue))}
+button.pv-up:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 @media (prefers-color-scheme:dark){.pv-layer .pv-up.pv-up-on,.pv-up.pv-up-on{background:var(--pv-tile);color:var(--pv-link);border-color:var(--pv-link)}}
 `;

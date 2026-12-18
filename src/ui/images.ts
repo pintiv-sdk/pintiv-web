@@ -578,7 +578,7 @@ export const IMAGES_CSS = `
 .pv-img-spin{width:18px;height:18px;border-radius:50%;border:2px solid var(--pv-line);border-top-color:var(--pv-blue);animation:pv-spin .8s linear infinite}
 .pv-img-add{all:unset;box-sizing:border-box;width:56px;height:56px;border-radius:8px;border:1px dashed var(--pv-line);background:#f6f7fb;color:var(--pv-muted);display:grid;place-items:center;cursor:pointer;flex:none}
 .pv-img-add:hover{border-color:var(--pv-muted)}
-.pv-img-x:focus-visible,.pv-img-add:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-img-x:focus-visible,.pv-img-add:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-img-over{outline:2px dashed var(--pv-blue);outline-offset:-2px}
 @media (prefers-color-scheme:dark){.pv-img-add{background:var(--pv-soft)}}
 @media (prefers-reduced-motion:reduce){.pv-img-spin{animation:none}}

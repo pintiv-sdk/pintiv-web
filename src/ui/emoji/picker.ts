@@ -40,7 +40,7 @@ export const PICKER_CSS = `
 .pv-emo{position:fixed;z-index:2147483647;box-sizing:border-box;display:flex;flex-direction:column;width:${WIDTH}px;max-width:calc(100vw - 16px);background:var(--pv-surface,#fff);color:var(--pv-ink,#11142d);border:1px solid var(--pv-line,#e3e5ee);border-radius:12px;box-shadow:0 16px 40px rgba(5,8,56,.2);pointer-events:auto;font:400 13px/1.2 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;text-align:left;overflow:hidden}
 .pv-emo-sheet{left:0;right:0;bottom:0;top:auto;width:auto;max-width:none;border-radius:16px 16px 0 0;border-bottom:0;box-shadow:0 -8px 32px rgba(5,8,56,.22);padding-bottom:env(safe-area-inset-bottom,0px);max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px)}
 .pv-emo-top{flex:none;padding:10px 10px 6px}
-.pv-emo .pv-emo-q{all:unset;box-sizing:border-box;display:block;width:100%;height:35px;padding:8px 10px 8px 30px;border:1px solid transparent;border-radius:8px;background:var(--pv-th-field,#f4f5f9);color:inherit;font:400 13px/17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.pv-emo .pv-emo-q{all:unset;box-sizing:border-box;display:block;width:100%;height:35px;padding:8px 10px 8px 30px;border:1px solid transparent;border-radius:8px;background:var(--pv-th-field,#f4f5f9);color:inherit;caret-color:currentColor;font:400 13px/17px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .pv-emo .pv-emo-top{position:relative}
 .pv-emo .pv-emo-lens{position:absolute;left:20px;top:calc(50% + 2px);width:13px;height:13px;margin-top:-6.5px;pointer-events:none;color:#6b7090}
 .pv-emo .pv-emo-q::placeholder{color:#9a9fb5;opacity:1}

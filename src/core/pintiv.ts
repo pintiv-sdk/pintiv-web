@@ -5,20 +5,29 @@
 // buffers), for cacheSeconds. What an open uses is asked for again on every open, so a change made
 // in the dashboard shows the next time feedback opens; and again when the tab comes back after a
 // while (FRESH_ON_RETURN_MS).
-import type { CoreContext, DiagnosticsPart, Entry, PintivEvent, PintivEventProperties, PintivOptions, SdkConfig, UiModule, ViewRect } from '../shared/types.ts';
+import type { CoreContext, DiagnosticsPart, Entry, Launch, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckLink, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
 import { launchFor, rectOf } from './launch.ts';
 import { featureOn, parseConfig } from './config.ts';
 import { buildKind, installId, renewInstallId, resolveApiBase, tokenSaysTester } from './net.ts';
 import { armPageErrors } from './page-errors.ts';
 import { cleanScreen } from '../shared/screen.ts';
 import { drawButton, type Button, type ButtonVia } from './button.ts';
+import { parsePosition, savedSpot, spotKey, type Position } from './position.ts';
 import { matchShortcut, parseShortcut, type Shortcut } from './shortcut.ts';
 import { hintKey, OUTBOX_DB, OUTBOX_HINT } from '../shared/outbox-keys.ts';
-import { EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY, ONE_EMOJI } from '../shared/emoji.ts';
+import { EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY } from '../shared/emoji-keys.ts';
 
 export const SDK_VERSION = __PINTIV_VERSION__;
 const KEY_RE = /^pk_(test|live)_[A-Za-z0-9]{8,128}$/;
+/** A Send feedback button's name, as the API takes it (ButtonPlacementName). */
+export const PLACEMENT_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+/** The attribute that makes any element a Send feedback button: its value is the placement. */
+const FEEDBACK_ATTR = 'data-pintiv-feedback';
 const CONFIG_CACHE = 'pintiv.config';
+/** pintiv's element, inline and !important: the site's CSS can't hide or move pintiv's layer. */
+const HOST_CSS =
+  'all:initial!important;display:block!important;position:fixed!important;top:0!important;left:0!important;' +
+  'width:0!important;height:0!important;overflow:visible!important;z-index:2147483647!important;';
 /** How long an open waits for its fresh config before it opens with the one it has. */
 export const OPEN_WAIT_MS = 600;
 /** A tab that comes back (visibilitychange to visible) asks again when its config is older than this. */
@@ -37,64 +46,37 @@ export const CONFIG_TIMEOUT_MS = 10_000;
 
 export interface PintivApi {
   init(options: PintivOptions): void;
-  /** The chooser (or the config's entry), as before. */
+  /**
+   * A Send feedback button: what it does is set in the dashboard (the config's `buttons`), for
+   * `placement` (the button's name: 1 to 40 letters, digits, `_`, `-` or `.`) or the default.
+   * `from` (the clicked button, or its id) is where pin mode spreads from.
+   */
+  feedback(options?: { from?: Element | string | null; placement?: string | null }): void;
+  /** feedback() with no placement. */
   open(): void;
-  /** Pin mode on this page at once, no chooser; `from` (the clicked button) is where it spreads from. */
-  pinHere(options?: { from?: Element | null }): void;
-  /** On the web, the same as pinHere(): so code reads the same on every platform. */
-  pointOut(options?: { from?: Element | null }): void;
+  /** Fixed: pin mode on this page at once, no chooser; `from` (the clicked button, or its id) is where it spreads from. */
+  pinHere(options?: { from?: Element | string | null }): void;
+  /** Fixed: on the web, the same as pinHere(): so code reads the same on every platform. */
+  pointOut(options?: { from?: Element | string | null }): void;
   setScreen(name: string | null): void;
   identify(token: string | null): void;
   reset(): void;
+  /**
+   * Listens for `'sent'`: each piece of feedback this page sent, once the server has it (the comment's title,
+   * the element, the page's path, the browser, the window's size and a small JPEG of the masked
+   * screenshot). Returns the function that stops listening. Nothing is sent to pintiv for it; what
+   * the listener throws stays in it. Events other than 'sent' are ignored.
+   */
+  on(event: 'sent', listener: (report: PintivSentReport) => unknown): () => void;
   isEnabled: boolean;
   readonly version: string;
 }
 
-type Settings = CoreContext['options'] & { diagnostics: boolean; onEvent?: (e: PintivEvent, p?: PintivEventProperties) => void };
+type Settings = CoreContext['options'] & { position: Position; diagnostics: boolean; usageAnalytics: boolean; onEvent?: (e: PintivEvent, p?: PintivEventProperties) => void };
 
 /** The one warning a site whose domain isn't listed gets (403 `origin_not_allowed`). */
 export const ORIGIN_WARNING =
   "pintiv: this site's domain isn't allowed for this project key, so pintiv stays hidden. Add this site's domain in pintiv: Settings › General › Web domains.";
-
-const PROP_NUMBERS = ['count', 'anchored', 'byScroll', 'byScreen', 'offscreen', 'imagesCount', 'waitSeconds', 'comments'] as const;
-/**
- * Each fixed-name property and its values, space-separated: one table and one loop cost the
- * page-load bundle less than a check per property (pintiv.js has a 10 KB budget).
- */
-const PROP_NAMES: Record<string, string> = {
-  scope: 'mine all',
-  entry: 'open point_out pin_here',
-  tool: 'arrow box pen highlight hide',
-  charsBucket: '1-19 20-49 50-99 100-199 200+',
-  screenshot: 'kept removed none',
-  on: 'feedback reply team_reply',
-  from: 'pin_mode chip picker frequent search box similar',
-  source: 'picker paste drop',
-  via: 'keep hide_part button label shortcut done esc app pintiv',
-  state: 'on off',
-  reason: 'age limit signOut refused',
-};
-
-/** An event's properties, kept to counts, yes/no, fixed names and one emoji (never text): anything else is dropped. */
-export function cleanProperties(p: PintivEventProperties | undefined): PintivEventProperties | undefined {
-  if (!p || typeof p !== 'object') return undefined;
-  const out: Record<string, unknown> = {};
-  for (const k of PROP_NUMBERS) {
-    const v = p[k];
-    if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.max(0, Math.round(v));
-  }
-  for (const k of Object.keys(PROP_NAMES)) {
-    const v = (p as Record<string, unknown>)[k];
-    if (typeof v === 'string' && PROP_NAMES[k]?.split(' ').includes(v)) out[k] = v;
-  }
-  const e = p.emoji;
-  if (typeof e === 'string' && e.length < 33 && new TextEncoder().encode(e).length < 33 && ONE_EMOJI.test(e)) out.emoji = e;
-  if (typeof p.drew === 'boolean') out.drew = p.drew;
-  if (typeof p.updates === 'boolean') out.updates = p.updates;
-  if (typeof p.on === 'boolean') out.on = p.on;
-  if (typeof p.loaded === 'boolean') out.loaded = p.loaded;
-  return Object.keys(out).length ? out : undefined;
-}
 
 /** A text field (where a shortcut's keys may be typing). */
 const isTextField = (t: unknown): boolean =>
@@ -113,7 +95,22 @@ function safe<T>(fn: () => T, fail?: (e: unknown) => void): T | undefined {
   }
 }
 
-export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
+/**
+ * Where people get stuck's storage (src/stuck/store.ts): the counts not sent yet and the session
+ * counter in localStorage, the tab's recent screens in sessionStorage. Deleted by reset(),
+ * `usageAnalytics: false` and a config that doesn't say `stuckSignals: true`.
+ */
+const STUCK_KEY = 'pintiv.stuck';
+const dropStuck = (): void => {
+  for (const k of [STUCK_KEY, STUCK_KEY + '.session']) safe(() => localStorage.removeItem(k));
+  safe(() => sessionStorage.removeItem(STUCK_KEY + '.moves'));
+};
+
+/**
+ * `loadStuck`: Where people get stuck's chunk (src/stuck/), loaded only once a config says
+ * `stuckSignals: true` and the site allows usage analytics.
+ */
+export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => Promise<StuckModule>): PintivApi {
   let settings: Settings | null = null;
   let apiBase = '';
   let config: SdkConfig | null = null;
@@ -128,6 +125,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   let host: HTMLElement | null = null;
   let root: ShadowRoot | null = null;
   let button: Button | null = null;
+  /** Where the visitor moved the button (saved, or moved on this page), or null: the site's `position`. */
+  let spot: Position | null = null;
   let shortcut: Shortcut | null = null;
   let errors: ReturnType<typeof armPageErrors> | null = null;
   let ui: UiModule | null = null;
@@ -137,6 +136,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
   /** Counts open() calls, so a superseded one can't clear a later one's state. */
   let opens = 0;
   let generation = 0;
+  /** The site's on('sent') listeners: the UI chunk calls them (src/ui/sent.ts), never emit(). */
+  const listeners = new Set<PintivSentListener>();
   /**
    * pintiv's own code threw (a public method, a listener, the UI): it stays here. Everything pintiv
    * shows closes and the button hides for this page load, rather than staying broken; and, unless
@@ -162,7 +163,13 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
 
   const emit = (event: PintivEvent, properties?: PintivEventProperties): void => {
     safe(() => {
-      const props = cleanProperties(properties);
+      // Kept to counts, yes/no, fixed names and one emoji (the UI chunk's clean(), src/ui/props.ts).
+      // Before the UI loads, only the page-load part's own events come, with fixed values.
+      const props = ui?.clean ? ui.clean(properties) : properties;
+      // pintiv's anonymous counts: the UI chunk's sender takes them (a few wait here until it loads).
+      if (usage.early.length < 20) usage.early.push([event, props]);
+      // track() never throws (it catches everything itself).
+      ui?.track?.(usage);
       if (props) settings?.onEvent?.(event, props);
       else settings?.onEvent?.(event);
     });
@@ -190,13 +197,27 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     'X-Pintiv-Sdk-Version': SDK_VERSION,
   });
 
+  /**
+   * For the UI chunk's counts: the config request's headers (no identity token), and when they may
+   * go. Where people get stuck's chunk gets it too, with the config, the screen and the version.
+   */
+  const usage: StuckLink = {
+    base: () => apiBase,
+    headers: baseHeaders,
+    on: () => !!(settings?.usageAnalytics && enabled && !originRefused && config?.enabled),
+    originRefused: refuseOrigin,
+    early: [],
+    cfg: () => config,
+    screen: () => screen,
+    appVersion: () => settings?.appVersion ?? null,
+    emit,
+  };
+
   function ensureHost(): ShadowRoot | null {
     if (root) return root;
     const el = document.createElement('pintiv-sdk');
     // Inline !important: the site's CSS can't hide or move pintiv's layer.
-    el.style.cssText =
-      'all:initial!important;display:block!important;position:fixed!important;top:0!important;left:0!important;' +
-      'width:0!important;height:0!important;overflow:visible!important;z-index:2147483647!important;';
+    el.style.cssText = HOST_CSS;
     root = el.attachShadow({ mode: 'open' });
     (document.body ?? document.documentElement).appendChild(el);
     host = el;
@@ -215,9 +236,28 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
         // Drawn once; a browser that can't draw it (no constructable stylesheets) isn't asked again.
         buttonFailed = true;
         // Esc on the button: as Esc in pintiv's layer (a field or thread closes first).
-        button = drawButton(r, shortcut, (via) => toggle(via), () => run('button', () => void (ui?.escape?.() || toggle('esc'))));
+        button = drawButton(
+          r,
+          shortcut,
+          (via) => toggle(via),
+          () => run('button', () => void (ui?.escape?.() || toggle('esc'))),
+          settings.position,
+          // Moving it: the UI chunk's (ui/move.ts, whose move() never throws),
+          // loaded on the first press, Shift + arrow key or (the first time in this browser) hover.
+          (e) =>
+            void (ui ? Promise.resolve(ui) : loadUi()).then(
+              (u) => (ui = u).move?.({ el: button?.el, key: spotKey(settings?.projectKey ?? ''), place: (p) => void ((spot = p), refreshButton()), emit }, e),
+              () => undefined,
+            ),
+        );
         buttonFailed = false;
       }
+      // A second init may have moved it; the visitor's own spot wins.
+      button.setPosition(spot ?? settings.position);
+      // Branding's button colors (the config's buttonColors, light and dark) before it shows, so
+      // it never shows pintiv's blue first; none keeps the blue. On pintiv's element, inherited:
+      // once the UI loads, its own Branding sheet (ui/brand.ts, on .pv-launch) comes after them.
+      (r.host as HTMLElement).style.cssText = HOST_CSS + (config?.buttonColors ?? '');
       button.setVisible(visible);
       button.setOn(isOpen);
     });
@@ -232,7 +272,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       if (!isOpen) {
         if (!settings || !enabled || originRefused || !config?.enabled) return;
         emit('commentsToggled', { state: 'on', via });
-        api.open();
+        // The page the person is on, with the default's Ask first (ui/buttons.ts).
+        start('open', null, 'pintiv');
         return;
       }
       // The pill's words read "Done" while on.
@@ -250,6 +291,17 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     refreshButton();
   }
 
+  /**
+   * Where people get stuck: its chunk loads (and starts, or lifts a pause) only while the config
+   * says so and the usage link is on (usageAnalytics, isEnabled, feedback on, the domain allowed);
+   * it follows later configs itself. A config that doesn't say so deletes what wasn't sent, loaded or not.
+   */
+  function armStuck(): void {
+    if (!config) return;
+    if (!config.stuckSignals) dropStuck();
+    else if (usage.on()) loadStuck?.().then((m) => m.start(usage), () => undefined);
+  }
+
   /** Page errors are recorded only while on for this visitor (a later identify() can make a tester). */
   function armErrors(): void {
     const on = !!config?.enabled && featureOn(config.features.pageErrors, tester());
@@ -264,6 +316,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     config = next;
     configAt = at;
     armErrors();
+    armStuck();
     if (!next.enabled && isOpen) ui?.close();
     refreshButton();
   }
@@ -306,7 +359,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
    * else the API's. With `fresh` (an open, a tab coming back) always the API's, within the bounds
    * above; past them, the config in use. One request at a time: concurrent calls share it.
    */
-  function fetchConfig(fresh = false): Promise<SdkConfig | null> {
+  function fetchConfig(fresh = false, placement: string | null = null): Promise<SdkConfig | null> {
     if (configLoading) return configLoading;
     if (!fresh) {
       const cached = readCache();
@@ -320,8 +373,10 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     if (config && !mayFetch(now)) return Promise.resolve(config);
     trimFetchTimes(now);
     fetchTimes.push(now);
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = setTimeout(() => ctrl?.abort(), CONFIG_TIMEOUT_MS);
+    // Every supported browser has AbortController (README: the build's targets); were a page to break it,
+    // this throws into the caller's guard (safe/run), as any failed config request.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), CONFIG_TIMEOUT_MS);
     // With the identity token, the answer may say the person's update emails are covered
     // (`updates`): kept in memory with the token it was asked with (the UI uses it only for that
     // token's person), never in sessionStorage; a reset() meanwhile drops it.
@@ -331,10 +386,11 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     configLoading = new Promise<Response>((resolve) =>
       resolve(
         fetch(`${apiBase}/v1/sdk/config`, {
-          headers: headers(),
+          // A named button's open names it (and the screen, setScreen's), for the dashboard's list.
+          headers: placement ? { ...headers(), 'X-Pintiv-Placement': placement, ...(screen ? { 'X-Pintiv-Screen': encodeURIComponent(screen) } : {}) } : headers(),
           credentials: 'omit',
           cache: 'no-store',
-          ...(ctrl ? { signal: ctrl.signal } : {}),
+          signal: ctrl.signal,
         }),
       ),
     )
@@ -430,12 +486,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     });
   }
 
-  function context(cfg: SdkConfig, r: ShadowRoot, h: HTMLElement, s: Settings, entry: Entry, from: ViewRect | null, fromEl: unknown): CoreContext {
-    const launch = launchFor(entry, cfg, tester(), from);
+  function context(cfg: SdkConfig, r: ShadowRoot, h: HTMLElement, s: Settings, entry: Entry, from: ViewRect | null, fromEl: unknown, sent: Launch['button']): CoreContext {
+    const launch = launchFor(entry, cfg, tester(), from, sent);
     return {
       launch,
-      measureFrom: () => (launch.direct ? (rectOf(fromEl) ?? launch.from) : null),
-      options: s,
+      measureFrom: () => (launch.direct || sent ? (rectOf(fromEl) ?? launch.from) : null),
+      options: { ...s, position: spot ?? s.position },
       config: cfg,
       latest: () => config,
       apiBase,
@@ -455,15 +511,28 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       },
       sdkVersion: SDK_VERSION,
       fail,
+      sent: listeners,
     };
   }
 
-  /** Every way in: open(), pinHere() and pointOut(). Same rules: configured, enabled, allowed, not open. */
-  function start(entry: Entry, options: unknown): void {
+  /**
+   * Every way in: feedback() and open() (`via` call), pintiv's button and the shortcut (`via`
+   * pintiv), pinHere() and pointOut() (no `via`: fixed). Same rules: configured, enabled, allowed, not open.
+   */
+  function start(entry: Entry, options: unknown, via?: 'call' | 'pintiv'): void {
     run('open', () => {
       const s = settings;
       if (!s || isOpen || !enabled || originRefused || failed) return;
-      const fromEl: unknown = options && typeof options === 'object' ? (options as { from?: unknown }).from : null;
+      const o = options && typeof options === 'object' ? (options as { from?: unknown; placement?: unknown }) : null;
+      // `from`: the element, or its id.
+      let fromEl: unknown = o?.from;
+      if (typeof fromEl == 'string') fromEl = document.getElementById(fromEl);
+      // A name the API would refuse is never sent: that button follows the default (and the UI
+      // warns in the console on a local host).
+      const p = via === 'call' ? o?.placement : null;
+      const placement = typeof p === 'string' && PLACEMENT_RE.test(p) ? p : null;
+      if (placement) entry = 'placement';
+      const sent = via ? { via, placement, ...(p != null && !placement ? { invalid: true } : {}) } : undefined;
       // The button's box now; measured again just before the page freezes (it may have moved).
       const from = rectOf(fromEl);
       isOpen = true;
@@ -478,7 +547,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           // and the fresh one (applied when it arrives) is the next open's. A page with no
           // config yet waits for it.
           const had = config;
-          const fresh = fetchConfig(true);
+          const fresh = fetchConfig(true, placement);
           const uiLoading = ui ?? (had?.enabled ? loadUi() : null);
           // A chunk that fails is caught where it's awaited; this keeps it from being unhandled meanwhile.
           if (uiLoading instanceof Promise) uiLoading.catch(() => undefined);
@@ -497,12 +566,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           // A reset, isEnabled = false or the project turning feedback off while the UI loaded.
           // Or the origin refused by the open's own request, answered while the chunk loaded.
           if (gen !== generation || id !== opens || !isOpen || !enabled || !config?.enabled || originRefused || failed) return;
-          emit('opened', { entry });
+          emit('opened', { entry, placementNamed: !!placement });
           opened = true;
           // The newest config: a fresh one that came after OPEN_WAIT_MS but before the chunk is used.
           const u = ui;
           const h = host;
-          run('open', () => u.open(context(config ?? cfg, r, h, s, entry, from, fromEl)));
+          run('open', () => u.open(context(config ?? cfg, r, h, s, entry, from, fromEl, sent)));
         } catch {
           // the chunk didn't load: nothing opens
         } finally {
@@ -521,9 +590,11 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
     init(options) {
       run('start', () => {
         if (!options || typeof options.projectKey !== 'string') return;
+        // A throwing getter is an invalid position: the default.
+        const position = safe(() => options.position);
         if (settings) {
           // A second init for the same project (after the script tag's autostart) adds what it
-          // can still change: masks, events, keepQuery. Anything else is ignored.
+          // can still change: masks, events, keepQuery, the button's position. Anything else is ignored.
           if (options.projectKey !== settings.projectKey) return;
           if (Array.isArray(options.mask)) {
             const more = options.mask.filter((m) => typeof m === 'string');
@@ -531,6 +602,11 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           }
           if (typeof options.onEvent === 'function') settings = { ...settings, onEvent: options.onEvent };
           if (options.keepQuery !== undefined) settings = { ...settings, keepQuery: options.keepQuery === true };
+          if (position !== undefined) {
+            settings = { ...settings, position: parsePosition(position) };
+            refreshButton();
+            if (isOpen) ui?.moved?.(spot ?? settings.position);
+          }
           return;
         }
         if (!KEY_RE.test(options.projectKey)) return;
@@ -544,7 +620,9 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           mask: Array.isArray(options.mask) ? options.mask.filter((m) => typeof m === 'string') : [],
           shortcut: sc,
           keepQuery: options.keepQuery === true,
+          position: parsePosition(position),
           diagnostics: options.diagnostics !== false,
+          usageAnalytics: options.usageAnalytics !== false,
           appVersion:
             typeof options.appVersion === 'string' && /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(options.appVersion.trim())
               ? options.appVersion.trim()
@@ -552,14 +630,34 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
           ...(typeof options.onEvent === 'function' ? { onEvent: options.onEvent } : {}),
         };
         shortcut = sc ? parseShortcut(sc) : null;
+        // The visitor's own spot, from an earlier page (or none: the site's position).
+        spot = savedSpot(settings.projectKey);
+        // No usage analytics: Where people get stuck's counts from before are dropped unsent.
+        if (!settings.usageAnalytics) dropStuck();
         if (shortcut) document.addEventListener('keydown', onKey, true);
         idle(() => safe(() => void fetchConfig().then(() => flushOutbox(), () => undefined)));
+        // Any element with data-pintiv-feedback="<placement>" is a Send feedback button: a click on
+        // it (or in it) opens feedback, with no code. An empty value: the default.
+        document.addEventListener('click', (e) =>
+          run('open', () => {
+            const n = e.composedPath().find((t) => t instanceof Element && t.hasAttribute(FEEDBACK_ATTR)) as Element | undefined;
+            if (!n) return;
+            // A submit button in a form (a <button> is one by default) opens feedback, not the form.
+            const b = n as HTMLButtonElement;
+            if (b.form && b.type === 'submit') e.preventDefault();
+            start('open', { from: n, placement: n.getAttribute(FEEDBACK_ATTR) || null }, 'call');
+          }),
+        );
         document.addEventListener('visibilitychange', onVisible);
         addEventListener('online', () => flushOutbox('online'));
       });
     },
+    // `options` is read inside start()'s safe(): a throwing getter or Proxy never reaches the page.
+    feedback(options) {
+      start('open', options, 'call');
+    },
     open() {
-      start('open', null);
+      start('open', null, 'call');
     },
     // `options` is read inside start()'s safe(): a throwing getter or Proxy never reaches the page.
     pinHere(options) {
@@ -569,12 +667,17 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       start('point_out', options);
     },
     setScreen(name) {
-      run('start', () => (screen = cleanScreen(name)));
+      run('start', () => {
+        screen = cleanScreen(name);
+        // Where people get stuck follows the screen (back and forth, sessions).
+        usage.screenChanged?.();
+      });
     },
     identify(token) {
       run('identity', () => {
         const before = identity;
-        identity = typeof token === 'string' && token.length > 0 && token.length <= 8192 && !/\s/.test(token) ? token : null;
+        // 1 to 8,192 characters, none of them whitespace.
+        identity = typeof token === 'string' && /^\S{1,8192}$/.test(token) ? token : null;
         safe(armErrors);
         // Someone else is signed in: an open My feedback shows their waiting reports, not the last one's;
         // while open, the settings are asked for again with the new token (where updates go).
@@ -602,12 +705,22 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       safe(() => {
         for (let n = settings ? Math.min(waiting(settings), 10) : 0; n > 0; n--) emit('savedReportExpired', { reason: 'signOut' });
       });
-      safe(() => localStorage.removeItem(OUTBOX_HINT));
       // The picker's Frequently used and skin tone are the previous user's too.
-      safe(() => localStorage.removeItem(EMOJI_FREQUENT_KEY));
-      safe(() => localStorage.removeItem(EMOJI_TONE_KEY));
+      // And Where people get stuck's counts not sent yet (its chunk drops its own copy when the install ID changes).
+      for (const k of [OUTBOX_HINT, EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY]) safe(() => localStorage.removeItem(k));
+      dropStuck();
       safe(() => void indexedDB.deleteDatabase(OUTBOX_DB));
+      // The counts not sent yet are the previous user's, reset()'s own above too: dropped here and
+      // by the UI's clearOutbox() (synchronously, before anything is sent with the new install ID).
+      usage.early.length = 0;
       safe(() => void ui?.clearOutbox?.()?.catch(() => undefined));
+    },
+    on(event, listener) {
+      // Never throws: a strict comparison and a Set (a listener added twice is one). The page-load budget
+      // (10 KB) leaves room for nothing more: the UI chunk calls the first 50 only, each guarded
+      // (src/ui/sent.ts), so a non-function only fails in its own try.
+      if (event === 'sent') listeners.add(listener);
+      return () => void listeners.delete(listener);
     },
     get isEnabled() {
       return enabled;
@@ -617,6 +730,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>): PintivApi {
       run('button', () => {
         if (!enabled && isOpen) ui?.close();
         refreshButton();
+        // isEnabled back on: Where people get stuck may start now.
+        armStuck();
       });
     },
   };

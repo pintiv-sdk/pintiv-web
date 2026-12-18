@@ -9,9 +9,16 @@
 // (read from the outbox, IndexedDB), newest first, each with its masked screenshot's thumbnail,
 // its age, its comment and Discard (which asks first). They update as the outbox sends or drops
 // them; the server's list then goes under "Sent".
+//
+// Archived: the list ends with "Archived (n) ›" when the person archived any of their feedback
+// (GET .../me/feedback?archived=true, loaded beside the list). It opens My feedback › Archived in
+// place: the plan's period ("Kept here 90 days…"), and each item with its archive date, the day it
+// leaves the list and Restore (DELETE .../archive), which puts it back in the list and its pin on
+// the page.
 import type { CoreContext } from '../shared/types.ts';
 import type { Icon } from '../shared/svg.ts';
-import { api, type MyFeedbackItem, type Result } from './api.ts';
+import { api, type ArchivedItem, type ArchivedList, type MyFeedbackItem, type Result } from './api.ts';
+import { ARCHIVE_TEXT, shortDate } from './archive.ts';
 import { statusChip } from './chip.ts';
 import { fail, guard, settle } from './diagnostics.ts';
 import { h, icon, trapFocus } from './dom.ts';
@@ -208,6 +215,10 @@ export interface OpenArgs {
   initial?: MyFeedbackItem[] | null;
   /** The reports waiting in this browser (none shown without it). */
   waiting?: WaitingSource | null;
+  /** Restore put an archived item back (server-confirmed): its pin is back for this person. */
+  onRestored?: (id: string) => void;
+  /** Focusable elements outside the popover that Tab may reach too (the Archived toast's Undo). */
+  extraFocus?: () => HTMLElement[];
 }
 
 /** The My feedback list, a popover like the chooser (a sheet on a phone). */
@@ -229,9 +240,14 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
 
   const waitBox = h('div', { class: 'pv-mf-waiting', 'data-pintiv': 'waiting', hidden: true });
   const serverBox = h('div', { class: 'pv-mf-server' });
-  const body = h('div', { class: 'pv-mf-body' }, waitBox, serverBox);
+  // "Archived (n) ›", after the list; and My feedback › Archived, drawn in place of the list.
+  const archLink = h('button', { type: 'button', class: 'pv-mf-archlink', 'aria-label': ARCHIVE_TEXT.archived, 'data-pintiv': 'archived-link', hidden: true });
+  const archView = h('div', { class: 'pv-mf-archview', 'data-pintiv': 'archived', hidden: true });
+  const body = h('div', { class: 'pv-mf-body' }, waitBox, serverBox, archLink, archView);
+  const titleEl = h('h2', { class: 'pv-title', id: 'pv-mf-title' }, MY_FEEDBACK_TEXT.title);
   const back = h('button', { type: 'button', class: 'pv-x pv-mf-back', 'aria-label': MY_FEEDBACK_TEXT.back }, icon(ICON_CHEVRON));
-  back.addEventListener('click', () => call(args.onBack));
+  // In My feedback › Archived, back is to the list; else to the chooser.
+  back.addEventListener('click', () => call(() => (inArchive ? showList(true) : args.onBack())));
   const closeBtn = h('button', { type: 'button', class: 'pv-x', 'aria-label': MY_FEEDBACK_TEXT.close }, icon(ICON_CLOSE));
   closeBtn.addEventListener('click', () => call(args.onClose));
   const closeLink = phone ? h('button', { type: 'button', class: 'pv-close-link' }, MY_FEEDBACK_TEXT.close) : null;
@@ -247,7 +263,7 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       'data-pintiv': 'my-feedback',
     },
     phone && h('div', { class: 'pv-grab', 'aria-hidden': 'true' }),
-    h('div', { class: 'pv-head pv-mf-head' }, back, h('h2', { class: 'pv-title', id: 'pv-mf-title' }, MY_FEEDBACK_TEXT.title), !phone && closeBtn),
+    h('div', { class: 'pv-head pv-mf-head' }, back, titleEl, !phone && closeBtn),
     body,
     closeLink,
   );
@@ -440,6 +456,160 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       .catch(() => undefined);
   }
 
+  // My feedback › Archived: its list (null until it loads, or after a failure: then no link).
+  let archived: ArchivedList | null = null;
+  let archCtrl: AbortController | null = null;
+  let inArchive = false;
+  /** Bumped when the person changes: a Restore answer from before is the previous person's. */
+  let who = 0;
+  const restoring = new Set<string>();
+  const restoreFailed = new Set<string>();
+
+  const renderArchLink = (): void => {
+    const n = archived?.items.length ?? 0;
+    archLink.hidden = n === 0 || inArchive;
+    if (n === 0) return;
+    archLink.setAttribute('aria-label', ARCHIVE_TEXT.linkLabel(n));
+    archLink.replaceChildren(h('span', {}, ARCHIVE_TEXT.link(n)), icon(ICON_CHEVRON));
+  };
+
+  const archRow = (item: ArchivedItem): HTMLLIElement => {
+    const busy = restoring.has(item.id);
+    // aria-disabled, not disabled, while it works: a disabled button would drop the focus to the page.
+    const restore = h(
+      'button',
+      { type: 'button', class: 'pv-linkbtn pv-mf-restore', 'aria-label': ARCHIVE_TEXT.restoreLabel, 'data-pintiv': 'restore' },
+      ARCHIVE_TEXT.restore,
+    );
+    if (busy) {
+      restore.setAttribute('aria-disabled', 'true');
+      restore.setAttribute('aria-busy', 'true');
+    }
+    restore.addEventListener('click', () => call(() => restoreItem(item.id)));
+    const date = shortDate(item.archivedAt);
+    const until = shortDate(item.listUntil);
+    return h(
+      'li',
+      { class: 'pv-mf-arch', 'data-id': item.id },
+      h('span', { class: 'pv-mf-top' }, h('span', { class: 'pv-mf-achip' }, ARCHIVE_TEXT.archived), date && h('span', { class: 'pv-mf-adate' }, date)),
+      h('span', { class: item.preview ? 'pv-mf-text' : 'pv-mf-text pv-mf-none' }, item.preview || MY_FEEDBACK_TEXT.noText),
+      h('span', { class: 'pv-mf-afoot' }, h('span', {}, until ? ARCHIVE_TEXT.onListUntil(until) : ''), restore),
+      restoreFailed.has(item.id) && h('p', { class: 'pv-th-operr pv-mf-aerr', role: 'alert' }, ARCHIVE_TEXT.restoreFailed),
+    );
+  };
+
+  const renderArchive = (): void => {
+    const list = archived;
+    if (!list) return;
+    const note = list.keptDays !== null ? [h('p', { class: 'pv-mf-anote' }, ARCHIVE_TEXT.note(list.keptDays))] : [];
+    archView.replaceChildren(
+      ...note,
+      list.items.length ? h('ul', { class: 'pv-mf-list' }, ...list.items.map(archRow)) : h('div', { class: 'pv-mf-msg', role: 'status' }, h('p', {}, ARCHIVE_TEXT.empty)),
+    );
+  };
+
+  function showArchive(): void {
+    if (closed || !archived?.items.length) return;
+    inArchive = true;
+    restoreFailed.clear();
+    titleEl.textContent = ARCHIVE_TEXT.archived;
+    waitBox.dataset.away = 'true';
+    serverBox.hidden = true;
+    archLink.hidden = true;
+    renderArchive();
+    archView.hidden = false;
+    back.focus();
+  }
+
+  /** Back to the list from My feedback › Archived; `focusLink`: the focus goes to "Archived (n) ›" (or back). */
+  function showList(focusLink: boolean): void {
+    if (!inArchive) return;
+    inArchive = false;
+    titleEl.textContent = MY_FEEDBACK_TEXT.title;
+    delete waitBox.dataset.away;
+    serverBox.hidden = false;
+    archView.hidden = true;
+    archView.replaceChildren();
+    renderArchLink();
+    if (focusLink) (archLink.hidden ? back : archLink).focus();
+  }
+
+  function loadArchived(): void {
+    if (closed) return;
+    archCtrl?.abort();
+    const c = (archCtrl = new AbortController());
+    api
+      .archivedFeedback(ctx, c.signal)
+      .then((r) => {
+        if (c.signal.aborted || closed) return;
+        archCtrl = null;
+        // A failure (or Archived off on an older server) just shows no link.
+        archived = r.ok ? r.value : null;
+        if (inArchive) {
+          if (archived?.items.length) renderArchive();
+          else showList(true);
+        }
+        renderArchLink();
+      })
+      .catch((err: unknown) => fail('sheet', err));
+  }
+
+  const restoreButton = (id: string): HTMLElement | null =>
+    Array.from(archView.querySelectorAll<HTMLElement>('.pv-mf-arch'))
+      .find((e) => e.dataset.id === id)
+      ?.querySelector<HTMLElement>('.pv-mf-restore') ?? null;
+
+  /** Restore (DELETE .../archive): back in the list and its pin back on the page; a failure says so under it. */
+  function restoreItem(id: string): void {
+    if (closed || restoring.has(id) || !archived?.items.some((i) => i.id === id)) return;
+    restoring.add(id);
+    restoreFailed.delete(id);
+    const root = pop.getRootNode() as Document | ShadowRoot;
+    const hadFocus = !!root.activeElement && archView.contains(root.activeElement);
+    renderArchive();
+    // The focus stays on this item's Restore (drawn again as busy).
+    if (hadFocus) restoreButton(id)?.focus();
+    const gen = who;
+    api
+      .archive(ctx, id, false, 'my_feedback')
+      .then((r) => {
+        // The previous person's (identify() or reset() since): nothing of it shows or counts here.
+        if (gen !== who) return;
+        restoring.delete(id);
+        if (r.ok) {
+          ctx.emit('feedbackRestored', { from: 'my_feedback' });
+          try {
+            args.onRestored?.(id);
+          } catch (err) {
+            fail('sheet', err);
+          }
+        } else restoreFailed.add(id);
+        if (closed) return;
+        if (r.ok && archived) {
+          const i = archived.items.findIndex((x) => x.id === id);
+          archived = { ...archived, items: archived.items.filter((x) => x.id !== id) };
+          // The list has it again; "Archived (n) ›" counts one less (also when the person already went back).
+          load();
+          renderArchLink();
+          if (!inArchive) return;
+          if (!archived.items.length) return showList(true);
+          renderArchive();
+          // The focus goes to the next item's Restore (or the one before), not the page.
+          const rows = archView.querySelectorAll<HTMLElement>('.pv-mf-restore');
+          (rows[Math.max(0, Math.min(i, rows.length - 1))] ?? back).focus();
+          return;
+        }
+        if (!inArchive) return;
+        renderArchive();
+        restoreButton(id)?.focus();
+      })
+      .catch((err: unknown) => {
+        restoring.delete(id);
+        fail('sheet', err);
+      });
+  }
+  archLink.addEventListener('click', () => call(showArchive));
+
   const openItem = (id: string): void => {
     const item = items.find((i) => i.id === id);
     if (!item || closed) return;
@@ -496,9 +666,10 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
   }
 
   layer.append(scrim, pop);
-  cleanups.push(trapFocus(pop));
+  cleanups.push(trapFocus(pop, () => args.extraFocus?.() ?? []));
   if (args.initial) apply({ ok: true, value: args.initial });
   else load();
+  loadArchived();
   if (args.waiting) {
     loadWaiting();
     let sentSince = false;
@@ -531,11 +702,17 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       closed = true;
       ctrl?.abort();
       ctrl = null;
+      archCtrl?.abort();
+      archCtrl = null;
       for (const c of cleanups.splice(0)) call(c);
       scrim.remove();
       pop.remove();
     },
-    refresh: () => call(load),
+    refresh: () =>
+      call(() => {
+        load();
+        loadArchived();
+      }),
     whoChanged: () =>
       call(() => {
         if (closed) return;
@@ -545,7 +722,13 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
         waitGen++;
         renderWaiting([], false);
         items = [];
+        archived = null;
+        who++;
+        restoring.clear();
+        showList(false);
+        renderArchLink();
         load();
+        loadArchived();
         loadWaiting();
         if (hadFocus) back.focus();
       }),
@@ -561,7 +744,7 @@ export const MY_FEEDBACK_CSS = `
 .pv-mf-list{list-style:none;margin:0;padding:0;display:grid;gap:10px}
 .pv-mf-item{all:unset;box-sizing:border-box;width:100%;display:grid;gap:6px;padding:14px;border-radius:14px;border:1px solid var(--pv-line);cursor:pointer;color:var(--pv-ink)}
 .pv-mf-item:hover{background:var(--pv-soft)}
-.pv-mf-item:focus-visible,.pv-mf .pv-linkbtn:focus-visible,.pv-close-link:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-mf-item:focus-visible,.pv-mf .pv-linkbtn:focus-visible,.pv-close-link:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-mf-top{display:flex;align-items:center;gap:8px}
 .pv-mf-new{margin-left:auto;display:flex;align-items:center;gap:6px;color:var(--pv-link);font-size:12px;font-weight:600}
 .pv-mf-new i{width:8px;height:8px;border-radius:50%;background:var(--pv-blue)}
@@ -572,9 +755,9 @@ export const MY_FEEDBACK_CSS = `
 .pv-mf-replies{color:var(--pv-muted);font-size:12.5px}
 .pv-mf-msg{text-align:center;color:var(--pv-muted);padding:24px 12px}
 .pv-mf-msg b{display:block;color:var(--pv-ink);font-weight:600}
-.pv-mf-waiting[hidden]{display:none}
+.pv-mf-waiting[hidden],.pv-mf-waiting[data-away],.pv-mf-server[hidden],.pv-mf-archview[hidden]{display:none}
 .pv-mf-sec{margin:4px 0 10px;font-size:14px;font-weight:500;color:var(--pv-muted)}
-.pv-mf-sec:focus{outline:none}.pv-mf-sec:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-mf-sec:focus{outline:none}.pv-mf-sec:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-mf-waiting .pv-mf-sec:last-child{margin-top:16px}
 .pv-mf-wait{display:flex;gap:12px;padding:12px;border-radius:14px;background:var(--pv-soft)}
 .pv-mf-thumb{flex:none;width:44px;height:64px;border-radius:6px;border:1px solid var(--pv-line);background:var(--pv-surface);overflow:hidden}
@@ -590,8 +773,8 @@ export const MY_FEEDBACK_CSS = `
 .pv-mf-cbtns{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .pv-mf-cbtn{all:unset;box-sizing:border-box;height:32px;padding:0 12px;border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;color:var(--pv-ink);background:var(--pv-surface);border:1px solid var(--pv-line);line-height:30px}
 .pv-mf-cyes{background:#c4231c;border-color:#c4231c;color:#fff}
-.pv-mf-cbtn:focus-visible,.pv-mf-discard:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-mf-cbtn:focus-visible,.pv-mf-discard:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-mf-cbtn[disabled]{opacity:.6;cursor:default}
 .pv-mf-msg p{margin:6px 0 10px}
-@media (prefers-color-scheme:dark){.pv-mf-new i{background:#9d8cff}.pv-mf-fixed .pv-ic{color:#6fd39a}}
+@media (prefers-color-scheme:dark){.pv-mf-new i{background:var(--pv-ring,#9d8cff)}.pv-mf-fixed .pv-ic{color:#6fd39a}}
 `;

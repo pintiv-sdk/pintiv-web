@@ -1,6 +1,6 @@
 // The preview beside any pin, on hover (a mouse) or focus (the keyboard): a dark card
-// with the whole thread in order (the comment and every reply): who ("You", "A tester", "Another
-// tester", the name the server gives a person the site identified, with their initial, or the
+// with the whole thread in order (the comment and every reply): who ("You", "App user", "Another
+// app user", the name the server gives a person the site identified, with their initial, or the
 // team, with the pintiv mark or the team's initial), the age, the full text and each
 // comment's reactions someone gave (read-only chips; the feedback's upvote as its own box at the
 // right of the first comment, never a 👍 chip). Never the screenshot or images. Long threads scroll inside it (360 px at
@@ -26,18 +26,18 @@ export const CARD_CSS = `
 .pv-card-top b{font-size:13px;font-weight:600;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv-card .pv-av{width:22px;height:22px;background:#2a2f55;color:#c9ccd8;font-size:10px}
 .pv-card .pv-av svg{width:10px;height:12px}
-.pv-card .pv-av-me,.pv-card .pv-av-team{background:var(--pv-blue);color:#fff}
+.pv-card .pv-av-me,.pv-card .pv-av-team{background:var(--pv-blue);color:var(--pv-on,#fff)}
 .pv-card .pv-av-id{background:#fde2c8;color:#040838;font-size:11px}
 .pv-card-bd{display:grid;gap:6px;padding-left:30px;min-width:0}
 .pv-card-text{font-size:13px;line-height:18px;overflow-wrap:anywhere;white-space:pre-wrap}
 .pv-card-chips{display:flex;flex-wrap:wrap;gap:6px}
 .pv-card .pv-chip,.pv-card-re{background:#2a2f55;color:#d8dbe8;border-radius:10px;padding:2px 7px;font-size:12px;font-weight:500;line-height:15px}
 .pv-card-re{border:1px solid transparent}
-.pv-card-re-on{border-color:#9d8cff;color:#fff}
+.pv-card-re-on{border-color:var(--pv-inv,#9d8cff);color:#fff}
 .pv-card-msg.pv-card-hasup{grid-template-columns:minmax(0,1fr) auto;column-gap:10px}
 .pv-card-hasup>.pv-card-top,.pv-card-hasup>.pv-card-bd{grid-column:1}
 .pv-card-hasup>.pv-up{grid-column:2;grid-row:1 / span 2;align-self:start;background:#2a2f55;border-color:transparent;color:#d8dbe8}
-.pv-card-hasup>.pv-up.pv-up-on{border-color:#9d8cff;background:#2a2f55;color:#fff}
+.pv-card-hasup>.pv-up.pv-up-on{border-color:var(--pv-inv,#9d8cff);background:#2a2f55;color:#fff}
 .pv-card-foot{padding:6px 12px 0;flex:none;font-size:12px;font-weight:500;color:#9a9fb5}
 .pv-card-foot[data-state=failed]{color:#ff8a80}
 @media (prefers-reduced-motion:reduce){.pv-card{animation:none}}

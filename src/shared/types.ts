@@ -26,19 +26,75 @@ export interface SdkFeatures {
   pageErrors: FeatureLevel;
 }
 
-/** `/v1/sdk/config`, as the SDK uses it, after lenient parsing (src/core/config.ts). */
+/**
+ * What pintiv hides in screenshots (the API's ScreenshotHiding): `standard`, password and card
+ * fields plus the app's own marks (`data-pintiv-mask`, init's `mask`); `secure_fields_only`,
+ * password and card fields alone; `none`, nothing but password and one-time-code fields
+ * (`input[type=password]`, `autocomplete="one-time-code"`), covered at every level. The sender's
+ * Hide tool works at every level.
+ */
+export type ScreenshotHiding = 'standard' | 'secure_fields_only' | 'none';
+
+/**
+ * `/v1/sdk/config`, as the SDK uses it, after lenient parsing (src/core/config.ts). The UI-only fields
+ * (`excludedScreenIds`, `maxUploadBytes`, `display`, `statuses`) are as sent until the UI reads
+ * them when feedback opens (uiConfig() in src/ui/config.ts): the page-load part never uses them.
+ */
 export interface SdkConfig {
   enabled: boolean;
   poweredBy: boolean;
-  accentColor: string | null;
+  /** Unused: the UI reads Branding's accent colors from `branding` (ui/brand.ts). */
+  accentColor?: string | null;
+  /**
+   * The answer's `branding` as sent: the theme and each theme's accent color, read by the UI when
+   * feedback opens (brandingOf() in ui/brand.ts), which also colors the button from then on.
+   */
+  branding?: unknown;
+  /**
+   * The answer's `branding.buttonColors` as the button's custom properties: `--pv-a` and
+   * `--pv-ao` (the fill and the icon on it) for the light scheme, `--pv-ad` and `--pv-aod` for the
+   * dark one (core/button.ts swaps them in under `prefers-color-scheme: dark`). Set on pintiv's
+   * element at the page load (core/pintiv.ts), so the button has them from its first paint. Empty
+   * for a scheme without both colors: pintiv's blue there.
+   */
+  buttonColors?: string;
   excludedScreenIds: string[];
   maxUploadBytes: number;
-  entry: { mode: 'capture' | 'choose'; options: EntryOption[]; title?: string; subtitle?: string };
+  /**
+   * The answer's `entry` as sent (the API's SdkEntry: what open() does for an SDK without `buttons`),
+   * read by the UI when feedback opens (entryOf() in ui/buttons.ts): absent or invalid is `capture`.
+   */
+  entry?: unknown;
+  /**
+   * The answer's `buttons` as sent (the API's SdkButtons: what each Send feedback button does), read
+   * by the UI when feedback opens (buttonsOf() in ui/buttons.ts): absent or not valid, `entry` decides.
+   */
+  buttons?: unknown;
   display: { tint: number; border: boolean };
   features: SdkFeatures;
   /** The statuses the app's users may see, in the project's order (at most 12). */
   statuses: SdkStatus[];
   cacheSeconds: number;
+  /**
+   * What screenshots hide, as the API sent it (a ScreenshotHiding, or anything): read only through
+   * screenshotHiding() (src/shared/hiding.ts), where absent or unknown is `standard`. A capture
+   * reads it from the newest config (CoreContext.latest), so a change in the dashboard applies
+   * from the next config refresh, with no reload.
+   */
+  screenshotHiding?: unknown;
+  /**
+   * The answer's `stuckSignals`: whether the SDK counts Where people get stuck
+   * (src/stuck/). Only `true` turns it on; absent (an older server) is false.
+   */
+  stuckSignals?: boolean;
+  /**
+   * The answer's `sandboxSamples` as sent (true only for a sandbox key while the app has no test
+   * report yet): read when pin mode starts (sandboxOf() in ui/samples.ts), where anything but
+   * `true` with a sandbox key (`pk_test_`) shows no samples.
+   */
+  sandboxSamples?: unknown;
+  /** The answer's `appName` as sent (the app's display name): the samples sign "{appName} team". */
+  appName?: unknown;
   /**
    * The answer's `updates` as sent (the API's SdkAppUpdates: the person's update emails go to the
    * app's own identity, `{via: 'app', email}`), read by the UI (appUpdates() in ui/updates.ts).
@@ -78,6 +134,9 @@ export type PintivEvent =
   | 'toolboxClosed'
   | 'drawToolUsed'
   | 'drawUndone'
+  // Pin mode's tools at the bottom (the web): a tool picked in the bar, the color changed.
+  | 'pinModeToolPicked'
+  | 'pinModeColorChanged'
   | 'similarShown'
   | 'similarUpvoted'
   | 'myFeedbackOpened'
@@ -117,29 +176,62 @@ export type PintivEvent =
   | 'emojiSearched'
   // The field's Updates switch: the popover saying where update emails go, and turning them on or off.
   | 'updatesPopoverShown'
-  | 'updatesToggled';
+  | 'updatesToggled'
+  // Archive: your own feedback archived (hidden for you only) from the thread's ⋯, and restored with
+  // the toast's Undo or from My feedback › Archived.
+  | 'feedbackArchived'
+  | 'feedbackRestored'
+  | 'pinMoved'
+  // Where people get stuck (src/stuck/): a day's counts sent, with its screens' `count`; and a
+  // day's counts dropped unsent, with `reason` (`old`, `retries`, `refused` or `lost`).
+  | 'stuckSignalsSent'
+  | 'stuckSignalsDropped'
+  // The sandbox samples (a sandbox key, before the app's first test report): shown in pin mode, a
+  // sample's thread opened (which sample, 1 to 3), and the sample reply shown after the first Send.
+  | 'sandboxSamplesShown'
+  | 'sandboxSampleOpened'
+  | 'sandboxSampleReplyShown'
+  // The pintiv button moved by the visitor, once per drop: `side`, `by`.
+  | 'pintivButtonMoved';
 
 /**
  * An event's properties, counts and fixed names only (never text, a page, an ID or user data):
  * `pinsShown` {count, anchored, byScroll, byScreen, offscreen}, `pinsScopeChanged` {scope},
  * `pinsFiltersApplied` {count}, `drawToolUsed` {tool}, `similarShown` {count}, `outboxSent` {count};
+ * Where people get stuck: `stuckSignalsSent` {count} (the day's screens), `stuckSignalsDropped` {reason};
  * Commenting: `commentSent` {charsBucket, screenshot, imagesCount, drew, updates}, `reactionAdded` and
  * `reactionRemoved` {emoji, on, from}, `threadOpened` {from}, `imageAttached` {source, count},
  * `screenshotRemoveCancelled` {via}; `commentsToggled` {state, via}, `pinPreviewShown` {comments, loaded};
  * upvotes: `pinUpvoted` and `pinUnupvoted` {from}, `similarUpvoted` (none); the emoji picker:
  * `emojiPickerOpened` {on}, `emojiSearched` {count} (the results shown, never the search text);
- * Updates: `updatesPopoverShown` (none), `updatesToggled` {on, via} (never the email or a name).
+ * Updates: `updatesPopoverShown` (none), `updatesToggled` {on, via} (never the email or a name);
+ * Archive: `feedbackArchived` and `feedbackRestored` {from} (never the feedback or its ID);
+ * pin mode's tools: `pinModeToolPicked` {tool}, `pinModeColorChanged` {kind}, and `pinsScopeChanged`
+ * and `pinsFiltersApplied` carry `from` (`bar`: the tools at the bottom; `top_right`: a phone's filter);
+ * the sandbox samples: `sandboxSamplesShown` and `sandboxSampleReplyShown` (none), `sandboxSampleOpened` {sample};
+ * moving your own pin: `pinMoved` {when, by} (never the feedback, its ID or where the pin went).
+ * the pintiv button moved: `pintivButtonMoved` {side, by}.
  */
 export interface PintivEventProperties {
+  /** `pinMoved`: the new pin before Send, or a pin you sent. */
+  when?: 'before_send' | 'after_send';
   count?: number;
   anchored?: number;
   byScroll?: number;
   byScreen?: number;
   offscreen?: number;
   scope?: 'mine' | 'all';
-  /** `opened`: how pintiv was opened (`open()`, `pointOut()` or `pinHere()`). */
+  /** `opened`: how pintiv was opened (`open()`, `feedback()`, `pointOut()` or `pinHere()`). */
   entry?: Entry;
-  tool?: 'arrow' | 'box' | 'pen' | 'highlight' | 'hide';
+  /**
+   * `opened` and `chooserShown`: whether the open came from a named Send feedback button (a valid
+   * `placement`); never the name. For the site's onEvent only: pintiv's counts don't carry it.
+   */
+  placementNamed?: boolean;
+  /** `drawToolUsed`: the mark's tool. `pinModeToolPicked`: the tool picked in the bar (`comment` too). */
+  tool?: 'comment' | 'arrow' | 'box' | 'pen' | 'highlight' | 'hide';
+  /** `pinModeColorChanged`: one of the color menu's defaults, or a custom color; never the color itself. */
+  kind?: 'default' | 'custom';
   /** `commentSent`: the comment's length, as a bucket (charsBucket() in shared/buckets.ts); never the text. */
   charsBucket?: CharsBucket;
   /** `commentSent`: the screenshot was kept, removed before sending, or none was taken. */
@@ -164,12 +256,19 @@ export interface PintivEventProperties {
    * Where it came from. `threadOpened`: pin mode. `reactionAdded`, `reactionRemoved`: a chip, the
    * picker's grid, its Frequently used row, or its search results. `pinUpvoted`, `pinUnupvoted`: the
    * upvote box, 👍 picked in the picker on the feedback, or the similar-feedback line.
+   * `feedbackArchived`: the thread's ⋯ (`menu`). `feedbackRestored`: the toast's Undo (`toast`) or
+   * Restore in My feedback › Archived (`my_feedback`). `pinsScopeChanged`, `pinsFiltersApplied`: pin
+   * mode's tools at the bottom (`bar`), or a phone browser's filter top right (`top_right`).
    */
-  from?: 'pin_mode' | 'chip' | 'picker' | 'frequent' | 'search' | 'box' | 'similar';
+  from?: 'pin_mode' | 'chip' | 'picker' | 'frequent' | 'search' | 'box' | 'similar' | 'menu' | 'toast' | 'my_feedback' | 'bar' | 'top_right';
   /** `savedReportSent`: how long the report waited in this browser, in whole seconds. */
   waitSeconds?: number;
-  /** `savedReportExpired`: why a saved report was deleted unsent. */
-  reason?: 'age' | 'limit' | 'signOut' | 'refused';
+  /**
+   * `savedReportExpired`: why a saved report was deleted unsent. `stuckSignalsDropped`: why a day's
+   * counts were dropped unsent (`old`: older than 7 days; `retries`: 429 or a 5xx 3 times;
+   * `refused`: any other 4xx; `lost`: a timeout or a lost connection, never resent).
+   */
+  reason?: 'age' | 'limit' | 'signOut' | 'refused' | 'old' | 'retries' | 'lost';
   /** `imageAttached`: how the images came (with `count`). */
   source?: 'picker' | 'paste' | 'drop';
   /**
@@ -185,10 +284,30 @@ export interface PintivEventProperties {
   comments?: number;
   /** `pinPreviewShown`: the whole thread was in (false: the pin list's first comment only). */
   loaded?: boolean;
+  /** `pintivButtonMoved`: the side it stuck to. */
+  side?: 'left' | 'right';
+  /** `pintivButtonMoved` and `pinMoved`: dragged, or moved with Shift + arrow keys. */
+  by?: 'drag' | 'keyboard';
+  /** `sandboxSampleOpened`: which sandbox sample's thread opened (1, 2 or 3, as numbered on the page; a count, as the API takes it). */
+  sample?: number;
 }
 
 /** A comment's length in characters, as a bucket (`commentSent`). */
 export type CharsBucket = '1-19' | '20-49' | '50-99' | '100-199' | '200+';
+
+/** The corner the pintiv button sits in. */
+export type ButtonCorner = 'bottom-right' | 'bottom-left';
+
+/**
+ * Where the pintiv button sits: its corner (`bottom-right` by default), and `x` and `y`, its
+ * distance in px from that corner's side and bottom edges (whole numbers, 0 to 400; 24 by default).
+ * An invalid field falls back to its default.
+ */
+export interface ButtonPosition {
+  corner?: ButtonCorner;
+  x?: number;
+  y?: number;
+}
 
 export interface PintivOptions {
   /** The project's publishable key (a sandbox `pk_test_…` key or a live key). */
@@ -206,23 +325,64 @@ export interface PintivOptions {
   appVersion?: string;
   /** Keep the query string in `meta.web.page` (default false). */
   keepQuery?: boolean;
+  /** Where the pintiv button sits (default: bottom-right, 24 px in from each edge). */
+  position?: ButtonPosition;
   /**
    * Report pintiv's own errors to pintiv (default true): the SDK's version, the OS, the error's
    * type, the SDK part and pintiv's own frames, nothing about the page or the person. `false`
    * turns the reports off; pintiv still catches its errors and hides its button after one.
    */
   diagnostics?: boolean;
+  /**
+   * Send pintiv anonymous counts of its own feedback flow (default true): the events `onEvent` gets,
+   * with the time since feedback opened, how it opened, its screenshots and the step a close left;
+   * never text, screenshots, page URLs, screen names or user IDs. `false` sends none.
+   */
+  usageAnalytics?: boolean;
   /** Called with each event's name, and its properties for the events that have some. Counts only. */
   onEvent?: (event: PintivEvent, properties?: PintivEventProperties) => void;
 }
 
+/**
+ * Feedback this page sent, as `pintiv.on('sent', …)` hands it to the site: what a page needs to
+ * show "Your feedback arrived". It stays in the page: pintiv sends nothing for it.
+ */
+export interface PintivSentReport {
+  /** The submission's ID on pintiv's server; null when another tab or page of the site sent it. */
+  id: string | null;
+  /** The comment's first non-empty line, trimmed, at most 120 characters (cut with `…`); '' for none. */
+  title: string;
+  /** The element the pin was on, such as `button#export-csv`; null when none. */
+  element: string | null;
+  /** The page's path (`/settings/billing`): never the origin, the query or the hash. */
+  page: string;
+  /** The browser and its major version, such as `Chrome 131` (`Browser` when unknown). */
+  browser: string;
+  /** The operating system, such as `macOS` (`Unknown` when unknown). */
+  os: string;
+  /** The browser window's size in CSS pixels when the pin was sent. */
+  window: { width: number; height: number };
+  /**
+   * A small JPEG of the screenshot that was sent (at most 320 px wide, a `data:image/jpeg` URL):
+   * masked, with Hide areas and painted marks burned in. Null when no screenshot was sent.
+   */
+  thumbnail: string | null;
+}
+
+/** A listener for `pintiv.on('sent', …)`. */
+export type PintivSentListener = (report: PintivSentReport) => unknown;
+
 /** A console error or a failed request, held in memory only (src/core/page-errors.ts). */
+/** A page error or failed request, scrubbed (secrets and personal data `[hidden]`) as it's recorded. */
 export type PageErrorEntry =
   | { kind: 'console'; message: string; at: number }
   | { kind: 'request'; method: string; path: string; status: number; durationMs: number; at: number };
 
-/** How pintiv was opened: `open()`, `pointOut()` or `pinHere()`. */
-export type Entry = 'open' | 'point_out' | 'pin_here';
+/**
+ * How pintiv was opened: `open()`, `feedback()` without a valid placement or the pintiv button
+ * (`open`); `feedback()` with a valid placement (`placement`, never the name); `pointOut()` or `pinHere()`.
+ */
+export type Entry = 'open' | 'placement' | 'point_out' | 'pin_here';
 
 /** A rectangle in the viewport's CSS pixels (an element's bounding box). */
 export interface ViewRect {
@@ -239,14 +399,23 @@ export interface Launch {
   direct: boolean;
   /** `from`'s box when the call was made, or null (pin mode then spreads from the viewport's centre). */
   from: ViewRect | null;
+  /**
+   * A Send feedback button, which the config's `buttons` resolve (ui/buttons.ts): `feedback()` and
+   * `open()` (`call`, with `placement`, the valid name or null) or pintiv's own button and the
+   * keyboard shortcut (`pintiv`). Absent: `pinHere()` and `pointOut()`, fixed to their behavior.
+   * `invalid`: feedback() was given a placement the API would refuse (ignored: the default applies).
+   */
+  button?: { via: 'call' | 'pintiv'; placement: string | null; invalid?: boolean };
 }
 
 /** What the page-load part hands the UI chunk when feedback opens. */
 export interface CoreContext {
-  readonly options: Readonly<Required<Omit<PintivOptions, 'onEvent' | 'apiHost' | 'appVersion' | 'diagnostics'>>> & {
+  readonly options: Readonly<Required<Omit<PintivOptions, 'onEvent' | 'apiHost' | 'appVersion' | 'diagnostics' | 'usageAnalytics' | 'position'>>> & {
     apiHost: string;
     /** The site's release, or null when the site didn't give one. */
     appVersion: string | null;
+    /** Where the button sits, every field checked (absent: the default corner and offsets). */
+    position?: Readonly<Required<ButtonPosition>>;
   };
   readonly config: SdkConfig;
   /** The newest config (`config` is the one this open started with), or null. */
@@ -275,6 +444,8 @@ export interface CoreContext {
   readonly sdkVersion: string;
   /** pintiv's own code threw: it closes, hides its button for this page load and reports it (src/core/pintiv.ts). */
   readonly fail?: (where: DiagnosticsPart, err: unknown) => void;
+  /** The site's `pintiv.on('sent', …)` listeners (src/ui/sent.ts calls them, each guarded). */
+  readonly sent?: ReadonlySet<PintivSentListener>;
   /** How this open started. */
   readonly launch: Launch;
   /** `from`'s box now (the page may have moved since the call), or the call's; null when not direct. */
@@ -290,6 +461,42 @@ export interface FlushContext {
   emit(event: PintivEvent, properties?: PintivEventProperties): void;
   /** pintiv's own code threw: it closes, hides its button for this page load and reports it (src/core/pintiv.ts). */
   readonly fail?: (where: DiagnosticsPart, err: unknown) => void;
+}
+
+/**
+ * What the page-load part hands the UI chunk with each event, for pintiv's anonymous counts
+ * (src/ui/usage.ts, POST /v1/sdk/events).
+ */
+export interface UsageLink {
+  /** The API's base URL. */
+  base(): string;
+  /** The config request's headers (key, install ID, platform, version), never the identity token. */
+  headers(): Record<string, string>;
+  /** Counts may be queued and sent: `usageAnalytics` on, enabled, feedback on, the domain allowed. */
+  on(): boolean;
+  /** A call answered `403 origin_not_allowed`. */
+  originRefused(): void;
+  /** The events emitted and not taken yet (at most 20): the UI chunk takes them on each track(). */
+  early: [PintivEvent, PintivEventProperties?][];
+}
+
+/**
+ * What the page-load part hands the Where people get stuck chunk (src/stuck/index.ts): the usage
+ * link (its `on()` is the site's `usageAnalytics`, `isEnabled`, feedback on and the domain
+ * allowed), the newest config, the screen `setScreen` named and the site's `appVersion`.
+ */
+export interface StuckLink extends UsageLink {
+  cfg(): SdkConfig | null;
+  screen(): string | null;
+  appVersion(): string | null;
+  emit(event: PintivEvent, properties?: PintivEventProperties): void;
+  /** Set by the chunk: setScreen() was called. */
+  screenChanged?: (() => void) | undefined;
+}
+
+/** The Where people get stuck chunk's entry point. */
+export interface StuckModule {
+  start(link: StuckLink): void;
 }
 
 /** The SDK part an error happened in: the error report's `where` (the API's fixed list). */
@@ -314,6 +521,17 @@ export type DiagnosticsPart =
 
 
 /** The UI chunk's entry point. */
+/** What the UI chunk gets to move the pintiv button (src/ui/move.ts). */
+export interface MoveLink {
+  /** The pintiv button (its parent is the element `position` places). */
+  el: HTMLElement | undefined;
+  /** Where the visitor's spot is kept in localStorage (spotKey: from the project key's hash). */
+  key: string;
+  /** Places it at `p` for the rest of this page (the UI saves it for later ones). */
+  place(p: Readonly<Required<ButtonPosition>>): void;
+  emit(event: PintivEvent, properties?: PintivEventProperties): void;
+}
+
 export interface UiModule {
   open(ctx: CoreContext): void;
   close(): void;
@@ -323,6 +541,14 @@ export interface UiModule {
   clearOutbox?(): Promise<void>;
   /** Esc on the pintiv button while on: the innermost open thing closes, else commenting turns off. */
   escape?(): boolean;
+  /**
+   * Moving the pintiv button (ui/move.ts), while off: `e` is a press on it
+   * (pointerdown: a drag once it moves DRAG_PX, else the click it was), Shift + an arrow key
+   * (keydown), or the first hover in this browser (pointerenter: the tip).
+   */
+  move?(link: MoveLink, e: Event): void;
+  /** A second init moved the button while open: the chooser and My feedback follow it. */
+  moved?(position: Readonly<Required<ButtonPosition>>): void;
   /** identify() or reset() changed who is signed in: what's open follows at once. */
   identityChanged?(): void;
   /**
@@ -330,4 +556,8 @@ export interface UiModule {
    * once per fingerprint per page load. Never throws.
    */
   report?(apiBase: string, projectKey: string, where: DiagnosticsPart, err: unknown): void;
+  /** An event's properties kept to counts, yes/no, fixed names and one emoji (src/ui/props.ts). */
+  clean?(properties: PintivEventProperties | undefined): PintivEventProperties | undefined;
+  /** Queues the events waiting in `link.early` for pintiv's anonymous counts (src/ui/usage.ts). Never throws. */
+  track?(link: UsageLink): void;
 }

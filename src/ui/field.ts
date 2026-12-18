@@ -55,14 +55,12 @@ export const FIELD_TEXT = {
   removeAnyway: 'Remove anyway',
   hidePart: 'Hide part',
   keep: 'Keep it',
-  // The bar's hints (idle, typing, field open).
-  hint: 'Click anywhere to comment.   Hover a pin to read it.   Esc or the pintiv button when done.',
-  hintTyping: 'Click anywhere to comment.   Enter to send · Shift+Enter new line · Esc to cancel',
-  hintField: 'Click anywhere to comment.   Enter to send · Esc to cancel',
+  // The tools row's end: Enter sends (Shift+Enter adds a line).
+  enterHint: '↵ to send',
 } as const;
 
 /**
- * Send's toast. Offline it says "Saved. Sends when you're back online." with the
+ * Send's toast. Offline it says "Saved on your device. We'll send it when you're back online." with the
  * cloud-off mark: `sentLabel` gives the words, given whether the browser is online.
  */
 export const TOAST_TEXT = {
@@ -72,7 +70,7 @@ export const TOAST_TEXT = {
   dismiss: 'Dismiss',
 } as const;
 
-/** The toast's words for a send now held for Undo: "Sent", or offline "Saved. Sends when you're back online." */
+/** The toast's words for a send now held for Undo: "Sent", or offline "Saved on your device. We'll send it when you're back online." */
 export function sentLabel(online: boolean = true): string {
   return online ? TOAST_TEXT.sent : OFFLINE_TEXT.saved;
 }
@@ -171,6 +169,8 @@ export interface FieldParts {
   trayBox: HTMLElement;
   /** The switches' row, shown once there's text. */
   switches: HTMLElement;
+  /** "↵ to send", for the switches' row's end (computers). */
+  enterHint: HTMLElement;
   /** Under the switches: similar feedback goes here (one line, once there's a match). */
   similarBox: HTMLElement;
   /** ⋯ beside the field: "Sent with it". */
@@ -232,7 +232,8 @@ export function fieldParts(o: { phone: boolean; hasImages: () => boolean; onMore
     switches.hidden = !has && !o.hasImages();
     el.dataset.typed = String(has);
   };
-  return { el, text, send, trayBox, switches, similarBox, more, err, refresh };
+  const enterHint = h('span', { class: 'pv-fenter', 'aria-hidden': 'true', 'data-pintiv': 'enter-hint' }, FIELD_TEXT.enterHint);
+  return { el, text, send, trayBox, switches, enterHint, similarBox, more, err, refresh };
 }
 
 export interface Popover {
@@ -435,16 +436,20 @@ export interface Toast {
   close(): void;
 }
 
-/** Send's toast: "Sent", Undo and ✕, dark, at the bottom centre. The session holds the send for UNDO_MS. */
-export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo: () => void; onDismiss: () => void }): Toast {
-  const undo = h('button', { type: 'button', class: 'pv-tundo', 'aria-label': TOAST_TEXT.undoLabel, 'data-pintiv': 'toast-undo' }, TOAST_TEXT.undo);
-  const x = h('button', { type: 'button', class: 'pv-tx', 'aria-label': TOAST_TEXT.dismiss, 'data-pintiv': 'toast-dismiss' }, icon(ICON_CLOSE));
+/**
+ * Send's toast: "Sent", Undo and ✕, dark, at the bottom centre. The session holds the send for UNDO_MS.
+ * Also "Pin moved" (`text`, `undoLabel`, `data`: pin-move.ts), and a note with no Undo (no `onUndo`).
+ */
+export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo?: () => void; onDismiss: () => void; text?: string; undoLabel?: string; data?: string }): Toast {
+  const data = o.data ?? 'toast';
+  const undo = o.onUndo ? h('button', { type: 'button', class: 'pv-tundo', 'aria-label': o.undoLabel ?? TOAST_TEXT.undoLabel, 'data-pintiv': `${data}-undo` }, TOAST_TEXT.undo) : null;
+  const x = h('button', { type: 'button', class: 'pv-tx', 'aria-label': TOAST_TEXT.dismiss, 'data-pintiv': `${data}-dismiss` }, icon(ICON_CLOSE));
   const online = o.online ?? true;
   const el = h(
     'div',
-    { class: 'pv-sent', role: 'status', 'data-pintiv': 'toast', ...(online ? {} : { 'data-offline': 'true' }) },
+    { class: 'pv-sent', role: 'status', 'data-pintiv': data, ...(online ? {} : { 'data-offline': 'true' }) },
     !online && icon(ICON_CLOUD_OFF),
-    h('span', { class: 'pv-sent-t' }, sentLabel(online)),
+    h('span', { class: 'pv-sent-t' }, o.text ?? sentLabel(online)),
     undo,
     x,
   );
@@ -455,10 +460,10 @@ export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo: () 
     el.remove();
   };
   // Each once: a closed toast's buttons do nothing (one choice per send).
-  undo.addEventListener('click', guard('sheet', () => {
+  undo?.addEventListener('click', guard('sheet', () => {
     if (closed) return;
     close();
-    o.onUndo();
+    o.onUndo?.();
   }));
   x.addEventListener('click', guard('sheet', () => {
     if (closed) return;
@@ -470,7 +475,7 @@ export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo: () 
 }
 
 export const FIELD_CSS = `
-.pv-bar .pv-hint:not(.pv-hint2){white-space:pre}
+.pv-fenter{margin-left:auto;padding:0 4px 0 8px;font-size:12px;font-weight:500;color:#9a9fb5;white-space:nowrap;flex:none}
 .pv-fask{display:flex;align-items:center;gap:8px;padding:0 12px 12px 18px;font-size:14px}.pv-fask span{flex:1}
 .pv-fask .pv-ckeep{height:32px;line-height:32px;padding:0 12px}.pv-fask .pv-cremove{height:32px;line-height:32px}
 .pv-fpowered{border-top:1px solid var(--pv-line);padding:6px 16px 8px}.pv-fpowered .pv-powered{margin:0;justify-content:flex-end}.pv-field:not([data-typed=true]) .pv-fpowered{display:none}
@@ -491,7 +496,7 @@ export const FIELD_CSS = `
 .pv-chip2:hover{background:var(--pv-soft)}
 .pv-chip2[data-on=true]{background:var(--pv-soft);color:var(--pv-link)}
 .pv-layer .pv-chip2[data-on=true]{color:var(--pv-link)}
-.pv-chip2:focus-visible,.pv-fmore:focus-visible,.pv-rbtn:focus-visible,.pv-rremove:focus-visible,.pv-cremove:focus-visible,.pv-chide:focus-visible,.pv-ckeep:focus-visible,.pv-tundo:focus-visible,.pv-tx:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-chip2:focus-visible,.pv-fmore:focus-visible,.pv-rbtn:focus-visible,.pv-rremove:focus-visible,.pv-cremove:focus-visible,.pv-chide:focus-visible,.pv-ckeep:focus-visible,.pv-tundo:focus-visible,.pv-tx:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-field .pv-err{margin:0 16px 10px}
 .pv-fsim .pv-sim{padding:10px 12px 10px 18px}
 .pv-fsim .pv-sim-title,.pv-fsim .pv-sim-meta,.pv-fsim .pv-sim-item~.pv-sim-item{display:none}
@@ -518,8 +523,8 @@ export const FIELD_CSS = `
 .pv-confirm-b{margin:0 0 16px;color:var(--pv-muted);font-size:14px;line-height:1.45}
 .pv-confirm-btns{display:flex;align-items:center;gap:8px}
 .pv-confirm-gap{flex:1}
-.pv-ckeep{all:unset;box-sizing:border-box;height:40px;padding:0 16px;border-radius:10px;background:var(--pv-blue);color:#fff;font-weight:600;cursor:pointer;line-height:40px}
-.pv-layer .pv-ckeep{color:#fff}
+.pv-ckeep{all:unset;box-sizing:border-box;height:40px;padding:0 16px;border-radius:10px;background:var(--pv-blue);color:var(--pv-on,#fff);font-weight:600;cursor:pointer;line-height:40px}
+.pv-layer .pv-ckeep{color:var(--pv-on,#fff)}
 .pv-sent{position:fixed;left:0;right:0;bottom:64px;margin:0 auto;width:max-content;max-width:calc(100vw - 16px);display:flex;align-items:center;gap:8px;padding:6px 8px 6px 18px;border-radius:12px;background:#040838;color:#fff;font-weight:500;box-shadow:var(--pv-shadow);pointer-events:auto;z-index:6;animation:pv-pop .16s ease-out}
 .pv-sent-t{margin-right:6px}
 .pv-sent[data-offline] .pv-ic{flex:none;margin-left:-4px}
@@ -528,5 +533,5 @@ export const FIELD_CSS = `
 .pv-tx{all:unset;box-sizing:border-box;width:32px;height:32px;display:grid;place-items:center;cursor:pointer;border-radius:8px}
 .pv-layer .pv-sent,.pv-layer .pv-tundo,.pv-layer .pv-tx{color:#fff}
 @media (prefers-color-scheme:dark){.pv-fsend[disabled]{background:#4a4860}.pv-layer .pv-rremove,.pv-layer .pv-cremove{color:#ff8a80}}
-.pv-fpop:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-fpop:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 `;

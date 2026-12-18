@@ -5,7 +5,8 @@ import { featureOn } from './config.ts';
 /** An element's box, if it's an element on the page with a size; else null. Never throws. */
 export function rectOf(from: unknown): ViewRect | null {
   try {
-    if (typeof Element === 'undefined' || !(from instanceof Element) || !from.isConnected) return null;
+    // Without Element (no DOM), instanceof throws: caught below, null.
+    if (!(from instanceof Element) || !from.isConnected) return null;
     const r = from.getBoundingClientRect();
     const ok = [r.left, r.top, r.width, r.height].every(Number.isFinite) && (r.width > 0 || r.height > 0);
     return ok ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
@@ -15,10 +16,13 @@ export function rectOf(from: unknown): ViewRect | null {
 }
 
 /**
- * How an open goes: pinHere()/pointOut() go straight to pin mode only when the pins feature is on
- * for this visitor; otherwise (and for open()) the config's entry decides, as open() always has.
+ * How an open goes: pinHere()/pointOut() (fixed, no `button`) go straight to pin mode only when the
+ * pins feature is on for this visitor; otherwise the config's entry decides, as open() always did.
+ * A Send feedback button (`button`: feedback(), open(), pintiv's button, the shortcut) is resolved by
+ * the UI from the config's `buttons` (ui/buttons.ts), with `from` kept for its pin mode.
  */
-export function launchFor(entry: Entry, config: Pick<SdkConfig, 'features'>, isTester: boolean, from: ViewRect | null): Launch {
-  const direct = entry !== 'open' && featureOn(config.features.pins, isTester);
+export function launchFor(entry: Entry, config: Pick<SdkConfig, 'features'>, isTester: boolean, from: ViewRect | null, button?: Launch['button']): Launch {
+  if (button) return { entry, direct: false, from, button };
+  const direct = entry !== 'open' && entry !== 'placement' && featureOn(config.features.pins, isTester);
   return { entry, direct, from: direct ? from : null };
 }

@@ -1,5 +1,5 @@
-// What the page-load part and the UI chunk share about emoji: the check for one emoji, and the
-// picker's localStorage keys (reset() removes them without loading the picker).
+// The UI chunk's check for one emoji, and the picker's localStorage keys (in emoji-keys.ts, which
+// the page-load part imports alone: reset() removes them without loading the picker or this check).
 
 /**
  * Exactly one well-formed emoji, never text, whatever the server sends or a caller passes:
@@ -14,7 +14,4 @@
 export const ONE_EMOJI =
   /^(?:[\d#*]\uFE0F?\u20E3|[\u{1F1E6}-\u{1F1FF}]{2}|\u{1F3F4}\u{E0067}\u{E0062}(?:\u{E0065}\u{E006E}\u{E0067}|\u{E0073}\u{E0063}\u{E0074}|\u{E0077}\u{E006C}\u{E0073})\u{E007F}|\p{Extended_Pictographic}\uFE0F?[\u{1F3FB}-\u{1F3FF}]?(?:\u200D\p{Extended_Pictographic}\uFE0F?[\u{1F3FB}-\u{1F3FF}]?)*)$/u;
 
-/** localStorage: the picker's Frequently used list. */
-export const EMOJI_FREQUENT_KEY = 'pintiv.emoji.frequent';
-/** localStorage: the picker's skin tone. */
-export const EMOJI_TONE_KEY = 'pintiv.emoji.tone';
+export { EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY } from './emoji-keys.ts';

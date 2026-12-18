@@ -20,7 +20,7 @@ export type Author = 'tester' | 'you' | 'team';
  * Who wrote it, as the SDK shows it to this caller (the API's SdkByline): the server works out the
  * name and its initial, and the SDK shows them as they are, with no naming rules of its own.
  * `identified`: someone the site identified (a name from its identity token); `tester`: anyone
- * else ("A tester", "Another tester"); `you` and `team` as before. Absent from older servers.
+ * else ("App user", "Another app user"); `you` and `team` as before. Absent from older servers.
  */
 export interface Byline {
   kind: 'you' | 'identified' | 'tester' | 'team';
@@ -122,6 +122,11 @@ export interface ThreadReply {
   reactions: Reaction[];
   /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
   byline?: Byline;
+  /**
+   * Only on the caller's own reply: whether they can still edit it (the team hasn't acted since it
+   * was written). Absent from older servers (and on anyone else's): the SDK then decides as before.
+   */
+  editable?: boolean;
 }
 
 export interface Thread {
@@ -143,6 +148,11 @@ export interface Thread {
   replies: ThreadReply[];
   /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
   byline?: Byline;
+  /**
+   * Only on the caller's own feedback: whether they can still edit its comment (the team hasn't
+   * replied or set a status). Absent from older servers: the SDK then decides as before.
+   */
+  editable?: boolean;
 }
 
 export interface UpvoteState {
@@ -170,6 +180,25 @@ export interface MyFeedbackItem {
   createdAt: string;
   /** Always "You" here (every item is the caller's own); absent from older servers. */
   byline?: Byline;
+}
+
+/** An item of My feedback › Archived (`GET /v1/sdk/me/feedback?archived=true`): archived by the caller, hidden for them only. */
+export interface ArchivedItem extends MyFeedbackItem {
+  /** When it was archived. */
+  archivedAt: string;
+  /** The last day it stays on this list (the app's plan period after archivedAt); null when the server gave none. */
+  listUntil: string | null;
+}
+
+/** Where an archive or a restore came from (the archive routes' `from`): the ⋯ menu, the toast's Undo, My feedback › Archived. */
+export type ArchiveFrom = 'menu' | 'toast' | 'my_feedback';
+const ARCHIVE_FROM: readonly string[] = ['menu', 'toast', 'my_feedback'];
+
+/** My feedback › Archived: the items, newest archive first, and how many days an item stays on the list. */
+export interface ArchivedList {
+  items: ArchivedItem[];
+  /** The plan's period in days (30 on Free, 90 on paid plans); null when it can't be told. */
+  keptDays: number | null;
 }
 
 /**
@@ -407,6 +436,8 @@ function parseReply(v: unknown): ThreadReply | null {
   const reply: ThreadReply = { id: v.id.toLowerCase(), author, text: t, createdAt: at, editedAt: date(v.editedAt), reactions: parseReactions(v.reactions), ...withByline(v) };
   // Images come only on the caller's own reply; absent stays absent.
   if (author === 'you' && Array.isArray(v.images)) reply.images = parseImages(v.images);
+  // Whether it can still be edited: only on the caller's own, only a boolean; absent stays absent.
+  if (author === 'you' && typeof v.editable === 'boolean') reply.editable = v.editable;
   return reply;
 }
 
@@ -432,6 +463,7 @@ export function parseThread(v: unknown): Thread | null {
   };
   // Images come only on the caller's own comment; absent stays absent.
   if (thread.author === 'you' && Array.isArray(v.images)) thread.images = parseImages(v.images);
+  if (thread.author === 'you' && typeof v.editable === 'boolean') thread.editable = v.editable;
   return thread;
 }
 
@@ -455,6 +487,24 @@ export function parseFeedbackEdited(v: unknown): FeedbackEdited | null {
   if (!isObj(v) || !uuid(v.id)) return null;
   const comment = text(v.comment, 5000);
   return comment ? { id: v.id.toLowerCase(), comment, editedAt: date(v.editedAt) } : null;
+}
+
+/** A pin's spot, as PATCH /v1/sdk/feedback/{id}/pin takes it and answers it (SdkPinMove, SdkPinSpot). */
+export interface PinSpot {
+  annotation: { type: 'pin'; x: number; y: number };
+  anchor: PinAnchor | null;
+  offScreenshot: boolean;
+  pinnedTo: string | null;
+}
+
+/** The move's answer we read: the spot it moved from (Undo sends it back). */
+export interface PinMoved {
+  previous: PinSpot;
+}
+
+/** The move's answer: the spot it moved from, as Undo sends it back (the server checks it again). */
+export function parsePinMoved(v: unknown): PinMoved | null {
+  return isObj(v) && isObj(v.previous) && isObj(v.previous.annotation) ? { previous: v.previous as unknown as PinSpot } : null;
 }
 
 /** An image part's file name by its type (the server reads the signature, never the name). */
@@ -497,27 +547,59 @@ export function parseSimilar(v: unknown): SimilarItem[] | null {
     .filter((i): i is SimilarItem => i !== null);
 }
 
+function myFeedbackItem(i: unknown): MyFeedbackItem | null {
+  if (!isObj(i) || !uuid(i.id)) return null;
+  const at = date(i.createdAt);
+  if (!at) return null;
+  return {
+    id: i.id.toLowerCase(),
+    preview: text(i.preview, 140) ?? '',
+    statusId: statusId(i.statusId),
+    shippedVersion: optText(i.shippedVersion, 64),
+    teamReplies: count(i.teamReplies),
+    hasNewReply: i.hasNewReply === true,
+    createdAt: at,
+    ...withByline(i),
+  };
+}
+
+/** My feedback's list. An item marked archived (`archivedAt`) is left out: it belongs to My feedback › Archived. */
 export function parseMyFeedback(v: unknown): MyFeedbackItem[] | null {
   if (!isObj(v) || !Array.isArray(v.items)) return null;
   return v.items
     .slice(0, 100)
-    .map((i): MyFeedbackItem | null => {
-      if (!isObj(i) || !uuid(i.id)) return null;
-      const at = date(i.createdAt);
-      if (!at) return null;
-      return {
-        id: i.id.toLowerCase(),
-        preview: text(i.preview, 140) ?? '',
-        statusId: statusId(i.statusId),
-        shippedVersion: optText(i.shippedVersion, 64),
-        teamReplies: count(i.teamReplies),
-        hasNewReply: i.hasNewReply === true,
-        createdAt: at,
-        ...withByline(i),
-      };
-    })
+    .map((i): MyFeedbackItem | null => (isObj(i) && date(i.archivedAt) ? null : myFeedbackItem(i)))
     .filter((i): i is MyFeedbackItem => i !== null)
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+const DAY_MS = 86_400_000;
+/** The longest plan period the list believes (10 years); anything longer is malformed. */
+export const MAX_KEPT_DAYS = 3650;
+const keptDaysOf = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= MAX_KEPT_DAYS ? v : null;
+
+/**
+ * My feedback › Archived (`GET /v1/sdk/me/feedback?archived=true`): each item with its `archivedAt`
+ * (an item without one is left out) and `listUntil`, newest archive first, at most 100. `keptDays`
+ * is the answer's own, else the first item's listUntil less its archivedAt, in whole days.
+ */
+export function parseArchivedList(v: unknown): ArchivedList | null {
+  if (!isObj(v) || !Array.isArray(v.items)) return null;
+  const items = v.items
+    .slice(0, 100)
+    .map((i): ArchivedItem | null => {
+      const base = myFeedbackItem(i);
+      const archivedAt = isObj(i) ? date(i.archivedAt) : null;
+      if (!base || !archivedAt || !isObj(i)) return null;
+      return { ...base, archivedAt, listUntil: date(i.listUntil) };
+    })
+    .filter((i): i is ArchivedItem => i !== null)
+    .sort((a, b) => Date.parse(b.archivedAt) - Date.parse(a.archivedAt));
+  let keptDays = keptDaysOf(v.keptDays);
+  const first = items.find((i) => i.listUntil !== null);
+  if (keptDays === null && first?.listUntil) keptDays = keptDaysOf(Math.round((Date.parse(first.listUntil) - Date.parse(first.archivedAt)) / DAY_MS));
+  return { items, keptDays };
 }
 
 /**
@@ -673,6 +755,9 @@ export const api = {
     call(ctx, on ? 'PUT' : 'DELETE', `/v1/sdk/feedback/${id(feedbackId)}/replies/${id(replyId)}/reactions/${id(emoji)}${fromQuery(from)}`, parseReplyReactionState),
   editFeedback: (ctx: Ctx, feedbackId: string, newText: string) =>
     call(ctx, 'PATCH', `/v1/sdk/feedback/${id(feedbackId)}`, parseFeedbackEdited, { text: Array.from(newText).slice(0, 5000).join('') }),
+  /** Moves the caller's own pin (the server answers anyone else's as missing, 404). */
+  movePin: (ctx: Ctx, feedbackId: string, spot: PinSpot) =>
+    call(ctx, 'PATCH', `/v1/sdk/feedback/${id(feedbackId)}/pin`, parsePinMoved, spot),
   deleteFeedback: (ctx: Ctx, feedbackId: string) => call(ctx, 'DELETE', `/v1/sdk/feedback/${id(feedbackId)}`, () => true),
   editReply: (ctx: Ctx, feedbackId: string, replyId: string, newText: string) =>
     call(ctx, 'PATCH', `/v1/sdk/feedback/${id(feedbackId)}/replies/${id(replyId)}`, parseReply, { text: Array.from(newText).slice(0, 2000).join('') }),
@@ -681,4 +766,13 @@ export const api = {
     call(ctx, 'POST', '/v1/sdk/similar', parseSimilar, { screen: Array.from(screen).slice(0, 200).join(''), text: Array.from(draft).slice(0, 5000).join('') }, signal),
   myFeedback: (ctx: Ctx, signal?: AbortSignal) => call(ctx, 'GET', '/v1/sdk/me/feedback', parseMyFeedback, undefined, signal),
   seen: (ctx: Ctx, feedbackId: string) => call(ctx, 'POST', `/v1/sdk/me/feedback/${id(feedbackId)}/seen`, () => true),
+  /** My feedback › Archived: the caller's archived feedback. */
+  archivedFeedback: (ctx: Ctx, signal?: AbortSignal) => call(ctx, 'GET', '/v1/sdk/me/feedback?archived=true', parseArchivedList, undefined, signal),
+  /**
+   * Archive (`on`: POST) or restore (DELETE: Undo and Restore) the caller's own feedback, for the
+   * caller only. Any 2xx is done (the server answers 204). `from`, for pintiv's counts only: the ⋯
+   * menu, the toast's Undo or My feedback › Archived.
+   */
+  archive: (ctx: Ctx, feedbackId: string, on: boolean, from: ArchiveFrom) =>
+    call(ctx, on ? 'POST' : 'DELETE', `/v1/sdk/me/feedback/${id(feedbackId)}/archive?from=${ARCHIVE_FROM.includes(from) ? from : 'menu'}`, () => true),
 };

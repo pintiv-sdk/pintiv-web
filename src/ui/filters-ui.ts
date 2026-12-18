@@ -6,6 +6,7 @@ import type { SdkStatus } from '../shared/types.ts';
 import { fail, guard } from './diagnostics.ts';
 import { h, icon, trapFocus } from './dom.ts';
 import { clone, MAX_STATUSES, reset, toggleVersion, validVersion, type PinFilters, type PinKind, type PinScope, type PinWhen } from './filters.ts';
+import { barHigh } from './tools.ts';
 
 const ICON_FILTER: Icon = [18, 18, '0 0 24 24', ['path', { d: 'M3 6h18M6.5 12h11M10 18h4', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.4, 'stroke-linecap': 'round' }]];
 const ICON_DOWN: Icon = [12, 8, '0 0 12 8', ['path', { d: 'M1 1.5l5 5 5-5', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }]];
@@ -77,8 +78,13 @@ export function filterButton(o: { count: number; onClick: () => void }): { el: H
 }
 
 export interface OpenFiltersOptions {
-  /** The filter button: the popover sits under it, and focus goes back to it. */
+  /** The filter button: the popover sits under it (above `above`), and focus goes back to it. */
   anchor: HTMLElement;
+  /**
+   * Opens upward instead, over this box (pin mode's tools at the bottom): right-aligned with it,
+   * 12 px above it.
+   */
+  above?: () => DOMRect | null;
   /** Where to append (pintiv's layer). */
   layer: HTMLElement;
   phone: boolean;
@@ -204,10 +210,28 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
   );
   const scrim = h('div', { class: phone ? 'pv-scrim pv-dim pv-f-scrim' : 'pv-scrim pv-f-scrim', 'data-pintiv': 'filters-scrim' });
 
-  // Under the filter button, right-aligned with it.
+  // Under the filter button, right-aligned with it; or upward from the bar, right-aligned with it.
   const place = guard('pins', (): void => {
     if (phone) return;
     try {
+      const bar = o.above?.() ?? null;
+      if (bar && barHigh(bar)) {
+        // A bar in the window's top half (the button moved up there): downward from it.
+        box.classList.remove('pv-f-up');
+        box.style.bottom = '';
+        box.style.top = `${Math.round(bar.bottom + 12)}px`;
+        box.style.right = `${Math.max(8, Math.round(innerWidth - bar.right))}px`;
+        box.style.maxHeight = `${Math.max(160, Math.round(innerHeight - bar.bottom - 24))}px`;
+        return;
+      }
+      if (bar) {
+        box.classList.add('pv-f-up');
+        box.style.top = '';
+        box.style.bottom = `${Math.round(innerHeight - bar.top + 12)}px`;
+        box.style.right = `${Math.max(8, Math.round(innerWidth - bar.right))}px`;
+        box.style.maxHeight = `${Math.max(160, Math.round(bar.top - 24))}px`;
+        return;
+      }
       const r = o.anchor.getBoundingClientRect();
       box.style.top = `${Math.round(r.bottom + 8)}px`;
       box.style.right = `${Math.max(8, Math.round(innerWidth - r.right))}px`;
@@ -311,11 +335,11 @@ export function openFilters(o: OpenFiltersOptions): { close: () => void } {
 export const FILTERS_CSS = `
 .pv-f-scope{display:inline-flex;gap:2px;padding:3px;border-radius:999px;background:var(--pv-surface);border:1px solid var(--pv-line);box-shadow:0 1px 4px rgba(4,8,56,.12)}
 .pv-layer .pv-f-scope button{all:unset;cursor:pointer;padding:5px 14px;border-radius:999px;font-weight:600;color:var(--pv-ink)}
-.pv-layer .pv-f-scope button[aria-pressed=true]{background:var(--pv-blue);color:#fff}
+.pv-layer .pv-f-scope button[aria-pressed=true]{background:var(--pv-blue);color:var(--pv-on,#fff)}
 .pv-layer .pv-f-btn{all:unset;box-sizing:border-box;position:relative;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;cursor:pointer;color:var(--pv-ink);background:var(--pv-surface);border:1px solid var(--pv-line);box-shadow:0 1px 4px rgba(4,8,56,.12)}
-.pv-f-badge{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--pv-blue);color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center;box-shadow:0 0 0 2px var(--pv-surface)}
+.pv-f-badge{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--pv-blue);color:var(--pv-on,#fff);font-size:11px;font-weight:700;line-height:18px;text-align:center;box-shadow:0 0 0 2px var(--pv-surface)}
 .pv-f-badge[hidden],.pv-f-list[hidden]{display:none}
-.pv-f-scope button:focus-visible,.pv-f-btn:focus-visible,.pv-f button:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-f-scope button:focus-visible,.pv-f-btn:focus-visible,.pv-f button:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-f-scrim{z-index:6}
 .pv-f{z-index:7}
 .pv-f-pop{position:fixed;width:340px;max-width:calc(100vw - 16px);overflow:auto;background:var(--pv-surface);border-radius:18px;box-shadow:var(--pv-shadow);padding:14px 18px 16px;pointer-events:auto;animation:pv-pop .14s ease-out}
@@ -337,8 +361,8 @@ export const FILTERS_CSS = `
 .pv-f-row:hover{background:var(--pv-soft)}
 .pv-f-row small{margin-left:auto;color:var(--pv-muted);font-size:12px}
 .pv-f-all{font-weight:600;border-bottom:1px solid var(--pv-line)}
-.pv-f-cbx{width:18px;height:18px;border-radius:5px;border:1.5px solid var(--pv-muted);display:grid;place-items:center;flex:none;color:#fff;font-size:12px;font-weight:700;line-height:1}
+.pv-f-cbx{width:18px;height:18px;border-radius:5px;border:1.5px solid var(--pv-muted);display:grid;place-items:center;flex:none;color:var(--pv-on,#fff);font-size:12px;font-weight:700;line-height:1}
 .pv-f-row[aria-checked=true] .pv-f-cbx{background:var(--pv-blue);border-color:var(--pv-blue)}
 .pv-f-row[aria-checked=true] .pv-f-cbx::after{content:"✓"}
-.pv-layer .pv-f-go{all:unset;box-sizing:border-box;display:block;width:100%;margin-top:18px;padding:12px;border-radius:999px;background:var(--pv-blue);color:#fff;text-align:center;font-weight:600;cursor:pointer}
+.pv-layer .pv-f-go{all:unset;box-sizing:border-box;display:block;width:100%;margin-top:18px;padding:12px;border-radius:999px;background:var(--pv-blue);color:var(--pv-on,#fff);text-align:center;font-weight:600;cursor:pointer}
 `;

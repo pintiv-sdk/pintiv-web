@@ -35,9 +35,31 @@ pintiv.init({
   mask: ['.account-balance'],     // extra CSS selectors to mask in screenshots
   shortcut: 'alt+shift+f',        // the default; false turns it off
   appVersion: '2026.12.1',        // your site's release (1 to 64 characters)
+  position: { corner: 'bottom-right', x: 24, y: 24 }, // the default: where the button sits
   diagnostics: true,              // the default; false turns pintiv's error reports off
+  usageAnalytics: true,           // the default; false sends no anonymous counts (What pintiv counts)
+  onEvent: (event, properties) => {}, // each event's name, with counts and fixed values only
 });
 ```
+
+`position` puts the button in either bottom corner: `corner` is `'bottom-right'` (the default) or
+`'bottom-left'`, and `x` and `y` are px from that corner's edges (whole numbers, 0 to 400; 24 by
+default). An invalid value falls back to that field's default.
+
+People can move the button too: they drag it, or press Shift + an arrow key while it has focus. It
+sticks to the nearer side, 24 px in, at the height they let go, and that spot wins over `position`
+on later page loads (kept per app in the browser's `localStorage`). The first hover in a browser
+shows "Click to comment · Drag to move". Each move is the `onEvent` event `pintivButtonMoved`, with
+`side` (`left` or `right`) and `by` (`drag` or `keyboard`).
+
+`onEvent` gets each event's name with its counts and fixed values (see What pintiv counts). Added in
+0.5.0: `pinModeToolPicked` (`tool`) and `pinModeColorChanged` (`kind`: `default` or `custom`, never
+the color) for the pinning tools; `feedbackArchived` (`from`: `menu`) and `feedbackRestored`
+(`from`: `toast` or `my_feedback`); `pinMoved` (`when`: `before_send` or `after_send`; `by`: `drag`
+or `keyboard`); `pintivButtonMoved` (`side`, `by`); and, for Sample feedback with a sandbox key,
+`sandboxSamplesShown`, `sandboxSampleOpened` (`sample`: `1` to `3`) and `sandboxSampleReplyShown`.
+`pinsScopeChanged` and `pinsFiltersApplied` carry `from` (`bar`, or `top_right` on a phone). None
+carries feedback, its ID or a position.
 
 ## Or with a script tag
 
@@ -48,28 +70,51 @@ pintiv by itself:
 <script src="https://app.pintiv.com/sdk/web/v1/pintiv.js" data-project-key="pk_test_…" async></script>
 ```
 
-The calls below are then on `window.pintiv`.
+`data-position="bottom-left"`, `data-offset-x` and `data-offset-y` on the tag place the button, as
+`position` does. The calls below are then on `window.pintiv`.
 
-## Three ways to open pintiv
+## Send feedback buttons
 
-The pintiv button opens feedback by itself. Your own buttons can too, with the same calls as the
-iOS and Android SDKs:
-
-| Call | What it does |
-| --- | --- |
-| `pintiv.open()` | The chooser (or straight to pin mode), as the project's settings say: what the pintiv button does. |
-| `pintiv.pinHere({ from })` | Pin mode on the current page at once, with no chooser. `from` is optional: the element the person clicked, usually your button. |
-| `pintiv.pointOut({ from })` | On the web the page is already on screen, so the same as `pinHere`: your code reads the same on every platform. |
+The pintiv button opens feedback by itself. Your own Send feedback buttons use one call, and you
+decide in pintiv what each one does (App settings › Buttons & triggers › Feedback buttons), with no change to
+your site. Name each button by where it is (its placement), or give it no name to use your default:
 
 ```ts
 document.getElementById('report')?.addEventListener('click', (e) => {
-  pintiv.pinHere({ from: e.currentTarget as Element });
+  pintiv.feedback({ from: e.currentTarget as Element, placement: 'page_header' });
 });
 ```
 
+Or, with no code, `data-pintiv-feedback` on any element (best on a button): a click on it opens
+feedback from it.
+
+```html
+<button type="button" data-pintiv-feedback="settings">Send feedback</button>
+```
+
+- `from`: the button that was clicked, or its id (`pintiv.feedback({ from: 'report', placement:
+  'page_header' })`); an id with no element on the page is no `from`. `pinHere` and `pointOut`
+  take the same.
+- `placement`: 1 to 40 letters, digits, `_`, `-` or `.`. It shows up in pintiv after the button is
+  first used with a live key. An invalid name is ignored (your default applies; on a local host
+  pintiv warns in the console). Never put a person's name, email or ID in one.
+- In pintiv you answer two questions, for your default and for any one button. **Where are your
+  buttons?** "On the screens people comment on": the pin drops on the page they're on, right away.
+  "In a menu, tab bar or settings": on iOS and Android the pin follows them to the screen they want;
+  on the web the page is already on screen, so the pin goes on it too. **Ask first?** On: a short
+  menu first ("Point out something", and "Explore ideas" when you set an Ideas board URL). Off: straight to
+  pinning feedback.
+- What a button doesn't set follows your default. The pintiv button and the keyboard shortcut
+  always point on the page the person is on, and ask first when your default does.
+  `pintiv.open()` is `feedback()` with no name. With an older pintiv server, every button does what
+  the project's older Send feedback setting says.
+- `pintiv.pinHere({ from })` and `pintiv.pointOut({ from })` are fixed: use `feedback` to let the
+  dashboard decide. Both still start pinning feedback on the current page at once, whatever pintiv's settings
+  say.
+
 Each does nothing before `init`, while `pintiv.isEnabled` is false, or when the project turned
-feedback off. Also: `pintiv.setScreen(name)`, `pintiv.identify(token)`, `pintiv.reset()` and
-`pintiv.version`.
+feedback off. Also: `pintiv.setScreen(name)` (a route template such as `'/users/:id'`, or a name;
+never the page's own path), `pintiv.identify(token)`, `pintiv.reset()` and `pintiv.version`.
 
 ## Identify the user, and reset
 
@@ -84,9 +129,19 @@ The token is an HS256 JWT signed with one of the project's identity secrets, wit
 `email` and `tester` are optional. Make it on your backend, never in the browser, and pass a new
 one before it expires. The SDK keeps it in memory only.
 
+**Getting the identity secret.** In pintiv, open App settings › Privacy › User identification
+and choose Generate identity secret (owners and admins). pintiv makes the secret (`pis_…`) and shows it
+once: copy it to your server (for example as `PINTIV_IDENTITY_SECRET`), never into the browser.
+A token signed with it must carry `aud` set to your App ID, shown beside the secret (with
+`jsonwebtoken` in Node: `jwt.sign({ sub: user.id, name: user.name, email: user.email },
+process.env.PINTIV_IDENTITY_SECRET, { algorithm: "HS256", expiresIn: "1h", audience: "<App ID>" })`,
+which sets `iat` and `exp` itself); without it the token is refused. To rotate, choose
+Generate a new secret: tokens signed with either secret work until you remove the old one, so switch
+your server to the new one first, then choose Remove old secret.
+
 - **`name`**: other people on your site see it on this person's pins (the hover preview) and threads, with a round
   avatar of its initial, as the project's Names on pins setting shapes it ("Sam R." by default,
-  the full name, or "A tester" when it's off). The server works the name out; the SDK shows it as
+  the full name, or "App user" when it's off). The server works the name out; the SDK shows it as
   it comes. The person sees their own as "You", and the team's replies show the team's name.
 - **`email`**: the comment field's Updates switch starts on, and the team's replies and status
   changes go to that email, with no sign-in. A click on the switch shows "Updates go to <email>"
@@ -105,6 +160,47 @@ emails go, deletes the unsent feedback pintiv keeps for this site, and gives the
 install ID, so the next person starts anonymous and My feedback shows them nothing of the last
 person's.
 
+**Contact email: deprecated.** A submission's `contactEmail` field (an email typed in the app) is
+deprecated: this SDK has no call that sets it, and pintiv's server accepts the
+field and ignores it: it isn't stored, and your team never sees it. To let your team reply, use an
+identity token with an `email` claim, or pintiv's sign-in for updates.
+
+## When feedback is sent
+
+`pintiv.on('sent', listener)` calls `listener` once for each piece of feedback sent from this page,
+when pintiv's server has it, with what your page needs to show "Your feedback arrived". It returns the
+function that stops listening:
+
+```ts
+const stop = pintiv.on('sent', (report) => {
+  report.id;        // the submission's ID, or null when another tab of your site sent it
+  report.title;     // the comment's first non-empty line, at most 120 characters (cut with …)
+  report.element;   // the element the pin was on, such as 'button#export-csv', or null
+  report.page;      // the page's path, such as '/settings/billing': never the query or the hash
+  report.browser;   // such as 'Chrome 131'
+  report.os;        // such as 'macOS'
+  report.window;    // the window's size then, in CSS px: { width: 1440, height: 900 }
+  report.thumbnail; // a small JPEG of the screenshot sent (a data: URL, at most 320 px wide), or null
+});
+stop(); // no more calls
+```
+
+- It fires once for each piece of feedback sent: pinning stays on after Send, so one session may
+  send several. Not for feedback that's undone or refused, nor while it waits offline. Feedback
+  saved offline fires when it goes while feedback is still on in this page; once feedback is turned
+  off, or on a later page load, it goes without firing. Not for feedback sent before `reset()`.
+- `thumbnail` is made from the screenshot pintiv uploaded: masked, with Hide areas and painted
+  marks burned in, so it shows nothing the upload doesn't (when the full page went, it's the part
+  that was on screen). It's null when no screenshot went (removed, an excluded screen, or the
+  capture failed). It's made only while a listener is registered, so register before the send.
+- It stays in your page: pintiv sends nothing for it, and it's not an `onEvent` event or one of
+  pintiv's counts. What the listener throws, or a promise it returns that rejects, stays in your
+  listener and never breaks pintiv.
+- `on` works before `init`, and on `window.pintiv` with the script tag. An event other than
+  `'sent'` is ignored. A listener added twice is called once; at most the first 50 listeners are
+  called.
+- `PintivSentReport` is the report's type (`import type { PintivSentReport } from '@pintiv/web'`).
+
 ## When pintiv hits an error
 
 Nothing pintiv does throws into your page. If pintiv's own code hits an error (in a call of yours,
@@ -122,36 +218,206 @@ nothing about the person and no screenshot; its only pintiv header is `X-Project
 `diagnostics: false` in `init` (or `data-diagnostics="false"` on the script tag) turns the
 reports off; pintiv still catches its errors and hides its button after one.
 
+## Appearance and branding
+
+Appearance and branding is set in the dashboard; nothing to change in the app. In pintiv's dashboard, App
+settings › Appearance and branding sets:
+
+- **Theme:** Light or Dark makes pintiv's own UI (the chooser, the bar, the comment field, pins,
+  threads, the drawing tools, toasts and My feedback) light or dark whatever the browser's setting;
+  System (the default) follows the visitor's `prefers-color-scheme`, as before. It styles
+  only pintiv's UI, inside its shadow root, never your page.
+- **Accent color**, one for each theme: replaces pintiv's blue in pintiv's UI: pins and the pintiv
+  button, primary buttons (Send, Done), links and switches, selection (selected chips,
+  filters and the area you drag) and the drawing tools' selected tool. Text on the accent (a
+  button's label, a pin's number) is white or near-black, whichever has more contrast (WCAG);
+  where the accent is text or a line on pintiv's own surfaces, it's made darker or lighter as
+  needed to stay readable. With no color set, pintiv keeps its blue. "Powered by pintiv" keeps
+  pintiv's own logo.
+
+pintiv reads Appearance and branding with the rest of its settings each time feedback opens, so a change shows the
+next time feedback opens. The pintiv button is in the accent from the moment the page loads: the
+settings pintiv fetches with the page carry the button's colors (the accent for the visitor's light
+or dark setting, or for the theme Appearance and branding sets, with white or near-black on it, as above), so it
+never shows pintiv's blue first, and it follows the visitor switching between light and dark at
+once. A color change reaches the button when feedback opens, or on a later page load once pintiv's
+copy of its settings is renewed (within the hour).
+
 ## Masking
 
 Masking happens while the screenshot is drawn, in the browser: masked content is never drawn, and
-its pixels never leave the page. Always masked:
+its pixels never leave the page. By default, pintiv masks:
 
 - password fields and one-time codes;
 - card fields (`autocomplete="cc-…"`) and inputs that look like card-number fields;
-- anything marked `data-pintiv-mask`, and its contents:
+- anything your code marks private: anything marked `data-pintiv-mask`, and its contents,
 
 ```html
 <div data-pintiv-mask>Account balance: $1,024.00</div>
 ```
 
-- the CSS selectors you pass in `init({ mask })`.
+  and the CSS selectors you pass in `init({ mask })`.
+
+What pintiv masks is set for each app in pintiv's dashboard, in App settings › Privacy › Screenshot privacy; your `data-pintiv-mask` marks and `mask` selectors follow it, with no change to your
+code, from the next time feedback opens:
+
+- **Hide sensitive fields** (`standard`, the default): all of the above.
+- **Hide passwords and card details only** (`secure_fields_only`): password and card fields only;
+  your `data-pintiv-mask` marks and `mask` selectors are ignored.
+- **Hide nothing** (`none`): pintiv masks nothing but password fields (`input[type=password]`) and
+  one-time-code fields (`autocomplete="one-time-code"`), which stay covered at every level. Feedback
+  saved offline at this level keeps the rest of its screenshot unmasked, in the browser's
+  storage on the sender's own device, until it sends (see Offline).
+  A password field a show-password toggle turned into text stays covered too, at every level: one
+  that was a password field on the page since pintiv first opened, or that says it holds a password
+  (`autocomplete` `current-password` or `new-password`, or a name or id like `password`).
+
+The Hide tool, for the person sending feedback, works the same at every level.
 
 Iframes and embedded web views become a box labelled "Embedded content": pintiv never draws
 another frame's content. People can remove the screenshot and send text only.
 
+## Commenting
+
+People comment while pinning feedback: a one-line field beside the pin with Send inside, and, once there's
+text, the Screenshot and Images switches (and Draw and Updates, when the project and the person have
+them). A pin opens its thread: the comment, its upvote, the replies and a Reply field.
+
+- **Sent, with Undo:** Send closes the field, and a toast says "Sent" with Undo and ✕ for 5 seconds.
+  Nothing of the comment goes to pintiv until then; ✕, a second Send, a new pin, Done, Esc or the
+  shortcut turning commenting off, or leaving the page, ends the 5 seconds early and sends it. Undo
+  sends nothing and reopens the field at the same pin with the text, the images, the drawing and the
+  screenshot as they were (`commentUndone`; `commentSent` never comes for it). Replies send at once,
+  with no Undo.
+- **Reactions:** any emoji, on the feedback and on every reply (the team's too), from ☺ ("Add
+  reaction"): an emoji picker with a search (on the device only), Frequently used and every emoji by
+  category, with a skin tone. A reaction shows as a chip, the emoji and its count, once someone gave
+  it; yours is outlined, and a click on a chip adds or takes back yours. Up to 20 different emoji on
+  a message. On the feedback itself, 👍 is the upvote, in its own box. The picker remembers its
+  Frequently used and skin tone in `localStorage`; `reset()` removes them.
+- **Images:** up to 3 on a comment, and up to 3 on each reply, picked, pasted or dropped: JPEG, PNG,
+  WebP, GIF, BMP or AVIF, up to 40 MB (a picked file of another type, such as HEIC or SVG, gets
+  "Couldn't add that image."; a pasted or dropped one is ignored). Each is drawn again in the
+  browser at most 2,048 px on its longest side and re-encoded as WebP (JPEG where the browser
+  can't), under 2 MB. Only the pixels are re-encoded, so the original's metadata (EXIF with its GPS
+  location, XMP, ICC profiles) never leaves the browser. Nothing uploads before Send, and a comment
+  or reply needs text as well. In a thread, people see the images on their own messages only.
 ## Offline
 
 While the browser is offline, a note above Send says "You're offline. Send saves this and sends
-it when you're back online." Send then works as usual, and the toast says "Saved. Sends when
-you're back online." A send that gets no answer (no network, a timeout), or
-`408`, `429` or `5xx` once its retries are spent, is saved the same way ("Saved. Sends when
-you're back online." for 4 seconds), and its pin keeps a small cloud-off mark until it's sent.
-Any other refusal shows "Couldn't send: <reason>." and is never kept. Saved reports send
+it when you're back online." Send then works as usual, and the toast says "Saved on your device. We'll send it
+when you're back online." A send that gets no answer (no network, a timeout), or
+`408`, `429` or `5xx` once its retries are spent, is saved the same way ("Saved on your device. We'll send it
+when you're back online." for 4 seconds), and its pin keeps a small cloud-off mark until it's sent.
+Any other refusal shows "Couldn't send: <reason>." and is never kept. Saved feedback sends
 themselves, oldest first, each with its own `Idempotency-Key` (so none is ever made twice), when
 the browser is back online, when the tab comes back and on the next page load; with the page in
-front, "2 saved reports sent" shows for 4 seconds. My feedback lists them at the top, under
-"Waiting to send", with Discard (which asks first).
+front, "2 pieces of saved feedback sent" shows for 4 seconds. My feedback lists them at the top, under
+"Waiting to send", with Discard (which asks first). Saved feedback's screenshot is masked when
+it's taken, as the app's Screenshot privacy level says: at "Nothing" it's stored unmasked but for
+password and one-time-code fields, on the sender's own device until it sends.
+
+## What pintiv counts
+
+Unless your site opts out, the SDK sends pintiv anonymous counts of its own feedback flow, so pintiv
+can see where people stop and how long each step takes (`POST /v1/sdk/events`, to the API host).
+Nothing is counted before someone uses pintiv, and nothing is sent while `isEnabled` is false, while
+the project has feedback turned off or while your site's domain isn't allowed.
+
+- **Which steps:** the events `onEvent` gets (pintiv turned on, the chooser, feedback opened, a pin
+  placed, the comment field, Send, sent, closed, feedback saved offline and sent later, …), each
+  with the time it happened and its own counts and fixed values. While feedback is open, each also
+  says how many milliseconds since it opened, how it was opened (`button` for the button,
+  `open()` and `feedback()` with no name, `placement` for a named button, never its name,
+  `pin_here` or `point_out`) and how many screenshots it has so far (`0`, `1`, `2-3`,
+  `4-10` or `11+`); `closed` says the step it was left at (`chooser`, `pin`, `comment`, `draw` or
+  `sending`).
+- **The random install ID:** each batch carries the project key, the platform (`web`), the SDK's
+  version and the same random install ID as pintiv's other calls (made by the SDK and kept in
+  `localStorage`: not a cookie, not a device or advertising identifier). pintiv's analytics get
+  only a one-way hash of it with the project's ID. `reset()` gives the browser a new install ID and
+  drops the counts not sent yet.
+- **Never:** comment or reply text, screenshots, page URLs or titles, screen names, search text,
+  CSS selectors, user IDs, the identity token or anything in it, email addresses or names.
+- **How:** in memory only (at most 100 waiting, the oldest dropped first), sent in batches every 10
+  seconds while some wait, when feedback closes and when the page is hidden or closed; a batch
+  that fails is tried once more, then dropped; at most 60 requests an hour from one page.
+- **The opt-out:** `usageAnalytics: false` in `init` (or `data-usage-analytics="false"` on the
+  script tag) sends none.
+- **Where users may get stuck** is counted apart, per screen, and is the one count that carries screen
+  names (the route templates or names you give `setScreen`): see Where users may get stuck, below.
+  The same opt-out turns it off.
+
+## Where users may get stuck
+
+When your plan includes it (Growth and up, and the trial), pintiv counts, per screen, where users may
+get stuck on your site, so pintiv's dashboard can show which screens and buttons trip people up.
+**Counts only: no screenshots, no recordings, no text.**
+
+- **Rage taps:** 3 or more taps (clicks) within 1 second, each within 40 px (40 pt) of the others.
+  One run of taps counts once.
+- **Taps with no response:** a tap on something that looks tappable (a button or link, an element
+  with a button's role, an image, a label in a list row, or anything with a pointer cursor) where
+  nothing happens within 600 ms: no navigation, no change to the page (pintiv watches the page's
+  DOM, inputs, scrolling and focus for those 600 ms) and no request started. A request is seen
+  only once it ends, so the tap is judged up to 5 seconds later. Typing fields and plain text never
+  count.
+- **Repeated backtracking:** moving between the same two screens 3 or more times within 60 seconds
+  (A → B → A → B), counted once, on the screen it started from (A).
+
+**Screens are the names you give with `setScreen`.** Name each screen by its route template, such
+as `pintiv.setScreen('/users/:id')`, or by a name such as `'Checkout'`; never by the page's own
+path (`/users/jane-doe`, `/search/flu`), which can hold names, slugs or search words. pintiv counts
+nothing on a page with no screen named, nor on a screen named exactly as the page's own path (`/`
+aside): a route with no parameter (`/settings`) is its own path, so give it a name (`'Settings'`). A screen name must read as a name, as the server checks it: letters, digits, single
+spaces and `’ ' _ . - / & ( ) + ,`, a `:` only to start a route parameter (`/users/:id`), at most 6
+words, no number of 5 or more digits and nothing that looks like an ID, a token, an email or a web
+address; a screen that doesn't is left out of the counts on its own.
+
+**What's kept and sent**, per UTC day and `appVersion`: for each screen, its three counts and the
+sessions that showed it; its top 5 elements with their rage taps and taps with no response; and
+the sessions this browser had that day. An element is named by its `data-pintiv-id`, else its
+`id`, when either is an identifier (letters, digits, `_ . : -`, starting with a letter or `_`, at
+most 64 characters, no 7 digits in a row), else its tag and role (`button`, `div:button`). Give the
+buttons that matter a `data-pintiv-id` (`<button data-pintiv-id="Checkout.Pay">`). A session ends
+after 30 minutes with no tap or screen change. Never: text (what a page shows or people type), a
+page's path or URL, a tap's position or time, the order of screens, a screenshot, a user ID, the
+identity token or anything about the person. The install ID goes only in the request's header, as
+on every pintiv call (for the API's hourly limit), never with the counts.
+
+In pintiv's dashboard, a screen's counts sit beside the open feedback pinned on the same screen
+(matched by the screen's name, so name a screen the same for both), and an element's beside
+feedback whose pin points at it.
+
+**When:** only while `usageAnalytics` is on (the default), `isEnabled` is true, feedback is on for
+the project, your site's domain is allowed and pintiv's settings say the plan includes it
+(`stuckSignals`). Its code (`pintiv-stuck.js`, about 6 KB gzipped, from the same folder as
+`pintiv.js`; with npm, a chunk of the package) loads only then, once pintiv's settings arrive when
+the browser is idle; nothing more runs at page load. Each tap costs a few passive listeners' worth
+of work: a few selector checks, and a style read (the cursor) when the element isn't plainly a
+button, link or image; a tap on something tappable adds a timer, and pintiv watches the page's DOM
+only from its pointerdown to 600 ms later, and its requests until it's judged. The counts wait in `localStorage` (`pintiv.stuck`; the session counter in
+`pintiv.stuck.session`, and this tab's recent screens in `sessionStorage`, `pintiv.stuck.moves`,
+for repeated backtracking across page loads), at most 10 days and versions, 100 screens a day and 10
+elements a screen.
+
+**Sending:** once a day: a finished UTC day is sent the next time the site loads (or when the day
+ends while it's open), as one `POST /v1/sdk/stuck-signals` to the API host per day and version, of
+at most 60 KB. Each day is sent at most once: it's taken out of the browser's store before it's
+sent, sent again only after `429` or a `5xx` (when the server stored nothing; up to 3 tries, after
+`Retry-After`, at least 10 minutes), and dropped after a timeout or a lost connection (so a day's
+counts may be a little low, never doubled), after any other refusal (counting then stops until
+pintiv's settings say it's on again), and when it's older than 7 days. Nothing is sent offline or
+with Data Saver on (`Save-Data`); the counts wait. Safari's Low Data Mode has no signal a web page
+can read. Tabs share one store and send through the browser's Web Locks, so two tabs never send the
+same day.
+
+**Turning it off:** `usageAnalytics: false` (or `data-usage-analytics="false"`) counts and sends
+none, and deletes the counts not sent (and the session counter and recent screens); so do pintiv's
+settings saying it's off. `reset()` deletes them too, in every open tab. While `isEnabled` is false
+nothing is counted or sent, and the code doesn't load. The `stuckSignalsSent` (with `count`, the day's screens) and
+`stuckSignalsDropped` (with `reason`: `old`, `retries`, `refused` or `lost`) events say what
+happened to each day.
 
 ## Content Security Policy
 
@@ -163,8 +429,8 @@ connect-src https://api.pintiv.com <every origin your page loads images, CSS bac
 img-src 'self' data: blob: https://api.pintiv.com
 ```
 
-- `script-src`: the origin `pintiv.js` and `pintiv-ui.js` load from (with the npm package, your
-  own bundle's origin, already allowed).
+- `script-src`: the origin `pintiv.js`, `pintiv-ui.js` and `pintiv-stuck.js` (Where people get
+  stuck) load from (with the npm package, your own bundle's origin, already allowed).
 - `connect-src`: pintiv's API (`https://staging.api.pintiv.com` for staging). The screenshot is
   uploaded to the API, which stores it in pintiv's screenshots bucket: the browser never connects
   to the bucket. The capture also re-reads the page's own images, CSS backgrounds and web fonts
@@ -175,7 +441,7 @@ img-src 'self' data: blob: https://api.pintiv.com
 - `img-src`, what each part is for:
   - `data:`: the capture draws the page through an in-memory SVG image.
   - `blob:`: thumbnails made in the browser: the previews of images someone attaches before
-    sending, and the screenshots of the reports waiting in My feedback. Without it they're
+    sending, and the screenshots of the feedback waiting in My feedback. Without it they're
     blank and the rest works.
   - `https://api.pintiv.com`: the images in threads and in My feedback, which pintiv's API serves
     itself (no redirect to another host).

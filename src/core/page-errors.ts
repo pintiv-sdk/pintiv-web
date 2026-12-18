@@ -1,5 +1,6 @@
 // Ring buffers of recent console errors and failed requests, armed only while page errors are on.
-// The page pays a push per error; scrubbing happens when the entries are read.
+// Each entry is scrubbed as it's recorded (secrets and personal data hidden), so the buffers never
+// hold an unhidden value; the page pays that per recorded error only, never per successful request.
 
 import type { PageErrorEntry } from '../shared/types.ts';
 import { scrub, scrubPath } from '../shared/scrub.ts';
@@ -8,15 +9,16 @@ const CAP = 20;
 const MSG = 500;
 
 export interface PageErrors {
-  /** Scrubbed copies, oldest first. */
+  /** The (already scrubbed) entries, oldest first, in a new list. */
   entries(): PageErrorEntry[];
   disarm(): void;
 }
 
 type Fn = (...a: unknown[]) => unknown;
 
-/** Marks a fetch init as pintiv's own (`{ [PINTIV_INTERNAL]: true }`), so it's never recorded. */
-export const PINTIV_INTERNAL = 'pintivInternal';
+import { PINTIV_INTERNAL } from '../shared/internal.ts';
+
+export { PINTIV_INTERNAL };
 
 export function armPageErrors(win: Window = window, opts: { ignoreBase?: string } = {}): PageErrors {
   const logs: PageErrorEntry[] = [];
@@ -33,10 +35,11 @@ export function armPageErrors(win: Window = window, opts: { ignoreBase?: string 
       const s =
         typeof v === 'string'
           ? v
-          : e && typeof e === 'object' && typeof e.message === 'string'
+          : typeof e?.message === 'string'
             ? `${typeof e.name === 'string' ? e.name : 'Error'}: ${e.message}`
             : String(v);
-      return s.slice(0, MSG);
+      // Room past MSG, so scrub sees a value that straddles the cut whole (it cuts to MSG after).
+      return s.slice(0, 5e3);
     } catch {
       return '?';
     }
@@ -45,7 +48,9 @@ export function armPageErrors(win: Window = window, opts: { ignoreBase?: string 
     if (!on || busy) return;
     busy = true;
     try {
-      logs.push({ kind: 'console', message: parts.map(str).join(' ').slice(0, MSG), at: Date.now() });
+      // At most 64 parts (bounded work, however many); scrub cuts to MSG itself, after hiding, so a
+      // value straddling the cut is still hidden.
+      logs.push({ kind: 'console', message: scrub(parts.slice(0, 64).map(str).join(' '), MSG), at: Date.now() });
       if (logs.length > CAP) logs.shift();
     } catch {
       // dropped
@@ -61,7 +66,7 @@ export function armPageErrors(win: Window = window, opts: { ignoreBase?: string 
       reqs.push({
         kind: 'request',
         method: (typeof method === 'string' && method ? method : 'GET').toUpperCase().slice(0, 16),
-        path: u,
+        path: scrubPath(u, win.location.href),
         status,
         durationMs: Math.max(0, Math.round(perf() - start)),
         at,
@@ -186,12 +191,8 @@ export function armPageErrors(win: Window = window, opts: { ignoreBase?: string 
   return {
     entries() {
       try {
-        const href = win.location.href;
-        return [...logs, ...reqs]
-          .sort((x, y) => x.at - y.at)
-          .map((e) =>
-            e.kind === 'console' ? { ...e, message: scrub(e.message, MSG) } : { ...e, path: scrubPath(e.path, href) },
-          );
+        // A new list of the (already scrubbed) entries; readers only read them (capErrors copies).
+        return [...logs, ...reqs].sort((x, y) => x.at - y.at);
       } catch {
         return [];
       }

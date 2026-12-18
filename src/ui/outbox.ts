@@ -27,10 +27,14 @@
 // four events (reportSavedOffline, savedReportSent, savedReportDiscarded, savedReportExpired) go
 // through `useEmit`'s sink, counts and reasons only.
 import type { FlushContext, PintivEvent, PintivEventProperties } from '../shared/types.ts';
-import { hintKey, OUTBOX_DB, OUTBOX_HINT, OUTBOX_LEASE } from '../shared/outbox-keys.ts';
+import { hintKey, OUTBOX_DB, OUTBOX_HINT } from '../shared/outbox-keys.ts';
 import { MAX_IMAGES } from './api.ts';
 import { guard } from './diagnostics.ts';
 import { refusedStatus, retryable, sendSubmission, type SendResult } from './submit.ts';
+import { quietly } from './usage.ts';
+
+/** localStorage: `{ "<key>": until }`, the items (and the flusher) a tab is sending now. */
+export const OUTBOX_LEASE = 'pintiv.outbox.lease';
 
 export const MAX_ITEMS = 10;
 export const MAX_BYTES = 20 * 1024 * 1024;
@@ -668,7 +672,10 @@ export class Outbox {
         await this.drop(item.key);
         // A report saved offline that went: how long it waited (whole seconds).
         const was = this.savedAtOf(item);
-        if (was !== null) this.emit('savedReportSent', { waitSeconds: Math.max(0, Math.round((this.now() - was) / 1000)) });
+        // A reset() during the send: the site still hears of it, pintiv's counts don't (the previous person's).
+        const sentAfter = (): void => this.emit('savedReportSent', { waitSeconds: Math.max(0, Math.round((this.now() - (was ?? 0)) / 1000)) });
+        if (was !== null && stop()) quietly(sentAfter);
+        else if (was !== null) sentAfter();
         this.tell({ kind: 'sent', key: item.key, id: r.ok ? r.id : null });
         return { ...r, ok: true, leased: true };
       }
@@ -778,7 +785,10 @@ export class Outbox {
           break;
         }
       }
-      if (sent) ctx.emit('outboxSent', { count: sent });
+      // A reset() during the flush: the site still hears of it, pintiv's counts don't.
+      const sentAll = (): void => ctx.emit('outboxSent', { count: sent });
+      if (sent && epoch !== this.gen) quietly(sentAll);
+      else if (sent) sentAll();
       await this.serial(() => this.syncHint(), undefined);
     } catch {
       // the rest waits for the next page load

@@ -1,6 +1,6 @@
 // pinHere()/pointOut(): the spread and the prompt that points at the button pin mode came from.
 // Pure placement math, for tests.
-import type { ViewRect } from '../shared/types.ts';
+import type { ButtonPosition, ViewRect } from '../shared/types.ts';
 
 export interface Size {
   w: number;
@@ -60,3 +60,52 @@ export function spreadCircle(from: ViewRect | null, stage: Size): { x: number; y
 export const SPREAD_MS = 300;
 /** Decelerating (Material's emphasized decelerate). */
 export const SPREAD_EASING = 'cubic-bezier(0.05, 0.7, 0.1, 1)';
+
+/** The button's disc: 56 px. */
+const DISC = 56;
+/** The chooser's gap above the button, and its arrow's half width. */
+const POP_GAP = 16;
+const ARROW = 8;
+
+/**
+ * Where the chooser and the My feedback popover sit (their CSS custom properties, set on pintiv's
+ * layer): above the button, on its corner's side, the arrow at the disc's centre. Absent or
+ * partial, the default corner and offsets (bottom-right, 24 px in): right 24, bottom 96, arrow 44.
+ * With the window's height `vh` (the button may be moved up the page): below
+ * the button when its disc's middle is in the window's top half (`--pv-pop-t`, the arrow on top),
+ * and its height kept to the room on that side.
+ */
+export function popoverPlace(p: Readonly<ButtonPosition> | undefined, vh?: number): Record<string, string> {
+  const left = p?.corner === 'bottom-left';
+  const x = p?.x ?? 24;
+  const y = p?.y ?? 24;
+  const pop = `${x}px`;
+  const arrow = `${x + DISC / 2 - ARROW}px`;
+  const room = (n: number): string => `${Math.max(160, Math.round(n))}px`;
+  const fit: Record<string, string> =
+    vh === undefined || !Number.isFinite(vh)
+      ? {}
+      : popBelow(y, vh)
+        ? {
+            '--pv-pop-b': 'auto',
+            '--pv-pop-t': `${vh - y + POP_GAP}px`,
+            '--pv-pop-h': room(y - POP_GAP - 24),
+            '--pv-arr-b': 'auto',
+            '--pv-arr-t': `${vh - y + POP_GAP - ARROW}px`,
+          }
+        : { '--pv-pop-t': 'auto', '--pv-pop-h': room(vh - y - DISC - POP_GAP - 24), '--pv-arr-t': 'auto' };
+  return {
+    '--pv-pop-l': left ? pop : 'auto',
+    '--pv-pop-r': left ? 'auto' : pop,
+    '--pv-pop-b': `${y + DISC + POP_GAP}px`,
+    // Kept inside the window, 8 px from its far side.
+    '--pv-pop-mw': `${x + 8}px`,
+    '--pv-arr-l': left ? arrow : 'auto',
+    '--pv-arr-r': left ? 'auto' : arrow,
+    '--pv-arr-b': `${y + DISC + ARROW}px`,
+    ...fit,
+  };
+}
+
+/** Whether the popover opens below a button `y` px from the bottom of a window `vh` tall (its disc's middle in the top half). */
+export const popBelow = (y: number, vh: number): boolean => y + DISC / 2 > vh / 2;

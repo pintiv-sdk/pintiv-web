@@ -42,9 +42,19 @@ function luhn(d: string): boolean {
 /** Replaces secrets with '[hidden]', then cuts to maxLength. */
 export function scrub(text: string, maxLength = 300): string {
   // A value straddling this pre-cut keeps 4 KB of itself, still long enough to be hidden.
-  let s = String(text).slice(0, maxLength + 4096);
+  let s = String(text);
+  const n = maxLength + 4096;
+  // A value cut short here might no longer match a rule, and hiding what's before it could pull
+  // it into what's kept. So the last word before the cut becomes H, and each word before it while
+  // the word just dropped holds a digit (a card's groups, a token's parts): more hidden, never a
+  // piece left. Linear: one split, one pass back.
+  if (s.length > n) {
+    const w = s.slice(0, n).trimEnd().split(/\s+/);
+    while (/\d/.test(w.pop() ?? ''));
+    s = [...w, H].join(' ');
+  }
   for (const [re, fn] of RULES) s = s.replace(re, fn);
-  return s.length > maxLength ? s.slice(0, Math.max(0, maxLength - 1)) + '…' : s;
+  return s.length > maxLength ? s.slice(0, maxLength - 1) + '…' : s;
 }
 
 /** A request's path only (host kept for other origins), without query or fragment, scrubbed. */

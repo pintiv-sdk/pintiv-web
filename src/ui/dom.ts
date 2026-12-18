@@ -1,7 +1,7 @@
 import { svg, type Icon } from '../shared/svg.ts';
 import { guard } from './diagnostics.ts';
 
-// Small DOM helpers for the UI (no framework: the whole UI chunk has a 120 KB budget).
+// Small DOM helpers for the UI (no framework: the whole UI chunk has a 124 KB budget).
 
 type Attrs = Record<string, string | number | boolean | null | undefined>;
 
@@ -37,9 +37,18 @@ const FOCUSABLE = 'button:not([disabled]),textarea:not([disabled]),input:not([di
  * pintiv button while comments are on), after the box's own. Returns the remover.
  */
 export function trapFocus(box: HTMLElement, extra: () => HTMLElement[] = () => []): () => void {
+  // The outside elements Tab moves between, each with the trap's own listener (one that appears
+  // after the trap was set, such as a toast's button, gets it the first time it's counted).
+  const wired = new Set<HTMLElement>();
   const outside = (): HTMLElement[] => {
     try {
-      return extra().filter((el) => el.isConnected && !el.hidden && el.getClientRects().length > 0);
+      const els = extra().filter((el) => el.isConnected && !el.hidden && el.getClientRects().length > 0);
+      for (const el of els) {
+        if (wired.has(el) || wired.size >= 16) continue;
+        wired.add(el);
+        el.addEventListener('keydown', onKey);
+      }
+      return els;
     } catch {
       return [];
     }
@@ -70,11 +79,11 @@ export function trapFocus(box: HTMLElement, extra: () => HTMLElement[] = () => [
     }
   });
   box.addEventListener('keydown', onKey);
-  const outs = outside();
-  for (const el of outs) el.addEventListener('keydown', onKey);
+  outside();
   return () => {
     box.removeEventListener('keydown', onKey);
-    for (const el of outs) el.removeEventListener('keydown', onKey);
+    for (const el of wired) el.removeEventListener('keydown', onKey);
+    wired.clear();
   };
 }
 

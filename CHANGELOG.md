@@ -3,6 +3,198 @@
 All notable changes to the pintiv web SDK (`@pintiv/web` on npm). Versions follow
 [Semantic Versioning](https://semver.org); before 1.0.0, a minor version may change the public API.
 
+## [0.5.0] - 2026-12-17
+
+- People can move their own pin. Before Send (on a computer), hovering the new pin shows "Drag to
+  move your pin": the comment field and the element's outline go with it, and on release it points
+  at the element under it (Esc during the drag puts it back). While pinning feedback, their own
+  sent pins show "Your pin · Drag to move" on hover: drag one (it saves on release), or move it 8 px
+  a press with Shift + arrow keys (it saves 1 second after the last press). The move is saved
+  (`PATCH /v1/sdk/feedback/{id}/pin`) on the screenshot as it was taken. "Pin moved" then shows
+  with Undo for 5 seconds (Undo says "Pin put back" to screen readers); if the move fails, the pin
+  goes back with "Couldn't move your pin. Try again." Only your own feedback's pins move. New
+  event: `pinMoved` (`when`: `before_send` or `after_send`; `by`: `drag` or `keyboard`), never with
+  the feedback, its ID or where the pin went.
+- People can drag the pintiv button anywhere on the page (mouse, pen or touch: a press that moves 4
+  px or more; less is a click, as before), or move it with Shift + arrow keys while it has focus. On
+  release it sticks to the nearer side, 24 px in, at the height let go, 24 px or more from the top
+  and bottom. It's kept per app in that browser's `localStorage` (a key from a hash of the project
+  key) and wins over `position`; a smaller window keeps it on screen. The first hover in a browser
+  shows "Click to comment · Drag to move"; hovering no longer opens the "Send feedback" pill (focus
+  still does, and "Done Esc" while on). The chooser opens below a button moved into the top half.
+  New event: `pintivButtonMoved` (`side`, `by`), once per drop.
+- The text cursor in pintiv's fields (the comment, a reply, an edit and the emoji search) takes
+  the field's own text color, in the light and dark themes with any accent color, instead of
+  pintiv's blue.
+- Offline feedback in new words: the Send toast, the Saved pill and a saved pin say "Saved on your
+  device. We'll send it when you're back online." (was "Saved. Sends when you're back online.").
+  Once sent, the pill says "Saved feedback sent" or "2 pieces of saved feedback sent". My
+  feedback's waiting cards say "We'll send it when you're back online" ("2 pieces of feedback
+  waiting to send" to screen readers), and Discard asks "Discard this feedback?". The note in the
+  comment field while offline is unchanged.
+- Archive: ⋯ on your own feedback in a thread offers Archive. It hides that feedback for this
+  person only (the team keeps it as it is, and others still see its pin): the thread closes, the
+  pin leaves the page, and "Archived. It's in My feedback › Archived." shows with Undo for 5
+  seconds. My feedback no longer lists archived feedback and ends with "Archived (n) ›": that list
+  says how long items stay ("Kept here 90 days, then off your list. The team still has them.", 30
+  days on Free), and each item has the day it was archived, "On your list until …" and Restore,
+  which puts it and its pin back. Archive shows only when My feedback is on for that person: with
+  it off, there'd be no way to get archived feedback back. Requests: `POST` and
+  `DELETE /v1/sdk/me/feedback/{id}/archive`, and `GET /v1/sdk/me/feedback?archived=true`. New
+  events: `feedbackArchived` (`from`: `menu`) and `feedbackRestored` (`from`: `toast` or
+  `my_feedback`), never with the feedback or its ID.
+- Edit and Delete in a thread: ⋯ on your own feedback or reply shows Edit only while the server
+  says it can still be edited (the thread's `editable`): not once the team replied (a private reply
+  too) or set a status. Before, Edit stayed until a team reply came after it, and saving after a
+  status change or a private reply failed with "The team has replied, so this can't be changed
+  now." With a server older than `editable`, Edit works as before. Your own feedback can now be
+  deleted after the team acted on it: its ⋯ keeps Delete (and Archive) without Edit, where in 0.4.0
+  the ⋯ went away. Your replies keep the old cut-off: no Edit or Delete after a team reply.
+- Where users may get stuck: when the project's plan includes it (pintiv's settings say
+  `stuckSignals`) and `usageAnalytics` is on, pintiv counts per screen rage taps (3 or more taps
+  within 1 second within 40 px), taps with no response (on something that looks tappable where
+  nothing happens within 600 ms) and repeated backtracking (moves back and forth between the same
+  two screens, 3 or more within 60 seconds), and sends the counts once per finished UTC day (`POST
+  /v1/sdk/stuck-signals`), at most once: no screenshots, recordings or text, never a page's path, a
+  tap's position or a user ID. Screens are the names `setScreen` gives: name them by route template
+  (`/users/:id`) or a name, never the page's own path. Elements are named by `data-pintiv-id`, `id`
+  or their tag and role. Its code is a chunk of its own (`pintiv-stuck.js` beside `pintiv.js`;
+  `ui-stuck.js` in the npm package), loaded only then; nothing more runs at page load. `reset()` and
+  `usageAnalytics: false` delete the counts not sent, as does a config without `stuckSignals`.
+  Nothing is sent offline or with Data Saver on: the counts wait in this browser's storage for up to
+  7 days, and a day the server answers with 429 or a 5xx is tried again later, up to 3 times. New
+  events: `stuckSignalsSent` (`count`: the day's screens) and `stuckSignalsDropped` (`reason`:
+  `old`, `retries`, `refused` or `lost`). With a strict CSP, `script-src` covers `pintiv-stuck.js`
+  as it covers `pintiv.js`.
+- Sample feedback: each time a team starts pinning feedback with a sandbox key (`pk_test_…`)
+  while `GET /v1/sdk/config`'s `sandboxSamples` is true (the app has no test feedback yet), it
+  shows three sample pins, each tagged Sample, and "Samples · sandbox key only" above the bar, with
+  the usual tip. A sample's thread, a card beside its pin (on a phone too), shows "Love this app!"
+  with 🔥 3 and an add-reaction button, "Could this screen have dark mode?" with its upvote at 12,
+  or "Where do I change my username?" with a reply from the app's name (the config's `appName`),
+  tagged Team. The team's own pin and comment are real test feedback, sent as any other; after
+  Send, "Your feedback" opens beside the pin: a 🔥 lands on it at about 1 s and "Thanks for the
+  feedback! 🙌" from "{app name} team", labeled Sample reply, at about 2 s, with "Your users get
+  this when you reply." as its own pill under the card (said to screen readers too). Undo takes
+  them back with the feedback, and a click on the page drops the next pin at once. Never with a live
+  key, whatever the config says.
+- Sample feedback is on screen only: no request, nothing stored, nothing in what's sent; tapping a
+  sample's reaction, add-reaction button or upvote changes the screen alone. On "Your feedback", the
+  add-reaction button and their own reactions are the feedback's, sent and counted as in its thread
+  (a reaction given before the feedback is in goes once it is). New counts: `sandboxSamplesShown`,
+  `sandboxSampleOpened` (`sample`: `1` to `3`) and `sandboxSampleReplyShown` (stored as
+  `sandbox_samples_shown`, `sandbox_sample_opened` and `sandbox_sample_reply_shown`).
+- They show only on a page where pinned feedback has nothing else to show: no numbered pins and
+  none of the visitor's own from earlier visits. Until the page's pins are known the samples wait;
+  when pins arrive later the samples, their label and an open sample go and the pins show (and they
+  come back if the page is empty again). The team's own Sends made while they show keep them.
+  `sandboxSamplesShown` counts once each time someone starts pinning feedback, only when the
+  samples actually show.
+- Password fields (`input[type=password]`) and one-time-code fields (`autocomplete="one-time-code"`)
+  are covered in every screenshot at every Screenshot privacy level, Hide nothing (`none`) included.
+  Nothing else changes at Hide nothing: card fields, `data-pintiv-mask` marks and `mask` selectors
+  still show as they are.
+- A password field a show-password toggle turned into text stays covered at every level, Hide
+  nothing included: one that was a password field on the page since pintiv first opened (from the
+  first open on, pintiv notices a password field whose `type` changes, or one a toggle replaces with
+  a text field), or one that says it holds a password (`autocomplete` `current-password` or
+  `new-password`, or a password-like name or id), so one revealed before pintiv opened is covered
+  too. Before, a shown password with no password-like name was drawn at every level.
+- Page errors: each console error and failed request has its secrets and personal data (tokens and
+  keys, emails, card numbers) replaced by `[hidden]` as it's recorded, not only when feedback sends,
+  so the last 20 console errors and the last 20 failed requests kept in memory never hold them. A
+  console message is now hidden before it's cut to 500 characters, not after, so a value across the
+  cut is hidden whole; a message cut there ends in "…". Request paths are sent as before.
+- `pintiv.on('sent', listener)`: called once for each piece of feedback this page sent, when
+  pintiv's server has it, with what a page needs to show "Your feedback arrived"
+  (`PintivSentReport`): `id`, `title` (the comment's first line, at most 120 characters), `element`
+  (such as `button#export-csv`), `page` (the path only), `browser`, `os`, `window` (`{ width, height
+  }`) and `thumbnail` (a JPEG data URL at most 320 px wide, made from the masked screenshot that was
+  uploaded, Hide areas and painted marks burned in; null without one). Returns the function that
+  stops listening. It sends nothing to pintiv and is no `onEvent` event; what a listener throws
+  stays in it. Not for feedback sent on a later page load.
+- `from` in `feedback()`, `pinHere()` and `pointOut()` also takes an element's id
+  (`pintiv.feedback({ from: 'report', placement: 'settings' })`), as if the element were passed; an
+  id with no element on the page is no `from`. Passing the element works as before.
+- Pinned feedback's tools move to the bottom: a dark floating bar left of the pintiv button, which
+  stays open as "Done Esc" ("Done" on a phone) and ends pinning feedback. Nothing sits across the
+  top any more, and the page is no longer pushed down (fixed and sticky elements stay where they
+  are). The bar holds Comment (the pin), Arrow, Box, Pen, Highlight and Hide, Undo, one color
+  button, Mine · All and the filter, whose popover opens upward. The ✕ leave button, the "✎ Draw"
+  button and the separate drawing toolbox are gone. A tip above the bar ("Click anywhere to comment,
+  or pick a tool and draw.") fades after the first pin or mark, and shows "Pin 2 of 5 · ← → to step
+  through · Esc to close" in a thread; "Sent" shows there too. On a phone, the filter sits top right
+  with Mine · All in its sheet, and "↓ n below" sits above the bar.
+- Drawing from the bar: with a tool picked, a drag draws a mark, drops a pin where it began and
+  opens the comment field beside it, with the cursor in it; Enter sends it with the drawing. The
+  tool stays picked after Send. Ctrl+Z (⌘Z) takes the last mark back.
+- One color button, with red, orange, yellow, green, blue, black, white and "Custom color…"; the
+  last color is kept in this browser (`localStorage`, `pintiv.drawColor`). Red, yellow, blue and
+  white marks are sent as marks (the API's mark colors); orange, green, black and custom-colored
+  marks are painted into the screenshot instead, which is then the viewport only, as with Hide.
+- The comment field opens with the cursor in it and shows "↵ to send" (computers); Enter sends,
+  Shift+Enter adds a line. Esc closes a thread, the hover card, the color menu or the comment field
+  first, then stops pinning feedback.
+- Events: `pinModeToolPicked` (`tool`: `comment`, `arrow`, `box`, `pen`, `highlight` or `hide`;
+  only when picked in the bar) and `pinModeColorChanged` (`kind`: `default` or `custom`; never the
+  color). `pinsScopeChanged` and `pinsFiltersApplied` carry `from` (`bar`, or `top_right` on a
+  phone). `toolboxOpened` and `toolboxClosed` are no longer sent.
+- One call for every Send feedback button: `pintiv.feedback({ from, placement })`, or
+  `data-pintiv-feedback="<placement>"` on any element (no code). What each button does is set in the
+  dashboard (App settings › Buttons & triggers › Feedback buttons: where the pin goes, and whether
+  to ask first), so a button changes with no change to the site. The open's settings request names
+  the button (`X-Pintiv-Placement`); an invalid name is ignored (the default applies) with a console
+  warning on a local host. The pintiv button and the keyboard shortcut point on the page, asking
+  first when the default does. `open()` is `feedback()` with no name. `pinHere()` and `pointOut()`
+  keep their fixed behavior. With an older server (no `buttons`), the older setting decides, as
+  before. The `opened` event's `entry` adds `placement`, and `opened` and `chooserShown` carry
+  `placementNamed` (never the name).
+- Appearance and branding, set in the dashboard (nothing to change in the app): the theme forces
+  pintiv's own UI light or dark (System follows `prefers-color-scheme`, as before), and each theme's
+  accent color replaces pintiv's blue in pintiv's UI (pins and the button, primary buttons, links
+  and switches, selection, the drawing tools' selected tool), with white or near-black text on it,
+  whichever has more contrast. No color keeps pintiv's blue. It never touches the page's own styles,
+  and applies the next time feedback opens.
+- The pintiv button is in the accent color from Appearance and branding from the moment the page
+  loads, light or dark as the visitor's setting (or the theme Appearance and branding sets) says,
+  with white or near-black on it: it no longer shows pintiv's blue until feedback first opens. Its
+  colors come with the settings the page already fetches; the page-load script is a little smaller
+  than before (the emoji check now loads with the rest of the UI).
+- The button can sit in either bottom corner: `position: { corner, x, y }` in `init`
+  (`corner` `'bottom-right'`, the default, or `'bottom-left'`; `x` and `y` in px from that corner's
+  edges, whole numbers from 0 to 400, 24 by default), or `data-position`, `data-offset-x` and
+  `data-offset-y` on the script tag. An invalid value falls back to that field's default. The
+  button's pill, the chooser and My feedback open toward the middle of the page. A second `init`
+  with the same key may move the button.
+- Anonymous counts of pintiv's own feedback flow: the SDK sends pintiv the events `onEvent` gets
+  (with the time since feedback opened, how it opened, how many screenshots it has and the step a
+  close left; never text, screenshots, page URLs, screen names or user IDs) to
+  `POST /v1/sdk/events`, in memory only and in batches (every 10 seconds, when feedback closes and
+  when the page is hidden). On by default; `usageAnalytics: false` in `init` (or
+  `data-usage-analytics="false"` on the script tag) sends none. See "What pintiv counts" in the
+  README.
+- Screenshot privacy: what pintiv masks follows the app's setting in the dashboard (App settings ›
+  Privacy › Screenshot privacy). "Hide sensitive fields" (`standard`, the default) masks as before:
+  password and card fields, `data-pintiv-mask` and the `mask` selectors. "Hide passwords and card
+  details only" (`secure_fields_only`) masks password and card fields and ignores `data-pintiv-mask`
+  and `mask`. "Hide nothing" (`none`) masks only password and one-time-code fields (see above). The
+  level is read as each screenshot is taken, so a change applies to an open page from its next
+  settings refresh, with no reload; a level the SDK doesn't know is `standard`. The Hide tool works
+  the same at every level. Each submission says which level its screenshot was masked at. No change
+  to the public API.
+- Other people's feedback, in threads and the pin preview, is credited to "App user" (a reply,
+  "Another app user") instead of "A tester" ("Another tester") when the server gives no name. A
+  person your site identified still shows by name.
+- The pin dropped while commenting is a 32 px pin over a white backing with a 2 px white edge, so
+  its center shows white on any page instead of the page behind it. With an accent color from
+  Appearance and branding, the pin takes the accent and its edge and center stay white. A comment
+  field opened above a pin no longer covers it.
+- Docs: the README describes what commenting does today: "Sent" with Undo for 5 seconds (what
+  sends early, what Undo brings back; replies have none), reactions (any emoji from the picker, on
+  the feedback and every reply, up to 20 different on a message; 👍 on the feedback is the upvote)
+  and images (up to 3 on a comment or a reply; the formats and limits taken; re-encoded in the
+  browser at 2,048 px at most, so EXIF and its GPS location never leave it). No code change.
+
 ## [0.4.0] - 2026-12-10
 
 - People your site identifies: with a `name` in the identity token, other people see the name the

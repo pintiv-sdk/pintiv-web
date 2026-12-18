@@ -1,9 +1,9 @@
 // Offline (as on iOS): the composer's note while the browser is offline, the "Saved" pill after
 // a Send that couldn't go, the cloud-off mark on such a pin, My feedback's "Waiting to send"
-// cards (my-feedback.ts) and the "2 saved reports sent" pill once they went. The words and the
+// cards (my-feedback.ts) and the "2 pieces of saved feedback sent" pill once they went. The words and the
 // marks are here; nothing here throws into the page.
 import type { Icon } from '../shared/svg.ts';
-import { sheet } from '../core/button.ts';
+import { sheet } from '../shared/mark.ts';
 import { guard } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 
@@ -12,21 +12,21 @@ export const PILL_MS = 4000;
 
 export const OFFLINE_TEXT = {
   note: "You're offline. Send saves this and sends it when you're back online.",
-  saved: "Saved. Sends when you're back online.",
-  /** "2 saved reports sent", "1 saved report sent". */
-  sent: (n: number): string => `${n} saved ${n === 1 ? 'report' : 'reports'} sent`,
+  saved: "Saved on your device. We'll send it when you're back online.",
+  /** "2 pieces of saved feedback sent", "Saved feedback sent". */
+  sent: (n: number): string => (n === 1 ? 'Saved feedback sent' : `${n} pieces of saved feedback sent`),
   /** A saved pin's card and its name for screen readers. */
-  pinSaved: "Saved. Sends when you're back online.",
-  pinLabel: ", saved, sends when you're back online",
+  pinSaved: "Saved on your device. We'll send it when you're back online.",
+  pinLabel: ", saved on your device. We'll send it when you're back online",
   // My feedback's waiting reports.
   waitingHeader: (n: number): string => `Waiting to send · ${n}`,
-  waitingLabel: (n: number): string => (n === 1 ? '1 report waiting to send' : `${n} reports waiting to send`),
+  waitingLabel: (n: number): string => (n === 1 ? '1 piece of feedback waiting to send' : `${n} pieces of feedback waiting to send`),
   sentHeader: 'Sent',
   waiting: 'Waiting to send',
-  sendsWhenOnline: "Sends when you're back online",
+  sendsWhenOnline: "We'll send it when you're back online",
   discard: 'Discard',
-  discardLabel: 'Discard this saved report',
-  confirmTitle: 'Discard this report?',
+  discardLabel: 'Discard this saved feedback',
+  confirmTitle: 'Discard this feedback?',
   confirmBody: "It hasn't been sent.",
   keep: 'Keep',
   justNow: 'Just now',

@@ -21,6 +21,7 @@ import {
   type LayoutFingerprint,
 } from './capture.ts';
 import type { AnnotationMark, Rect } from './draw.ts';
+import type { ScreenshotHiding } from '../shared/types.ts';
 
 export interface Pt {
   x: number;
@@ -104,6 +105,8 @@ export interface ShotMeta {
   height: number;
   scale: number;
   viewport?: { x: number; y: number; w: number; h: number } | null;
+  /** The hiding level the image was masked at (`meta.screenshotHiding`). */
+  hiding?: ScreenshotHiding;
 }
 
 /** Looks up the region under a viewport point (dropFlagsAt on the live page), or null for none. */
@@ -183,7 +186,7 @@ export async function fullShot(
     return {
       blob: out.blob,
       marks: mapped.marks,
-      shot: { pin: mapped.pin, box: mapped.box, width: f.width, height: f.height, scale: f.scale, viewport: viewportInImagePx({ ...f, viewport: seen.viewport }) },
+      shot: { pin: mapped.pin, box: mapped.box, width: f.width, height: f.height, scale: f.scale, viewport: viewportInImagePx({ ...f, viewport: seen.viewport }), hiding: full.hiding },
     };
   } catch {
     return null;

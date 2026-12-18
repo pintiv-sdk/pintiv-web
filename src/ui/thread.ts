@@ -1,5 +1,5 @@
 // A pin's thread: a small card beside the pin (a bottom sheet on phones). "Feedback", the status
-// chip, ⋯ (your own feedback: Edit, Delete) and ✕; the comment with its upvote box at the right and
+// chip, ⋯ (your own feedback: Archive, Edit and Delete, or Archive and Delete once the team acted on it; no Archive with My feedback off) and ✕; the comment with its upvote box at the right and
 // its reactions; the replies (⋯ on your own), each with its reactions; a Reply field with 📎 for
 // images. Each message's text, images and reactions start under its author's name (the 24 px avatar
 // and the 8 px gap); a reaction shows as a chip once someone gave it (any emoji), and ☺ (after the
@@ -30,8 +30,8 @@ export const MAX_COMMENT = 5000;
 export const THREAD_TEXT = {
   title: 'Feedback',
   you: 'You',
-  tester: 'A tester',
-  anotherTester: 'Another tester',
+  tester: 'App user',
+  anotherTester: 'Another app user',
   team: 'The team',
   teamTag: 'Team',
   reply: 'Reply',
@@ -57,6 +57,8 @@ export const THREAD_TEXT = {
   editClosed: "The team has replied, so this can't be changed now.",
   saveFailed: "Couldn't save. Try again.",
   deleteFailed: "Couldn't delete. Try again.",
+  archive: 'Archive',
+  archiveFailed: "Couldn't archive. Try again.",
   addReaction: 'Add reaction',
   reactions: 'Reactions',
   reactionLimit: REACTION_TEXT.limit,
@@ -69,7 +71,7 @@ export { reactionLabel } from './reactions.ts';
 
 /**
  * Someone else's byline the server named (`identified`: a person the site identified, with the
- * name it gives), or its "A tester" / "Another tester" (`tester`); null for anything else, and for
+ * name it gives), or its "App user" / "Another app user" (`tester`); null for anything else, and for
  * your own and the team's messages, which show as before whatever a byline says.
  */
 const otherByline = (author: Author, byline: Byline | null | undefined): Byline | null =>
@@ -77,8 +79,8 @@ const otherByline = (author: Author, byline: Byline | null | undefined): Byline 
 
 /**
  * Who wrote it, as people see it. Someone else's message shows the server's byline as it comes
- * (a person the site identified by the name the server gives, or "A tester"); with none (an older
- * server), the feedback's own author is "A tester" and another tester's reply "Another tester".
+ * (a person the site identified by the name the server gives, or "App user"); with none (an older
+ * server), the feedback's own author is "App user" and another tester's reply "Another app user".
  * "You" and "The team" either way.
  */
 export function authorLabel(author: Author, as: 'comment' | 'reply', byline?: Byline | null): string {
@@ -141,7 +143,7 @@ export function relativeAge(iso: string, now: number | Date = Date.now()): strin
 export function stepHint(index: number, total: number): string {
   const t = Math.max(1, Math.floor(total) || 1);
   const i = Math.min(t, Math.max(1, Math.floor(index) || 1));
-  return t > 1 ? `Pin ${i} of ${t}. ← → to step through. Esc to close.` : `Pin ${i} of ${t}. Esc to close.`;
+  return t > 1 ? `Pin ${i} of ${t} · ← → to step through · Esc to close` : `Pin ${i} of ${t} · Esc to close`;
 }
 
 /** Trimmed and cut to `max` code points (a reply's 2,000 by default). */
@@ -200,8 +202,20 @@ export interface ThreadOptions {
    * all off for them: the reply field is left out (the server would refuse a reply with a 403).
    */
   canReply?: boolean;
+  /**
+   * Whether ⋯ on your own feedback offers Archive (default true). False when My feedback is off for
+   * this visitor: the archived list (My feedback › Archived) is the only way back, so with it off
+   * Archive is left out; Edit and Delete stay.
+   */
+  canArchive?: boolean;
   /** Your feedback was deleted (the lead closes the thread and drops the pin); else onClose. */
   onDeleted?: (feedbackId: string) => void;
+  /**
+   * Your feedback was archived (server-confirmed; hidden for you only): the lead closes the thread,
+   * takes the pin off the page and offers Undo. Else onClose. Called even when the thread was closed
+   * while the request was on its way (the archive happened all the same).
+   */
+  onArchived?: (feedbackId: string) => void;
   /** The team's name for its replies (and its avatar's initial); else "The team". */
   teamName?: string | null;
   /**
@@ -221,6 +235,7 @@ export interface ThreadHandle {
 
 type Load = 'loading' | 'loaded' | 'failed';
 type Mode = { id: string; kind: 'edit' | 'confirm' } | null;
+type MenuKind = 'edit' | 'confirm' | 'archive';
 /** What a reaction is on, as analytics name it. */
 type ReactOn = 'feedback' | 'reply' | 'team_reply';
 /** A message's reaction parts, kept across renders (so an open picker keeps its ☺). */
@@ -244,7 +259,12 @@ interface Msg {
 }
 
 const ICON_MORE: Icon = [16, 16, '0 0 24 24', ['circle', { cx: 5, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 12, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 19, cy: 12, r: 2, fill: 'currentColor' }]];
-const ICON_SMILE: Icon = [14, 14, '0 0 24 24',
+// The menu's icons, as drawn (16 px, 1.2 px strokes): Archive and Edit in ink, Delete in red.
+const menuIcon = (d: string): Icon => [16, 16, '0 0 24 24', ['path', { d, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }]];
+export const ICON_ARCHIVE = menuIcon('M4.5 4h15A1.5 1.5 0 0 1 21 5.5v2A1.5 1.5 0 0 1 19.5 9h-15A1.5 1.5 0 0 1 3 7.5v-2A1.5 1.5 0 0 1 4.5 4ZM5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4');
+export const ICON_EDIT = menuIcon('M15.5 5.5l3 3M4 20l1-4L16.2 4.8a2.1 2.1 0 0 1 3 3L8 19l-4 1Z');
+export const ICON_TRASH = menuIcon('M3.5 6h17M8.5 6V4.5A1.5 1.5 0 0 1 10 3h4a1.5 1.5 0 0 1 1.5 1.5V6M5.5 6l1 13.5A2 2 0 0 0 8.5 21.5h7a2 2 0 0 0 2-2L18.5 6M10 11v6M14 11v6');
+export const ICON_SMILE: Icon = [14, 14, '0 0 24 24',
   ['circle', { cx: 12, cy: 12, r: 9.5, fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }],
   ['path', { d: 'M8 14.5a5 5 0 0 0 8 0M9 9.5h.01M15 9.5h.01', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round' }]];
 
@@ -389,7 +409,28 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     const i = id === feedbackId ? -1 : rs.findIndex((r) => r.id === id);
     return rs.slice(i + 1).some((r) => r.author === 'team');
   };
+  /**
+   * Whether `id` can still be edited: the team hasn't acted since it was written (no team reply after
+   * it, and no 409 edit_closed for it, which is how a status change shows). A reply's delete has the
+   * same cut-off; the feedback's own delete has none: see canDelete.
+   */
   const canManage = (id: string): boolean => load === 'loaded' && !closedIds.has(id) && !teamAfter(id);
+  /**
+   * Whether Edit shows for `id`: the server's `editable` when it gave one (it also
+   * counts a status change and a reply the team kept private), else as before (canManage). A 409
+   * edit_closed for it hides it either way. Delete doesn't follow it: see canDelete.
+   */
+  const canEdit = (id: string): boolean => {
+    const flag = id === feedbackId ? thread?.editable : thread?.replies.find((r) => r.id === id)?.editable;
+    return flag === undefined ? canManage(id) : flag && load === 'loaded' && !closedIds.has(id);
+  };
+  /** Whether `id` can be deleted: your own feedback always (the server lets you, after the team acted too), a reply only while it can be edited. */
+  const canDelete = (id: string): boolean => (id === feedbackId ? load === 'loaded' : canManage(id));
+  /**
+   * Archive: your own feedback, once its thread is in (no cut-off: the team keeps it as it is), and
+   * only while My feedback is on for you (its Archived list is the only way to get it back).
+   */
+  const canArchive = (): boolean => o.canArchive !== false && load === 'loaded' && thread?.author === 'you';
   const msgOf = (id: string): Msg | null => {
     if (!thread) return null;
     if (id === feedbackId) return { id, author: thread.author, as: 'comment', text: thread.comment, createdAt: thread.createdAt, editedAt: thread.editedAt, images: thread.images, byline: thread.byline };
@@ -408,16 +449,24 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     }
   };
 
-  // ⋯: Edit and Delete, for your own comment (in the header) and your own replies (on the row).
+  // ⋯: your own comment's (in the header) is Archive, Edit and Delete (no Archive with My feedback
+  // off); your own replies' (on the row) Edit and Delete. Once the team acted on your feedback its ⋯
+  // has no Edit: the server refuses it (the thread's `editable` says so; from an older server, a
+  // team reply after it or a 409 does).
+  // Archive needs no question (Undo is on its toast); Delete, for good, asks first.
   const openMenu = (id: string, btn: HTMLElement): void => {
     closePicker(false);
     closeMenu(false);
-    const item = (label: string, kind: 'edit' | 'confirm'): HTMLButtonElement => {
-      const b = h('button', { type: 'button', class: kind === 'confirm' ? 'pv-th-mi pv-th-red' : 'pv-th-mi', role: 'menuitem' }, label);
-      onEl(b, 'click', () => startMode(id, kind));
+    const item = (label: string, kind: MenuKind, ic: Icon): HTMLButtonElement => {
+      const b = h('button', { type: 'button', class: kind === 'confirm' ? 'pv-th-mi pv-th-red' : 'pv-th-mi', role: 'menuitem', 'data-kind': kind }, icon(ic), label);
+      onEl(b, 'click', () => (kind === 'archive' ? settle('thread', archive()) : startMode(id, kind)));
       return b;
     };
-    const items = [item(THREAD_TEXT.edit, 'edit'), item(THREAD_TEXT.del, 'confirm')];
+    const items = [
+      id === feedbackId && canArchive() ? item(THREAD_TEXT.archive, 'archive', ICON_ARCHIVE) : null,
+      canEdit(id) ? item(THREAD_TEXT.edit, 'edit', ICON_EDIT) : null,
+      item(THREAD_TEXT.del, 'confirm', ICON_TRASH),
+    ].filter((b): b is HTMLButtonElement => b !== null);
     menu.replaceChildren(...items);
     menu.dataset.for = id;
     btn.setAttribute('aria-expanded', 'true');
@@ -654,7 +703,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       age && h('span', { class: 'pv-th-age' }, age),
     );
     // The comment's own ⋯ is the header's.
-    if (own && m.as === 'reply' && canManage(m.id)) who.append(moreBtn(m.id));
+    if (own && m.as === 'reply' && (canEdit(m.id) || canDelete(m.id))) who.append(moreBtn(m.id));
     // Everything under the name (the avatar's 24 px and the 8 px gap).
     const body = h('div', { class: 'pv-th-bd' });
     const el = h(m.as === 'comment' ? 'div' : 'li', { class: m.as === 'comment' ? 'pv-th-msg' : 'pv-th-msg pv-th-reply', 'data-id': m.id }, who, body);
@@ -703,7 +752,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     );
     list.replaceChildren(...(thread?.replies ?? []).map((r) => msgEl({ ...r, as: 'reply' })));
     list.hidden = list.childElementCount === 0;
-    headMore.hidden = !(thread?.author === 'you' && canManage(feedbackId));
+    headMore.hidden = !(thread?.author === 'you' && canDelete(feedbackId));
     chipSlot.replaceChildren();
     const chip = statusChip(ctx.config?.statuses, thread ? thread.statusId : pv?.statusId);
     if (chip) chipSlot.append(chip);
@@ -1004,7 +1053,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   function startMode(id: string, kind: 'edit' | 'confirm'): void {
     closeMenu(false);
     const m = msgOf(id);
-    if (!m || busy || closed) return;
+    if (!m || busy || closed || !(kind === 'edit' ? canEdit(id) : canDelete(id))) return;
     mode = { id, kind };
     draft = m.text;
     opError = null;
@@ -1033,7 +1082,10 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     else focusBest();
   }
 
-  /** A refusal: 409 edit_closed says the team acted; anything else is a plain failure. */
+  /**
+   * A refusal: 409 edit_closed says the team acted; anything else is a plain failure. An edit's, or a
+   * reply's delete's: the feedback's own delete is never refused so, and a 409 there is a failure.
+   */
   const refusedFor = (r: { ok: false; status: number; code?: string }, id: string): boolean => {
     if (r.status !== 409 || r.code !== 'edit_closed') return false;
     closedIds.add(id);
@@ -1114,13 +1166,46 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       placeNow();
       return focusBest();
     }
-    if (refusedFor(r, id)) return endMode(id, THREAD_TEXT.editClosed);
+    if (id !== feedbackId && refusedFor(r, id)) return endMode(id, THREAD_TEXT.editClosed);
     // Any other failure: the question stays, and says so.
     busy = false;
     opError = { id, text: THREAD_TEXT.deleteFailed };
     if (closed) return;
     renderMsgs();
     msgNode(id)?.querySelector<HTMLElement>('.pv-th-cancel')?.focus({ preventScroll: true });
+  }
+
+  /**
+   * Archive (⋯ › Archive): one request, no question. Done: the thread closes and the lead takes the
+   * pin off the page with Undo on a toast. A failure stays in the thread, under the comment.
+   */
+  async function archive(): Promise<void> {
+    closeMenu(false);
+    if (busy || closed || !canArchive()) return;
+    busy = true;
+    opError = null;
+    headMore.setAttribute('aria-busy', 'true');
+    let r: { ok: true } | { ok: false; status: number; code?: string };
+    try {
+      r = await api.archive(ctx, feedbackId, true, 'menu');
+    } catch {
+      r = { ok: false, status: 0 };
+    }
+    busy = false;
+    headMore.removeAttribute('aria-busy');
+    if (r.ok) {
+      mode = null;
+      emit('feedbackArchived', { from: 'menu' });
+      call(o.onMutated);
+      if (o.onArchived) call(() => o.onArchived?.(feedbackId));
+      else if (!closed) call(o.onClose);
+      return;
+    }
+    opError = { id: feedbackId, text: THREAD_TEXT.archiveFailed };
+    if (closed) return;
+    renderMsgs();
+    placeNow();
+    if (!headMore.hidden && headMore.isConnected) headMore.focus({ preventScroll: true });
   }
 
   function focusBest(): void {
@@ -1281,10 +1366,13 @@ export const THREAD_CSS = `
 .pv-th-x:hover,.pv-th-more:hover,.pv-th-clip:hover{background:var(--pv-th-bg)}
 .pv-th-more[hidden],.pv-th-clip[hidden]{display:none}
 .pv-th-mw{position:relative;display:inline-flex}
-.pv-th-menu{position:absolute;top:calc(100% + 4px);right:0;z-index:3;background:var(--pv-surface);border:1px solid var(--pv-line);border-radius:10px;box-shadow:var(--pv-shadow);padding:4px;display:grid}
-.pv-th-mi{all:unset;box-sizing:border-box;min-width:120px;padding:7px 10px;border-radius:6px;font-size:13px;cursor:pointer}
+.pv-th-menu{position:absolute;top:calc(100% + 4px);right:0;z-index:3;background:var(--pv-surface);border:1px solid var(--pv-line);border-radius:8px;box-shadow:var(--pv-shadow);padding:4px 0;display:grid}
+.pv-th-mi{all:unset;box-sizing:border-box;min-width:166px;display:flex;align-items:center;gap:10px;padding:8px 12px;font-size:13px;line-height:17px;cursor:pointer}
+.pv-th-mi .pv-ic{display:grid;flex:none}
 .pv-th-mi:hover,.pv-th-mi:focus-visible{background:var(--pv-th-bg)}
 .pv-th-red,.pv-th-operr{color:#c4231c}
+/* Delete in the ⋯ menu is red, as drawn (.pv-layer button would otherwise give it the ink color). */
+.pv-layer .pv-th-mi.pv-th-red{color:#d92d20}
 .pv-th-scroll{overflow:auto;flex:1 1 auto;min-height:0;padding-bottom:4px}
 .pv-th-msg{position:relative;display:grid;gap:4px;padding:12px 14px 10px}
 .pv-th-msg:hover{background:var(--pv-th-hover)}
@@ -1306,7 +1394,7 @@ export const THREAD_CSS = `
 @media (hover:none){.pv-th-msg .pv-th-who .pv-th-more{opacity:1}}
 .pv-av{width:24px;height:24px;border-radius:50%;flex:none;display:grid;place-items:center;background:#e8eaf2;color:#7a7f9c;font-size:11px;font-weight:700}
 .pv-av svg{width:11px;height:13px}
-.pv-av-me,.pv-av-team{background:var(--pv-blue);color:#fff}
+.pv-av-me,.pv-av-team{background:var(--pv-blue);color:var(--pv-on,#fff)}
 .pv-av-id{background:#fde2c8;color:#040838;font-size:12px;font-weight:600;overflow:hidden}
 .pv-th-tag{background:var(--pv-tile);color:var(--pv-link);border-radius:10px;padding:3px 8px;font-size:12px;font-weight:500}
 .pv-th-body{font-size:14px;line-height:1.3;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -1332,19 +1420,19 @@ export const THREAD_CSS = `
 .pv-th-replies{list-style:none;margin:0;padding:0}
 .pv-th-replies[hidden]{display:none}
 .pv-th-editw{display:grid;gap:6px}
-.pv-th-etext{all:unset;box-sizing:border-box;width:100%;padding:6px 10px;border:1px solid var(--pv-line);border-radius:10px;font-size:14px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:var(--pv-blue)}
+.pv-th-etext{all:unset;box-sizing:border-box;width:100%;padding:6px 10px;border:1px solid var(--pv-line);border-radius:10px;font-size:14px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:currentColor}
 .pv-th-confirm{display:grid;gap:8px;padding:10px;border-radius:10px;background:var(--pv-th-bg);font-size:13px}
 .pv-th-btns{display:flex;justify-content:flex-end;gap:8px}
 .pv-th-btn{all:unset;box-sizing:border-box;height:28px;padding:0 12px;border-radius:14px;border:1px solid var(--pv-line);background:var(--pv-surface);font-size:13px;font-weight:600;cursor:pointer}
 .pv-th-btn[disabled]{opacity:.5;cursor:default}
-.pv-th-primary{background:var(--pv-blue);border-color:transparent;color:#fff}
+.pv-th-primary{background:var(--pv-blue);border-color:transparent;color:var(--pv-on,#fff)}
 .pv-th-del{background:#c4231c;border-color:transparent;color:#fff}
 .pv-th-operr{font-size:12px}
 .pv-th-foot{flex:none;padding:6px 10px 10px}
 .pv-th-foot[hidden]{display:none}
 .pv-th-foot .pv-img-row{padding:2px 4px 6px}
 .pv-th-field{display:flex;align-items:flex-end;gap:6px;background:var(--pv-th-bg);border-radius:18px;padding:6px 6px 6px 14px}
-.pv-th-text{all:unset;box-sizing:border-box;flex:1;min-width:0;height:22px;margin:3px 0;padding:0;overflow:hidden;font-size:14px;line-height:22px;color:var(--pv-ink);white-space:pre-wrap;word-break:break-word;caret-color:var(--pv-blue)}
+.pv-th-text{all:unset;box-sizing:border-box;flex:1;min-width:0;height:22px;margin:3px 0;padding:0;overflow:hidden;font-size:14px;line-height:22px;color:var(--pv-ink);white-space:pre-wrap;word-break:break-word;caret-color:currentColor}
 .pv-th-text::placeholder{color:#9a9fb5}
 .pv-th-clip{width:28px;height:28px;border-radius:14px}
 .pv-th-send{width:28px;height:28px}
@@ -1358,12 +1446,12 @@ export const THREAD_CSS = `
 .pv-th-again{color:var(--pv-link)}
 .pv-th-status{display:flex;align-items:center;gap:8px;padding:12px 14px 0;color:var(--pv-muted);font-size:13px}
 .pv-th-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--pv-line);border-top-color:var(--pv-blue);animation:pv-spin .8s linear infinite}
-.pv-th button:focus-visible,.pv-th a:focus-visible,.pv-th:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-th button:focus-visible,.pv-th a:focus-visible,.pv-th:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-th:focus-visible{outline-offset:-3px}
 /* Touch (the phone sheet, a coarse pointer): every control is 32 px at least. */
 .pv-th.pv-sheet .pv-th-re,.pv-th.pv-sheet .pv-th-add{min-width:32px;height:32px;border-radius:16px;justify-content:center}.pv-th.pv-sheet .pv-th-x,.pv-th.pv-sheet .pv-th-more,.pv-th.pv-sheet .pv-th-clip,.pv-th.pv-sheet .pv-th-send{width:32px;height:32px}
 @media (pointer:coarse){.pv-th .pv-th-re,.pv-th .pv-th-add{min-width:32px;height:32px;border-radius:16px;justify-content:center}.pv-th .pv-th-x,.pv-th .pv-th-more,.pv-th .pv-th-clip,.pv-th .pv-th-send{width:32px;height:32px}}
-@media (prefers-color-scheme:dark){.pv-th{--pv-th-bg:var(--pv-soft);--pv-th-chip:var(--pv-soft);--pv-th-hover:rgba(255,255,255,.04);--pv-th-hover2:var(--pv-soft)}.pv-th-red,.pv-th-operr,.pv-th-retry{color:#ff8a80}.pv-th-send[disabled]{background:var(--pv-line)}}
+@media (prefers-color-scheme:dark){.pv-layer .pv-th-mi.pv-th-red{color:#ff8a80}.pv-th{--pv-th-bg:var(--pv-soft);--pv-th-chip:var(--pv-soft);--pv-th-hover:rgba(255,255,255,.04);--pv-th-hover2:var(--pv-soft)}.pv-th-red,.pv-th-operr,.pv-th-retry{color:#ff8a80}.pv-th-send[disabled]{background:var(--pv-line)}}
 @media (prefers-reduced-motion:reduce){.pv-th{animation:none}.pv-th-spin{animation-duration:3s}}
 @keyframes pv-spin{to{transform:rotate(360deg)}}
 `;

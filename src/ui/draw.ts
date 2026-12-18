@@ -5,12 +5,40 @@
 // never sent as a mark.
 
 export type DrawTool = 'arrow' | 'box' | 'pen' | 'highlight' | 'hide';
-export type DrawColor = 'red' | 'yellow' | 'blue' | 'white';
+/** The color menu's defaults (pin mode's color button). */
+export type PaletteColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'black' | 'white';
+/** The colors meta.annotations carries (the spec's AnnotationMark.color). */
+export type AnnotationColor = 'red' | 'yellow' | 'blue' | 'white';
+/** A mark's color: one of the defaults, or a custom one (the browser's picker) as `#rrggbb`. */
+export type DrawColor = PaletteColor | `#${string}`;
 
 export const DRAW_TOOLS: readonly DrawTool[] = ['arrow', 'box', 'pen', 'highlight', 'hide'];
-export const DRAW_COLORS: readonly DrawColor[] = ['red', 'yellow', 'blue', 'white'];
+export const DRAW_COLORS: readonly PaletteColor[] = ['red', 'orange', 'yellow', 'green', 'blue', 'black', 'white'];
 /** The design's colors (blue is pintiv's, whatever the site's theme). */
-export const DRAW_HEX: Readonly<Record<DrawColor, string>> = { red: '#e5342b', yellow: '#ffd23f', blue: '#2504fd', white: '#ffffff' };
+export const DRAW_HEX: Readonly<Record<PaletteColor, string>> = {
+  red: '#e5342b',
+  orange: '#ff9500',
+  yellow: '#ffd23f',
+  green: '#34c759',
+  blue: '#2504fd',
+  black: '#11111c',
+  white: '#ffffff',
+};
+const ANNOTATION_COLORS: ReadonlySet<string> = new Set<AnnotationColor>(['red', 'yellow', 'blue', 'white']);
+const CUSTOM = /^#[0-9a-f]{6}$/;
+/** Whether marks in `c` go as meta.annotations (the server's colors); the others are burned into the pixels. */
+export const isAnnotationColor = (c: DrawColor): c is AnnotationColor => ANNOTATION_COLORS.has(c);
+/** A color's hex (red for anything unknown). */
+export const colorHex = (c: DrawColor): string => (CUSTOM.test(c) ? c : (DRAW_HEX[c as PaletteColor] ?? DRAW_HEX.red));
+
+/** Stroke widths (stage px), the highlight's opacity, the box's corners and the arrow's head. */
+export const PEN_WIDTH = 4;
+export const ARROW_WIDTH = 4;
+export const BOX_WIDTH = 3.5;
+export const HIGHLIGHT_WIDTH = 16;
+export const HIGHLIGHT_OPACITY = 0.45;
+export const BOX_RADIUS = 8;
+export const ARROW_HEAD = 16;
 
 /** At most this many marks sent (the server's limit). */
 export const MAX_MARKS = 64;
@@ -45,7 +73,7 @@ export interface DrawMark {
 /** One mark as meta.annotations carries it (spec: AnnotationMark). */
 export interface AnnotationMark {
   kind: 'arrow' | 'box' | 'pen' | 'highlight';
-  color: DrawColor;
+  color: AnnotationColor;
   /** [x, y], 0 to 1 of the screenshot, 4 places. */
   points: [number, number][];
 }
@@ -151,7 +179,7 @@ export function capAnnotations(marks: readonly AnnotationMark[]): AnnotationMark
 
 /** Whether `tool` is in the given set (for input from the DOM). */
 export const isDrawTool = (v: unknown): v is DrawTool => typeof v === 'string' && (DRAW_TOOLS as readonly string[]).includes(v);
-export const isDrawColor = (v: unknown): v is DrawColor => typeof v === 'string' && (DRAW_COLORS as readonly string[]).includes(v);
+export const isDrawColor = (v: unknown): v is DrawColor => typeof v === 'string' && ((DRAW_COLORS as readonly string[]).includes(v) || CUSTOM.test(v));
 
 /**
  * The marks drawn in one pin mode (marks and hidden areas, in order), the mark being drawn, and the
@@ -283,12 +311,20 @@ export class DrawingModel {
     this.cur = null;
   }
 
-  /** The marks for meta.annotations (never a hide), 0 to 1 of a stage `stageW` × `stageH`, capped. */
+  /**
+   * The marks the server's colors can't carry (orange, green, black, a custom color): burned into
+   * the screenshot's pixels instead (paintMarks), in stage coordinates. Never a hide.
+   */
+  get painted(): DrawMark[] {
+    return this.list.filter((m) => m.tool !== 'hide' && !isAnnotationColor(m.color));
+  }
+
+  /** The marks for meta.annotations (never a hide, nor a painted one), 0 to 1 of a stage `stageW` × `stageH`, capped. */
   encode(stageW: number, stageH: number): AnnotationMark[] {
     if (!(stageW > 0 && stageH > 0 && Number.isFinite(stageW) && Number.isFinite(stageH))) return [];
     const raw: AnnotationMark[] = [];
     for (const m of this.list) {
-      if (m.tool === 'hide') continue;
+      if (m.tool === 'hide' || !isAnnotationColor(m.color)) continue;
       raw.push({ kind: m.tool, color: m.color, points: m.points.map((p) => [p.x / stageW, p.y / stageH]) });
     }
     return capAnnotations(raw);
@@ -315,6 +351,10 @@ export function burnHides(canvas: HTMLCanvasElement, rects: readonly Rect[]): bo
     if (rects.length === 0) return true;
     const g = canvas.getContext('2d');
     if (!g) return false;
+    // Whatever was painted before (a mark's scale or opacity), a hide is burned in full, solid black.
+    if (typeof g.setTransform === 'function') g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
     g.fillStyle = '#000';
     for (const r of rects) g.fillRect(r.x, r.y, r.w, r.h);
     return true;
@@ -323,20 +363,89 @@ export function burnHides(canvas: HTMLCanvasElement, rects: readonly Rect[]): bo
   }
 }
 
+/** The arrow's head: two strokes back from the tip `b`, 30° each side of the shaft from `a`. */
+export function arrowHead(a: DrawPoint, b: DrawPoint): [DrawPoint, DrawPoint] | null {
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (!(len > 0)) return null;
+  const head = Math.min(ARROW_HEAD, len / 2);
+  const ang = Math.atan2(b.y - a.y, b.x - a.x);
+  const side = (s: number): DrawPoint => ({ x: b.x - head * Math.cos(ang + s), y: b.y - head * Math.sin(ang + s) });
+  return [side(Math.PI / 6), side(-Math.PI / 6)];
+}
+
 /**
- * The screenshot to upload: `canvas` itself when there's nothing to hide, else a copy with the
- * hidden areas burned in (the frozen screenshot on screen stays as it is, so undo still works).
- * Null when the copy can't be made: the caller must then not upload (fail closed).
+ * Paints `marks` (stage px; never a hide) into `canvas` at `scale` canvas px per stage px, drawn as
+ * the overlay draws them. The pixels are what's uploaded: used for the colors meta.annotations can't
+ * carry. False on failure.
  */
-export function burnedCopy(canvas: HTMLCanvasElement, rects: readonly Rect[]): HTMLCanvasElement | null {
+export function paintMarks(canvas: HTMLCanvasElement, marks: readonly DrawMark[], scale: number): boolean {
   try {
-    if (rects.length === 0) return canvas;
+    if (marks.length === 0) return true;
+    if (!(scale > 0 && Number.isFinite(scale))) return false;
+    const g = canvas.getContext('2d');
+    if (!g) return false;
+    g.save();
+    try {
+      g.scale(scale, scale);
+      g.lineCap = 'round';
+      g.lineJoin = 'round';
+      for (const m of marks.slice(0, MAX_MARKS)) {
+        const pts = m.points.filter(finite);
+        const a = pts[0];
+        const b = pts[pts.length - 1];
+        if (!a || !b || m.tool === 'hide') continue;
+        g.strokeStyle = colorHex(m.color);
+        g.globalAlpha = m.tool === 'highlight' ? HIGHLIGHT_OPACITY : 1;
+        g.beginPath();
+        if (m.tool === 'box') {
+          const r = rectOf(a, b);
+          const rx = Math.min(BOX_RADIUS, r.w / 2, r.h / 2);
+          g.lineWidth = BOX_WIDTH;
+          if (typeof g.roundRect === 'function') g.roundRect(r.x, r.y, r.w, r.h, rx);
+          else g.rect(r.x, r.y, r.w, r.h);
+        } else if (m.tool === 'arrow') {
+          g.lineWidth = ARROW_WIDTH;
+          g.moveTo(a.x, a.y);
+          g.lineTo(b.x, b.y);
+          for (const s of arrowHead(a, b) ?? []) {
+            g.moveTo(b.x, b.y);
+            g.lineTo(s.x, s.y);
+          }
+        } else {
+          g.lineWidth = m.tool === 'highlight' ? HIGHLIGHT_WIDTH : PEN_WIDTH;
+          const line = pts.length === 1 ? [a, a] : pts.slice(0, MAX_RAW_POINTS);
+          line.forEach((p, i) => (i === 0 ? g.moveTo(p.x, p.y) : g.lineTo(p.x, p.y)));
+        }
+        g.stroke();
+      }
+    } finally {
+      g.restore();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The screenshot to upload: `canvas` itself when there's nothing to hide or paint, else a copy
+ * with the painted marks (`paint`, at `scale`) and then the hidden areas burned in (a hide always
+ * wins over a mark; the frozen screenshot on screen stays as it is, so undo still works). Null when
+ * the copy can't be made: the caller must then not upload (fail closed).
+ */
+export function burnedCopy(canvas: HTMLCanvasElement, rects: readonly Rect[], paint: { marks: readonly DrawMark[]; scale: number } | null = null): HTMLCanvasElement | null {
+  try {
+    const marks = paint?.marks ?? [];
+    if (rects.length === 0 && marks.length === 0) return canvas;
     const copy = document.createElement('canvas');
     copy.width = canvas.width;
     copy.height = canvas.height;
     const g = copy.getContext('2d');
     if (!g) return null;
     g.drawImage(canvas, 0, 0);
+    // A mark that can't be painted is left out (the comment still goes); a hide that can't be
+    // burned sends nothing.
+    if (paint && marks.length) paintMarks(copy, marks, paint.scale);
     return burnHides(copy, rects) ? copy : null;
   } catch {
     return null;

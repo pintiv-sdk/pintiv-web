@@ -316,5 +316,5 @@ export const SIMILAR_CSS = `
 .pv-layer .pv-sim-up:not(.pv-up-on){color:var(--pv-muted)}
 .pv-sim-up[aria-busy=true]{opacity:.6;animation:pv-pulse 1s ease-in-out infinite}
 .pv-sim-up[aria-disabled=true]{cursor:default}
-.pv-sim-up:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-sim-up:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 `;

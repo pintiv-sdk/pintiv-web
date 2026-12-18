@@ -2,6 +2,7 @@
 // SubmissionMetaWeb: what the server would refuse is never sent, what it would throw away is dropped
 // here first (page errors past 20 a list or past 16 KB of `meta.web`, marks past 64 or 2,000 points).
 import type { PageErrorEntry } from '../shared/types.ts';
+import { screenshotHiding } from '../shared/hiding.ts';
 import { isAnchorPath } from './anchor.ts';
 
 export const CAPS = {
@@ -276,6 +277,8 @@ export interface MetaInput {
     scale: number;
     /** The sender's viewport within the screenshot, image px (a full-page capture); absent: viewport-only. */
     viewport?: { x: number; y: number; w: number; h: number } | null;
+    /** The hiding level the screenshot was masked at (`meta.screenshotHiding`); absent or unknown: `standard`. */
+    hiding?: unknown;
   } | null;
 }
 
@@ -397,6 +400,9 @@ export function buildMeta(i: MetaInput): Record<string, unknown> {
     };
     const viewport = validCaptureViewport(i.shot.viewport, width, height);
     if (viewport) (meta.capture as Record<string, unknown>).viewport = viewport;
+    // The level this screenshot was masked at (not the config's now: it may have changed since).
+    // Without a screenshot, nothing was masked, so none is sent.
+    meta.screenshotHiding = screenshotHiding(i.shot.hiding);
   }
   return meta;
 }

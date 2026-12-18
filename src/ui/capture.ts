@@ -1,11 +1,21 @@
 // DOM capture of the visible viewport, with masking done in the cloned DOM before anything is drawn.
 import { createContext, destroyContext, domToCanvas } from 'modern-screenshot';
-import { PINTIV_INTERNAL } from '../core/page-errors.ts';
+import { PINTIV_INTERNAL } from '../shared/internal.ts';
 import { guard } from './diagnostics.ts';
+import { screenshotHiding } from '../shared/hiding.ts';
+import type { ScreenshotHiding } from '../shared/types.ts';
 
+/** Password, card and one-time-code fields: masked at `standard` and `secure_fields_only`. */
 export const BUILT_IN_MASK =
   'input[type="password" i],[autocomplete^="cc-" i],[autocomplete~="current-password" i],' +
-  '[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[data-pintiv-mask]';
+  '[autocomplete~="new-password" i],[autocomplete~="one-time-code" i]';
+/**
+ * Password and one-time-code fields: masked at every level, `none` included. At `none` this is
+ * the whole selector, with only shownPassword checked besides (no card heuristics).
+ */
+export const ALWAYS_MASK = 'input[type="password" i],[autocomplete~="one-time-code" i]';
+/** What the app's code marks private in the page: masked at `standard` only (as init's `mask`). */
+export const APP_MASK = '[data-pintiv-mask]';
 
 export interface Rect {
   x: number;
@@ -16,6 +26,8 @@ export interface Rect {
 
 export interface Capture {
   canvas: HTMLCanvasElement;
+  /** The hiding level it was masked at, sent as `meta.screenshotHiding` (absent: `standard`). */
+  hiding?: ScreenshotHiding;
   width: number;
   height: number;
   scale: number;
@@ -52,9 +64,18 @@ const BLACK =
   '-webkit-text-fill-color:transparent!important;text-shadow:none!important;box-shadow:none!important;' +
   'caret-color:transparent!important;appearance:none!important;-webkit-appearance:none!important';
 
-/** The built-in mask selector plus each valid extra one. */
-export function maskSelector(extra: readonly string[]): string {
-  let out = BUILT_IN_MASK;
+/**
+ * What a capture at `hiding` masks: at `standard` (and any level the SDK doesn't know), the
+ * built-in selector, the app's marks and each valid extra one; at `secure_fields_only`, the
+ * built-in selector alone (the app's marks and `mask` are ignored); at `none`, ALWAYS_MASK:
+ * password and one-time-code fields, and password fields shown as text (see isMasked). An
+ * unusable selector still masks everything (fail closed).
+ */
+export function maskSelector(extra: readonly string[], hiding: unknown = 'standard'): string {
+  const level = screenshotHiding(hiding);
+  if (level === 'none') return ALWAYS_MASK;
+  if (level === 'secure_fields_only') return BUILT_IN_MASK;
+  let out = `${BUILT_IN_MASK},${APP_MASK}`;
   try {
     const frag = document.createDocumentFragment();
     const probe = document.createElement('i');
@@ -98,9 +119,105 @@ export function isCardNumberLike(el: Element): boolean {
   return sum % 10 === 0;
 }
 
+/** Inputs seen as password fields on this page since pintiv's UI loaded (see watchPasswords). */
+const wasPassword = new WeakSet<Element>();
+/** Roots (the document, open shadow roots) being watched. */
+const watched = new WeakSet<Node>();
+let observer: MutationObserver | null = null;
+const PASSWORD_AC = /(^|\s)(current-password|new-password)(\s|$)/i;
+const isInput = (n: Node): boolean => n.nodeName.toUpperCase() === 'INPUT';
+const isPasswordType = (el: Element): boolean => /^password$/i.test(el.getAttribute('type') ?? '');
+
+// Each element of a subtree (the node itself included), open shadow roots' too: password inputs
+// are remembered, and each shadow root found is watched.
+const scan = (node: Node, each?: (el: Element) => void): void => {
+  if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return;
+  const els = (node as ParentNode).querySelectorAll('*');
+  const visit = (el: Element): void => {
+    if (isInput(el) && isPasswordType(el)) wasPassword.add(el);
+    each?.(el);
+    // Not pintiv's own UI (its host, <pintiv-sdk>): its changes are never the page's passwords.
+    if (el.shadowRoot && el.nodeName.toUpperCase() !== 'PINTIV-SDK') remember(el.shadowRoot);
+  };
+  if (node.nodeType === 1) visit(node as Element);
+  els.forEach(visit);
+};
+
+// Watches a root (the document, an open shadow root) once, and remembers its password fields.
+const remember = (root: Document | ShadowRoot): void => {
+  if (!watched.has(root) && observer) {
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+    watched.add(root);
+  }
+  scan(root);
+};
+
+// A type attribute changed from password. Or, within one batch of changes (in either order), a
+// remembered password input (or what held it) taken out of a parent and a text-entry input put in
+// the same parent: a toggle that swaps elements, as keyed or v-if renders do. Added subtrees are
+// scanned, so password fields and shadow roots that arrive later are remembered and watched.
+const onMutations = (recs: MutationRecord[]): void => {
+  try {
+    const lost = new Set<Node>();
+    const gained: [Node, Element][] = [];
+    for (const r of recs) {
+      if (r.type === 'attributes') {
+        if (/^password$/i.test(r.oldValue ?? '')) wasPassword.add(r.target as Element);
+        continue;
+      }
+      r.removedNodes.forEach((n) => {
+        let had = wasPassword.has(n as Element);
+        if (!had && n.nodeType === 1) (n as Element).querySelectorAll('input').forEach((e) => (had ||= wasPassword.has(e)));
+        if (had) lost.add(r.target);
+      });
+      r.addedNodes.forEach((n) =>
+        scan(n, (el) => {
+          if (isInput(el) && TEXTISH.test((el.getAttribute('type') ?? '').toLowerCase())) gained.push([r.target, el]);
+        }),
+      );
+    }
+    for (const [parent, el] of gained) if (lost.has(parent)) wasPassword.add(el);
+  } catch {
+    // dropped
+  }
+};
+
+/**
+ * Remembers the page's password fields from the first open on, for the page's life: those there
+ * (open shadow roots included), and each one a show-password toggle turns into text later (its
+ * `type` changes from `password`, or an input takes its place). Called on each open and capture;
+ * one MutationObserver, on `type` changes and child lists only (added subtrees are scanned, so
+ * shadow roots that arrive later are watched; one attached to an element already on the page is
+ * found at the next capture). Never throws. Nothing runs before feedback opens.
+ */
+export function watchPasswords(doc: Document = document): void {
+  try {
+    observer ??= new MutationObserver(onMutations);
+    remember(doc);
+  } catch {
+    // Not watched: the checks below still cover what declares itself a password.
+  }
+}
+
+/**
+ * A password field shown as text, covered at every level (`none` included): one seen as a password
+ * field on this page, or a text-entry input that says it holds a password (`autocomplete`
+ * current-password or new-password, a password-like name or id), so one revealed before pintiv
+ * opened is too. Checkboxes, buttons and email fields named after passwords are not.
+ */
+export function shownPassword(el: Element): boolean {
+  if (!isInput(el)) return false;
+  if (wasPassword.has(el)) return true;
+  if (!TEXTISH.test((el.getAttribute('type') ?? '').toLowerCase())) return false;
+  if (PASSWORD_AC.test(el.getAttribute('autocomplete') ?? '')) return true;
+  return PASSWORD_NAME_RE.test(el.getAttribute('name') ?? '') || PASSWORD_NAME_RE.test(el.id);
+}
+
 // Card, password and one-time-code fields (shown or hidden), checked directly too since selector
-// support varies.
-const sensitiveInput = (el: Element): boolean => {
+// support varies. At `none` (ALWAYS_MASK), only a password field shown as text (shownPassword).
+const sensitiveInput = (el: Element, selector: string): boolean => {
+  if (shownPassword(el)) return true;
+  if (selector === ALWAYS_MASK) return false;
   if (isCardNumberLike(el) || SECRET_AC.test(el.getAttribute('autocomplete') ?? '')) return true;
   if (el.nodeName.toUpperCase() !== 'INPUT') return false;
   if (el.getAttribute('type')?.toLowerCase() === 'password') return true;
@@ -109,10 +226,14 @@ const sensitiveInput = (el: Element): boolean => {
   return !!sec && sec !== 'none';
 };
 
-/** Whether an element is masked. An unusable selector masks everything (fail closed). */
-export function isMasked(el: Element, selector: string): boolean {
+/**
+ * Whether an element is masked: it matches `selector` or is a sensitive input (not at `none`'s
+ * ALWAYS_MASK). A null selector masks nothing. An unusable selector masks everything (fail closed).
+ */
+export function isMasked(el: Element, selector: string | null): boolean {
+  if (selector === null) return false;
   try {
-    return el.matches(selector) || sensitiveInput(el);
+    return el.matches(selector) || sensitiveInput(el, selector);
   } catch {
     return true;
   }
@@ -125,9 +246,10 @@ export function captureScale(viewportW: number, viewportH: number, dpr: number):
   return Math.max(0.05, Math.min(d, 2, side(viewportW), side(viewportH)));
 }
 
-/** Viewport rects of visible masked elements, at most 500. */
-export function maskRects(doc: Document, selector: string, exclude: Element | null): Rect[] {
+/** Viewport rects of visible masked elements, at most 500; none for a null selector. */
+export function maskRects(doc: Document, selector: string | null, exclude: Element | null): Rect[] {
   const out: Rect[] = [];
+  if (selector === null) return out;
   const win = doc.defaultView;
   const vw = win?.innerWidth ?? Infinity;
   const vh = win?.innerHeight ?? Infinity;
@@ -141,7 +263,7 @@ export function maskRects(doc: Document, selector: string, exclude: Element | nu
   try {
     doc.querySelectorAll(selector).forEach(add);
     doc.querySelectorAll('input').forEach((el) => {
-      if (sensitiveInput(el)) add(el);
+      if (sensitiveInput(el, selector)) add(el);
     });
   } catch {
     // Keep what was found.
@@ -169,7 +291,7 @@ interface Entry {
 /** Pairs live nodes with their clones, masks clones and marks the boxes to swap in. Fails closed. */
 export function createClonePairing(
   doc: Document,
-  selector: string,
+  selector: string | null,
   exclude: Element | null,
   root: Node = doc.documentElement,
   opts: PairingOptions = {},
@@ -332,6 +454,8 @@ function pageBackground(doc: Document, win: Window): string {
 export async function captureViewport(opts: {
   exclude: Element | null;
   mask: readonly string[];
+  /** The config's level (absent or unknown: `standard`), read when the capture starts. */
+  hiding?: unknown;
   doc?: Document;
   /**
    * How far pin mode pushed the page down (the bar's height, CSS px; 0: not at all). The
@@ -350,7 +474,9 @@ export async function captureViewport(opts: {
     if (!(vw > 0 && vh > 0)) return null;
     const top = pageTop(opts.top, vh);
     const scale = captureScale(vw, vh, win.devicePixelRatio);
-    const selector = maskSelector(opts.mask);
+    watchPasswords(doc);
+    const hiding = screenshotHiding(opts.hiding);
+    const selector = maskSelector(opts.mask, hiding);
     const rects = maskRects(doc, selector, opts.exclude);
     // Web fonts first; without them when that fails (Chromium applies a strict page CSP to the
     // library's font step, which then throws): text then draws in fallback fonts.
@@ -369,11 +495,11 @@ export async function captureViewport(opts: {
       const y = Math.floor(r.y * scale) - 1;
       g.fillRect(x, y, Math.ceil((r.x + r.w) * scale) + 1 - x, Math.ceil((r.y + r.h) * scale) + 1 - y);
     }
-    if (!top) return { canvas, width: canvas.width, height: canvas.height, scale, viewportW: vw, viewportH: vh };
+    if (!top) return { canvas, hiding, width: canvas.width, height: canvas.height, scale, viewportW: vw, viewportH: vh };
     // Masked first (above), then the strip under the bar cut off.
     const cut = cropTop(canvas, Math.round(top * scale));
     if (!cut) return null;
-    return { canvas: cut, width: cut.width, height: cut.height, scale, viewportW: vw, viewportH: vh - top };
+    return { canvas: cut, hiding, width: cut.width, height: cut.height, scale, viewportW: vw, viewportH: vh - top };
   } catch {
     return null;
   }
@@ -418,7 +544,7 @@ async function renderViewport(
   vw: number,
   vh: number,
   scale: number,
-  selector: string,
+  selector: string | null,
   exclude: Element | null,
   fonts: boolean,
   maxCanvas = 4096,
@@ -505,6 +631,8 @@ export const MAX_FULL_CUT = 12_000;
 
 export interface FullCapture {
   canvas: HTMLCanvasElement;
+  /** The hiding level it was masked at, sent as `meta.screenshotHiding` (absent: `standard`). */
+  hiding?: ScreenshotHiding;
   /** Canvas px. */
   width: number;
   height: number;
@@ -688,9 +816,13 @@ export function maskRectToImage(e: MaskEntry, t: ImageTransform): Rect {
   return { x: e.x, y: e.y + (e.y >= m.y + m.h ? m.extra : 0) - t.y0, w: e.w, h: e.h };
 }
 
-/** Viewport rects of all masked elements (on screen or not), with what maskRectToImage needs; at most 500. */
-export function maskEntries(doc: Document, selector: string, exclude: Element | null, main: Element | null): MaskEntry[] {
+/**
+ * Viewport rects of all masked elements (on screen or not), with what maskRectToImage needs; at
+ * most 500. None for a null selector.
+ */
+export function maskEntries(doc: Document, selector: string | null, exclude: Element | null, main: Element | null): MaskEntry[] {
   const out: MaskEntry[] = [];
+  if (selector === null) return out;
   const win = doc.defaultView;
   const seen = new Set<Element>();
   const add = (el: Element): void => {
@@ -708,7 +840,7 @@ export function maskEntries(doc: Document, selector: string, exclude: Element | 
   try {
     doc.querySelectorAll(selector).forEach(add);
     doc.querySelectorAll('input').forEach((el) => {
-      if (sensitiveInput(el)) add(el);
+      if (sensitiveInput(el, selector)) add(el);
     });
   } catch {
     // Keep what was found.
@@ -1023,7 +1155,7 @@ interface PartOptions {
   width: number;
   height: number;
   scale: number;
-  selector: string;
+  selector: string | null;
   exclude: Element | null;
   fonts: boolean;
   pairing: PairingOptions;
@@ -1111,12 +1243,12 @@ async function captureDocument(
   win: Window,
   vw: number,
   vh: number,
-  selector: string,
+  selector: string | null,
   exclude: Element | null,
   timings: Record<string, number>,
   layout: LayoutFingerprint,
   top = 0,
-): Promise<FullCapture | null> {
+): Promise<Omit<FullCapture, 'hiding'> | null> {
   const root = doc.documentElement;
   const scroller = doc.scrollingElement ?? root;
   const sx = win.scrollX;
@@ -1193,12 +1325,12 @@ async function captureShell(
   vw: number,
   vh: number,
   main: HTMLElement,
-  selector: string,
+  selector: string | null,
   exclude: Element | null,
   timings: Record<string, number>,
   layout: LayoutFingerprint,
   top = 0,
-): Promise<FullCapture | null> {
+): Promise<Omit<FullCapture, 'hiding'> | null> {
   const root = doc.documentElement;
   const mr = main.getBoundingClientRect();
   const st = main.scrollTop;
@@ -1321,6 +1453,8 @@ async function captureShell(
 export async function captureFullPage(opts: {
   exclude: Element | null;
   mask: readonly string[];
+  /** The config's level (absent or unknown: `standard`), as captureViewport. */
+  hiding?: unknown;
   doc?: Document;
   /** How far pin mode pushed the page down (see captureViewport): left out of the image. */
   top?: number;
@@ -1334,10 +1468,12 @@ export async function captureFullPage(opts: {
     const vw = win.innerWidth || root.clientWidth;
     const vh = win.innerHeight || root.clientHeight;
     if (!(vw > 0 && vh > 0)) return null;
-    const selector = maskSelector(opts.mask);
+    watchPasswords(doc);
+    const hiding = screenshotHiding(opts.hiding);
+    const selector = maskSelector(opts.mask, hiding);
     const timings: Record<string, number> = {};
     const top = pageTop(opts.top, vh);
-    let full: FullCapture | null = null;
+    let part: Omit<FullCapture, 'hiding'> | null = null;
     // Before anything renders: what a hide drawn on the frozen viewport is checked against.
     const layout = layoutFingerprint(doc, opts.exclude);
     try {
@@ -1350,22 +1486,24 @@ export async function captureFullPage(opts: {
         bodyOverflowY: doc.body ? win.getComputedStyle(doc.body).overflowY : '',
       });
       if (docScrolls) {
-        full = await captureDocument(doc, win, vw, vh, selector, opts.exclude, timings, layout, top);
+        part = await captureDocument(doc, win, vw, vh, selector, opts.exclude, timings, layout, top);
       } else {
         const main = findMainScroller(doc, win, vw, vh, opts.exclude);
-        if (main) full = await captureShell(doc, win, vw, vh, main, selector, opts.exclude, timings, layout, top);
+        if (main) part = await captureShell(doc, win, vw, vh, main, selector, opts.exclude, timings, layout, top);
       }
     } catch {
-      full = null;
+      part = null;
     }
+    let full: FullCapture | null = part ? { ...part, hiding } : null;
     if (!full) {
       await tick();
-      const cap = await captureViewport(opts);
+      const cap = await captureViewport({ ...opts, hiding });
       if (!cap) return null;
       const cssW = cap.width / cap.scale;
       const cssH = cap.height / cap.scale;
       full = {
         canvas: cap.canvas,
+        hiding,
         width: cap.width,
         height: cap.height,
         scale: cap.scale,

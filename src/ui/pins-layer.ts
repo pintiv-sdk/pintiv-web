@@ -9,6 +9,7 @@ import { OFFLINE_TEXT } from './offline.ts';
 import { guard } from './diagnostics.ts';
 import { h, icon } from './dom.ts';
 import { ICON_MARK } from './icons.ts';
+import { SAMPLES_TEXT } from './samples.ts';
 import {
   MAX_PINS,
   counts,
@@ -26,17 +27,17 @@ import {
 
 export const PINS_CSS = `
 .pv-pins{position:absolute;inset:0;pointer-events:none}
-.pv-pn{all:unset;box-sizing:border-box;position:absolute;min-width:28px;height:28px;padding:0 4px;border-radius:14px;transform:translate(-50%,-50%);background:#fff;border:2px solid var(--pv-blue);color:var(--pv-blue);font-size:13px;font-weight:600;line-height:24px;text-align:center;font-variant-numeric:tabular-nums;cursor:pointer;pointer-events:auto;box-shadow:0 2px 6px rgba(4,8,56,.25)}
-.pv-pn[aria-current=true]{background:var(--pv-blue);color:#fff}
-.pv-mk{all:unset;box-sizing:border-box;position:absolute;left:50%;height:32px;padding:0 14px;border-radius:16px;transform:translateX(-50%);background:var(--pv-blue);color:#fff;font-size:14px;font-weight:600;line-height:32px;white-space:nowrap;cursor:pointer;pointer-events:auto;box-shadow:var(--pv-shadow)}
-.pv-mk-a{top:12px}.pv-mk-b{bottom:16px}.pv-noted .pv-mk-a{top:60px}
-.pv-layer .pv-pn{color:var(--pv-blue)}.pv-layer .pv-pn[aria-current=true],.pv-layer .pv-mk{color:#fff}
+.pv-pn{all:unset;box-sizing:border-box;position:absolute;min-width:28px;height:28px;padding:0 4px;border-radius:14px;transform:translate(-50%,-50%);background:#fff;border:2px solid var(--pv-blue);color:var(--pv-onw,var(--pv-blue));font-size:13px;font-weight:600;line-height:24px;text-align:center;font-variant-numeric:tabular-nums;cursor:pointer;pointer-events:auto;box-shadow:0 2px 6px rgba(4,8,56,.25)}
+.pv-pn[aria-current=true]{background:var(--pv-blue);color:var(--pv-on,#fff)}
+.pv-mk{all:unset;box-sizing:border-box;position:absolute;left:50%;height:32px;padding:0 14px;border-radius:16px;transform:translateX(-50%);background:var(--pv-blue);color:var(--pv-on,#fff);font-size:14px;font-weight:600;line-height:32px;white-space:nowrap;cursor:pointer;pointer-events:auto;box-shadow:var(--pv-shadow)}
+.pv-mk-a{top:12px}.pv-mk-b{bottom:var(--pv-mk-bottom,16px);left:var(--pv-mk-left,50%)}.pv-noted .pv-mk-a{top:60px}
+.pv-layer .pv-pn{color:var(--pv-onw,var(--pv-blue))}.pv-layer .pv-pn[aria-current=true],.pv-layer .pv-mk{color:var(--pv-on,#fff)}
 .pv-pn[hidden],.pv-mk[hidden]{display:none}
-.pv-pn:focus-visible,.pv-mk:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
-.pv-layer .pv-pn[data-mine=true]{background:var(--pv-blue);color:#fff;border-color:#fff}
-.pv-pn[data-mine=true][aria-current=true]{box-shadow:0 0 0 3px rgba(37,4,253,.35),0 2px 6px rgba(4,8,56,.25)}
+.pv-pn:focus-visible,.pv-mk:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
+.pv-layer .pv-pn[data-mine=true]{background:var(--pv-blue);color:var(--pv-on,#fff);border-color:#fff}
+.pv-pn[data-mine=true][aria-current=true]{box-shadow:0 0 0 3px rgba(var(--pv-rgb,37,4,253),.35),0 2px 6px rgba(4,8,56,.25)}
 .pv-pn[data-done=true]{opacity:.5}
-.pv-pn[data-me]{border-radius:50%;width:28px;padding:0;box-shadow:0 2px 8px rgba(36,5,252,.35)}.pv-pn[data-me] .pv-ic{display:grid;place-items:center;height:100%}.pv-pn[data-me] svg{width:12px;height:14px}
+.pv-pn[data-me]{border-radius:50%;width:28px;padding:0;box-shadow:0 2px 8px rgba(var(--pv-rgb,36,5,252),.35)}.pv-pn[data-me] .pv-ic{display:grid;place-items:center;height:100%}.pv-pn[data-me] svg{width:12px;height:14px}
 .pv-pn[data-state=sending]{animation:pv-pulse 1s ease-in-out infinite}
 .pv-pn[data-state=failed]::after{content:"!";position:absolute;top:-7px;right:-7px;width:16px;height:16px;border-radius:50%;background:#c4231c;color:#fff;border:2px solid #fff;font-size:11px;font-weight:700;line-height:16px;text-align:center}
 `;
@@ -48,6 +49,10 @@ export interface PinLook {
   mark?: boolean;
   done: boolean;
   state: 'sending' | 'sent' | 'failed' | 'saved' | null;
+  /** A sandbox sample (ui/samples.ts): its number with a Sample tag beside it, read as "Sample pin N". */
+  sample?: boolean;
+  /** Yours to move (a pin you sent, saved): a grab cursor, and Shift + the arrow keys move it. */
+  move?: boolean;
 }
 
 const ICON_ME = ICON_MARK(12, 14);
@@ -83,6 +88,10 @@ export interface PinsLayerOptions {
   onPeek?: (pin: Pin | null, badge: HTMLElement | null, how: 'pointer' | 'focus') => void;
   /** After each placement (the lead keeps the drop, the boxes and the drawing with the page). */
   onPlaced?: () => void;
+  /** A press on a pin's badge (before its click): the lead may start moving it (pin-move.ts). */
+  onPress?: (pin: Pin, badge: HTMLElement, e: PointerEvent) => void;
+  /** A key on a pin's badge: the lead may move it (Shift + the arrow keys). */
+  onKey?: (pin: Pin, badge: HTMLElement, e: KeyboardEvent) => void;
   /** Resolves an anchor path (default: anchor.ts's resolveAnchorPath). For tests. */
   resolve?: (path: string, doc: Document) => Element | null;
 }
@@ -160,6 +169,8 @@ export class PinsLayer {
   private draft: Pin | null = null;
   private draftPlaced: Placement | null = null;
   private selected: string | null = null;
+  /** A pin being moved: drawn where it's held (stage coordinates), not where it's placed. */
+  private held: { id: string; at: Point } | null = null;
   private frame: number | null = null;
   private byTimer = false;
   private dead = false;
@@ -186,7 +197,16 @@ export class PinsLayer {
       on(o.container, 'click', (e) => this.onClick(e), {});
       // The stage under the layer drops a new pin on pointerdown: not when it's on a pin or marker.
       on(o.container, 'pointerdown', (e) => {
-        if (this.buttonOf(e)) e.stopPropagation();
+        const b = this.buttonOf(e);
+        if (!b) return;
+        e.stopPropagation();
+        const pin = b.classList.contains('pv-pn') ? this.pins.find((p) => p.id === b.getAttribute('data-pin')) : undefined;
+        if (pin) this.o.onPress?.(pin, b, e as PointerEvent);
+      }, {});
+      on(o.container, 'keydown', (e) => {
+        const b = this.buttonOf(e);
+        const pin = b?.classList.contains('pv-pn') ? this.pins.find((p) => p.id === b.getAttribute('data-pin')) : undefined;
+        if (b && pin) this.o.onKey?.(pin, b, e as KeyboardEvent);
       }, {});
       on(o.container, 'pointerover', (e) => {
         if ((e as PointerEvent).pointerType === 'mouse') this.peek(e, false, 'pointer');
@@ -244,15 +264,19 @@ export class PinsLayer {
       }
       this.groups = markerGroups(this.draftPlaced ? [...this.placed, this.draftPlaced] : this.placed);
       const rects: Rect[] = [];
+      const held = this.held;
       for (const p of this.placed) {
         const b = this.buttons.get(p.pin.id);
         if (!b) continue;
-        const on = p.kind !== 'above' && p.kind !== 'below';
+        const at = held && held.id === p.pin.id ? held.at : null;
+        const on = at !== null || (p.kind !== 'above' && p.kind !== 'below');
         b.hidden = !on;
         if (!on) continue;
-        b.style.left = `${p.x}px`;
-        b.style.top = `${p.y}px`;
-        rects.push({ left: stage.left + p.x - PIN_R, top: stage.top + p.y - PIN_R, width: PIN_R * 2, height: PIN_R * 2 });
+        const x = at ? at.x : p.x;
+        const y = at ? at.y : p.y;
+        b.style.left = `${x}px`;
+        b.style.top = `${y}px`;
+        rects.push({ left: stage.left + x - PIN_R, top: stage.top + y - PIN_R, width: PIN_R * 2, height: PIN_R * 2 });
       }
       this.drawMarker(this.markerA, this.groups.above.length, true, rects, stage, 0);
       this.drawMarker(this.markerB, this.groups.below.length, false, rects, stage, 1);
@@ -271,6 +295,21 @@ export class PinsLayer {
   setDraft(pin: Pin | null): void {
     if (this.dead) return;
     this.draft = pin;
+    this.replace();
+  }
+
+  /**
+   * Holds the pin with `id` at `at` (stage coordinates) while it's being moved, or lets it go
+   * (null): it's then placed from its data again (update it first: Object.assign on the pin).
+   */
+  hold(id: string, at: Point | null): void {
+    if (this.dead) return;
+    this.held = at ? { id, at } : this.held?.id === id ? null : this.held;
+    quiet(() => {
+      const b = this.buttons.get(id);
+      if (b) b.toggleAttribute('data-moving', false);
+      if (b && at) b.setAttribute('data-moving', 'true');
+    });
     this.replace();
   }
 
@@ -310,6 +349,17 @@ export class PinsLayer {
         else b.removeAttribute('data-done');
         if (look.state) b.setAttribute('data-state', look.state);
         else b.removeAttribute('data-state');
+        b.toggleAttribute('data-move', look.move === true);
+        if (look.move) b.setAttribute('aria-keyshortcuts', 'Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight');
+        else b.removeAttribute('aria-keyshortcuts');
+        if (look.sample) {
+          if (b.dataset.sample === undefined) {
+            b.dataset.sample = '';
+            b.append(h('span', { class: 'pv-pn-tag', 'aria-hidden': 'true' }, SAMPLES_TEXT.tag));
+          }
+          b.setAttribute('aria-label', SAMPLES_TEXT.pin(pin.number));
+          return;
+        }
         b.setAttribute('aria-label', `${look.mine ? 'Your pin' : 'Pin'} ${pin.number}${look.state === 'failed' ? ", couldn't send" : look.state === 'saved' ? OFFLINE_TEXT.pinLabel : look.done ? ', resolved' : ''}`);
       });
     }
@@ -371,6 +421,7 @@ export class PinsLayer {
     this.buttons.clear();
     this.pins = [];
     this.placed = [];
+    this.held = null;
     this.draft = null;
     this.draftPlaced = null;
   }

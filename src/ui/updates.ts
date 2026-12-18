@@ -188,6 +188,6 @@ export const UPDATES_CSS = `
 .pv-upop-s{font-size:12px;line-height:16px;font-weight:400;color:#b8bcd6}
 .pv-upop-arrow{position:absolute;top:100%;width:0;height:0;margin-left:-7px;border:7px solid transparent;border-top:8px solid #0b0e2a;border-bottom:0}
 .pv-upop[data-below=true] .pv-upop-arrow{top:auto;bottom:100%;border-top:0;border-bottom:8px solid #0b0e2a}
-.pv-upop:focus-visible{outline:3px solid #9d8cff;outline-offset:2px}
+.pv-upop:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 @media (prefers-reduced-motion:reduce){.pv-upop{animation:none}}
 `;
