@@ -4,14 +4,15 @@
 #
 #   build    no token: checks the tag (x.y.z, on main, package.json's name, version and repository), then npm ci,
 #            npm run build and npm pack on the tree's Node (.nvmrc). The dependencies' code runs in this job only.
-#   publish  the `npm` Environment (version tags only) with id-token: write: stages build's tarball with provenance
-#            (npm stage publish), on npm 11.21.3 (staging needs 11.15.0 or later). Nothing from the dependencies runs
-#            here. The trusted publisher allows staging only, so a version goes live on npm only when a maintainer
-#            approves it on npmjs.com (the package's Staged Packages tab) with two-factor authentication.
+#   publish  the `npm` Environment (version tags only) with id-token: write: publishes build tarball with provenance
+#            (npm publish), on npm 11.21.3 (trusted publishing needs 11.5.1 or later). Nothing from the dependencies
+#            runs here. The trusted publisher allows direct publishing (approved by Jordan, Fri Dec 18, 2026, 8:56 AM
+#            CST), so a version goes live on npm when this job finishes, with no approval step on npmjs.com. Until
+#            Dec 18 it staged each version for a two-factor approval by a maintainer instead.
 #
 # Eng Ops' file (Vault-Investment-Group/eng-ops#201). Every action is pinned to a full commit SHA, its version beside it.
 name: Publish to npm
-run-name: Publish @pintiv/web ${{ github.ref_name }} (staged)
+run-name: Publish @pintiv/web ${{ github.ref_name }}
 
 on:
   push:
@@ -87,7 +88,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Stage ${{ github.ref_name }} on npm
+    name: Publish ${{ github.ref_name }} to npm
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -113,12 +114,12 @@ jobs:
           npm install --global npm@11.21.3
           npm --version
 
-      - name: Stage (trusted publishing, with provenance)
-        run: npm stage publish "$RUNNER_TEMP/package/pintiv-web-$TAG.tgz" --provenance --access public
+      - name: Publish (trusted publishing, with provenance)
+        run: npm publish "$RUNNER_TEMP/package/pintiv-web-$TAG.tgz" --provenance --access public
 
       - name: Summary
         run: |
           {
             echo "### @pintiv/web $TAG"
-            echo "- Staged from \`$GITHUB_SHA\` with provenance. It goes live when a maintainer approves it on npmjs.com, in the package's Staged Packages tab: https://www.npmjs.com/package/@pintiv/web"
+            echo "- Published from $GITHUB_SHA with provenance: https://www.npmjs.com/package/@pintiv/web/v/$TAG"
           } >> "$GITHUB_STEP_SUMMARY"
