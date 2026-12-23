@@ -1,6 +1,6 @@
 // The upvote as its own box: an up chevron over the count, at the right of the feedback (the first
 // comment). Yours is outlined and tinted in brand; otherwise grey. It's the feedback's upvote (the
-// server's `upvotes`, the same as 👍 on the feedback), never an emoji chip. The thread's box is a
+// server's `upvotes`), never an emoji chip: a 👍 reaction is a chip of its own, a separate count. The thread's box is a
 // button; the hover card, the similar-feedback line and My feedback show the same look read-only.
 import type { Icon } from '../shared/svg.ts';
 import { h, icon } from './dom.ts';

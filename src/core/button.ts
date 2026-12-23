@@ -13,6 +13,10 @@
 // the dark scheme, swapped in below; the disc's shadow, and the ring and mark while on, follow the
 // fill until then), and all of them once the UI chunk loads (ui/brand.ts). In pin mode the UI sets
 // data-tools on it, and its own sheet (ui/tools.ts, in the same shadow root) keeps the pill open.
+// Branding's button label `icon_only` keeps it to the disc: the pill's words never show (hover,
+// focus and pin mode only darken its shadow), and its tooltip (the native title) says "Send
+// feedback" ("Done" while on) instead; its accessible name and the shortcut (aria-keyshortcuts)
+// stay as they are.
 import { svg } from '../shared/svg.ts';
 import { ariaShortcut, shortcutLabel, type Shortcut } from './shortcut.ts';
 import type { Position } from './position.ts';
@@ -31,7 +35,7 @@ export const TIP_KEY = 'pintiv.tip';
 const CSS = `
 :host{all:initial}
 .pv-launch{--pv-wp:0 12px 0 18px;position:fixed;bottom:min(var(--pv-y),calc(100% - 80px));z-index:2147483647;display:flex;font:500 14px/1.2 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.pv-launch[hidden]{display:none}
+.pv-launch[hidden],.pv-words[hidden]{display:none}
 .pv-launch[data-corner=bottom-left]{--pv-wp:0 18px 0 12px}
 .pv-launch[data-corner=bottom-left] .pv-btn{flex-direction:row-reverse}
 .pv-btn{all:unset;box-sizing:border-box;display:flex;align-items:center;height:56px;border-radius:28px;cursor:grab;touch-action:none;transition:background-color .15s,box-shadow .15s}
@@ -54,8 +58,11 @@ export type ButtonVia = 'button' | 'label';
 export interface Button {
   el: HTMLButtonElement;
   setVisible(v: boolean): void;
-  /** On: the white disc and "Done Esc"; off: the brand disc and "Send feedback". */
-  setOn(on: boolean): void;
+  /**
+   * On: the white disc and "Done Esc"; off: the brand disc and "Send feedback". `iconOnly`
+   * (Branding's `icon_only`): the disc alone, its words as the tooltip.
+   */
+  setOn(on: boolean, iconOnly?: boolean): void;
   /** Moves it to `p`'s corner, `p.x` and `p.y` px in. */
   setPosition(p: Position): void;
 }
@@ -113,11 +120,14 @@ export function drawButton(
   }
   wrap.append(btn);
   root.append(wrap);
-  const setOn = (on: boolean): void => {
+  const setOn = (on: boolean, iconOnly?: boolean): void => {
     btn.toggleAttribute('data-on', on);
     say.textContent = on ? BUTTON_TEXT.on : BUTTON_TEXT.off;
     kbd.textContent = on ? BUTTON_TEXT.onKey : keys;
     btn.setAttribute('aria-label', on ? BUTTON_TEXT.on : BUTTON_TEXT.off);
+    // Icon only: no pill (`.pv-words[hidden]`), and the words as the tooltip; else no tooltip (the pill says them).
+    words.hidden = !!iconOnly;
+    btn.title = iconOnly ? say.textContent : '';
   };
   setOn(false);
   // Set on the element (CSSOM, which a strict style-src allows): the side away from the corner is cleared.

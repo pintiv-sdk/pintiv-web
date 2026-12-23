@@ -38,17 +38,19 @@ export const PINS_CSS = `
 .pv-pn[data-mine=true][aria-current=true]{box-shadow:0 0 0 3px rgba(var(--pv-rgb,37,4,253),.35),0 2px 6px rgba(4,8,56,.25)}
 .pv-pn[data-done=true]{opacity:.5}
 .pv-pn[data-me]{border-radius:50%;width:28px;padding:0;box-shadow:0 2px 8px rgba(var(--pv-rgb,36,5,252),.35)}.pv-pn[data-me] .pv-ic{display:grid;place-items:center;height:100%}.pv-pn[data-me] svg{width:12px;height:14px}
-.pv-pn[data-state=sending]{animation:pv-pulse 1s ease-in-out infinite}
 .pv-pn[data-state=failed]::after{content:"!";position:absolute;top:-7px;right:-7px;width:16px;height:16px;border-radius:50%;background:#c4231c;color:#fff;border:2px solid #fff;font-size:11px;font-weight:700;line-height:16px;text-align:center}
 `;
 
-/** How a pin's badge looks: yours (filled), resolved (faded), and a local pin's send state. */
+/**
+ * How a pin's badge looks: yours (filled), resolved (faded), and a local pin's send state when it
+ * didn't go: failed (the "!") or saved for later. A send on its way shows nothing.
+ */
 export interface PinLook {
   mine: boolean;
   /** Your pins show the pintiv mark (white on brand blue); others keep their numbers. Absent: the number. */
   mark?: boolean;
   done: boolean;
-  state: 'sending' | 'sent' | 'failed' | 'saved' | null;
+  state: 'failed' | 'saved' | null;
   /** A sandbox sample (ui/samples.ts): its number with a Sample tag beside it, read as "Sample pin N". */
   sample?: boolean;
   /** Yours to move (a pin you sent, saved): a grab cursor, and Shift + the arrow keys move it. */

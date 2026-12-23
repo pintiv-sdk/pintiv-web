@@ -18,8 +18,9 @@
 // draws (pins, the drop, the open comment box, the drawing, the cards) follows the page. The
 // viewport is captured as the pin is dropped (the viewport version and the box's thumbnail), and
 // the full page is rendered after Send with the drop mapped at the scroll it was made at.
-import type { CoreContext, DiagnosticsPart, EntryOption, FlushContext, PintivSentReport, ScreenshotHiding, ViewRect } from '../shared/types.ts';
+import type { AskLink, CoreContext, DiagnosticsPart, EntryOption, FlushContext, PintivSentReport, ScreenshotHiding, ViewRect } from '../shared/types.ts';
 import { pagePath, reportTitle, sentThumbnail, tellSent } from './sent.ts';
+import { askForget, askPutOff, startAsk } from './fix-ask.ts';
 import { localHost, PLACEMENT_WARNING, planOpen, type OpenPlan } from './buttons.ts';
 import { screenshotHiding } from '../shared/hiding.ts';
 import { onScreen, popoverPlace, promptPlacement, SPREAD_EASING, SPREAD_MS, spreadCircle } from './prompt.ts';
@@ -30,20 +31,28 @@ export { move } from './move.ts';
 import { viewport } from './move.ts';
 import { featureOn } from '../shared/feature.ts';
 import { cleanScreen } from '../shared/screen.ts';
-import { api, type MyFeedbackItem, type Pin, type PinQuery, type PinSpot, type Reaction, type ReactionFrom } from './api.ts';
-import { isUpvoteEmoji, reactedIn, withReaction } from './reactions.ts';
+import { api, type MyFeedbackItem, type Pin, type PinQuery, type PinSpot, type Reaction, type ReactionFrom, type Thread } from './api.ts';
+import { reactedIn, withReaction } from './reactions.ts';
 import { CHIP_CSS, findStatus } from './chip.ts';
 import { burnedCopy, DrawingModel, MAX_HIDES, MAX_MARKS, type AnnotationMark, type DrawMark } from './draw.ts';
-import { DRAW_CSS, drawOverlay, openDrawing, type DrawingHandle } from './draw-ui.ts';
+import { DRAW_CSS, drawOverlay, type DrawingHandle } from './draw-ui.ts';
+import { drawingLoaded, loadDrawing } from './drawing-split.ts';
+import type * as DrawingChunk from './split/drawing.ts';
 import { loadColor, saveColor, TOOLS_CSS, TOOLS_TEXT, toolsBar, type PinTool, type ToolsBar } from './tools.ts';
 import { badgeCount, defaults as filterDefaults, load as loadFilters, save as saveFilters, storageKey, toQuery, type PinFilters } from './filters.ts';
-import { filterButton, FILTERS_CSS, openFilters, scopeToggle } from './filters-ui.ts';
+import { filterButton, FILTERS_CSS, scopeToggle } from './filters-ui.ts';
+import { loadFilters as loadFiltersPanel } from './filters-split.ts';
+import type { openFilters as OpenFilters } from './split/filters.ts';
+import { fillSplitCss, onSplitCss, SPLIT_TEXT } from './split.ts';
 import { ARCHIVE_CSS, archivedToast, type ArchivedToast } from './archive.ts';
-import { chooserOption, MY_FEEDBACK_CSS, openMyFeedback, type ChooserOption, type MyFeedbackView, type WaitingCard, type WaitingSource } from './my-feedback.ts';
+import { chooserOption, MY_FEEDBACK_CSS, MY_FEEDBACK_TEXT, type ChooserOption, type MyFeedbackView, type WaitingCard, type WaitingSource } from './my-feedback.ts';
+import { loadMyFeedback } from './my-feedback-split.ts';
+import type { openMyFeedback as OpenMyFeedback } from './split/my-feedback.ts';
 import { PINS_CSS, PinsLayer } from './pins-layer.ts';
 import { followDrag, keepScroll, KEY_SAVE_MS, keyMove, MOVE_CSS, movedSpot, moveToast, PIN_MOVE_TEXT, pinTip, scrollAtDrop, type PinTip } from './pin-move.ts';
 import { createSimilar, SIMILAR_CSS } from './similar.ts';
-import { openThread, stepHint, THREAD_CSS, type ThreadHandle } from './thread.ts';
+import { stepHint, THREAD_CSS, THREAD_TEXT, type ThreadHandle, type ThreadOptions } from './thread-shared.ts';
+import { loadThread, threadLoaded } from './thread-split.ts';
 import { UPVOTE_CSS } from './upvote.ts';
 import { svg, type Icon } from '../shared/svg.ts';
 import { buildAnchor, describeElement, resolveAnchorPath, type WebAnchor } from './anchor.ts';
@@ -53,7 +62,7 @@ import { applyScroll, keyScroll, onScrollbar, scrollerAt, wheelPx } from './scro
 import { browserOffline, itemSize, keptHeaders, offlineResult, outbox, refusal, whoOf, type DeliverResult, type OutboxChange, type OutboxItem } from './outbox.ts';
 import { OFFLINE_CSS, OFFLINE_TEXT, offlineNote, pageVisible, showPill, syncOfflineNote } from './offline.ts';
 import { OUTBOX_HINT } from '../shared/outbox-keys.ts';
-import { CARD_CSS, pinCard, placeCard } from './pin-card.ts';
+import { CARD_CSS, pinCard, placeCard, type LocalState } from './pin-card.ts';
 import { appUpdates, siteName, UPDATES_CSS, UPDATES_TEXT, updatesPopover } from './updates.ts';
 import { h, icon, isPhone, reducedMotion, trapFocus } from './dom.ts';
 import {
@@ -63,7 +72,7 @@ import { buildMeta, capErrors, pageUrl, parseUserAgent, type Browser, type WebEr
 import { fitBesideBox } from './send-key.ts';
 import { IMAGE_CODES, idempotencyKey, refusedReason } from './submit.ts';
 import { UI_CSS } from './styles.ts';
-import { brandCss, brandingOf, forceTheme, type BrandTheme } from './brand.ts';
+import { brandCss, brandingOf, forceTheme, referralUrlOf, type BrandTheme } from './brand.ts';
 import { DOCK_CSS, keyboardDock, pageSpacer, revealLast, sheetMaxHeight, type KeyboardDock, type PageSpacer } from './dock.ts';
 import {
   chip, CHIP_ICONS, FIELD_CSS, FIELD_TEXT, fieldParts, growField, isSendKey, removeConfirm, sentToast, sentWithPopover, shotReview,
@@ -74,9 +83,13 @@ import { charsBucket } from '../shared/buckets.ts';
 import type { PintivEvent, UsageLink } from '../shared/types.ts';
 import { quietly, usage, usageIfAny, type UsageFlow } from './usage.ts';
 import { PinPreview } from './preview.ts';
-import { isSampleId, openSample, openYours, placeNear, SAMPLE_FIRE_MS, SAMPLE_REPLY_MS, sampleOf, samplePins, SAMPLES_CSS, SAMPLES_TEXT, samplesLabel, sandboxOf, type YoursHandle } from './samples.ts';
+import { isSampleId, placeNear, SAMPLE_FIRE_MS, SAMPLE_REPLY_MS, sampleOf, samplePins, SAMPLES_CSS, SAMPLES_TEXT, samplesLabel, sandboxOf, type YoursHandle } from './samples.ts';
+import { loadSamples, samplesLoaded, type SamplesChunk } from './samples-split.ts';
 import { counts as placementCounts } from './placement.ts';
-import { fail, guard, setFail } from './diagnostics.ts';
+import { fail, guard, setFail, settle } from './diagnostics.ts';
+
+/** The thread chunk's openThread (split/thread.ts), handed over once it's loaded. */
+type OpenThread = (o: ThreadOptions) => ThreadHandle;
 
 const DRAG_MIN = 6;
 /** A touch that moved further than this (CSS px) before its release isn't a tap. */
@@ -121,16 +134,60 @@ export const SHOT_TEXT = {
 /** The tint over the page in pin mode: the accent's channels (pintiv's blue without one) at `alpha`. */
 export const tintColor = (alpha: number): string => `rgba(var(--pv-rgb,37,4,253),${alpha})`;
 
-/** Every UI stylesheet, in order (each theme's sheet is built from it once: forceTheme()). */
 /** The most reactions kept waiting for a report's server ID. */
 const MAX_PENDING = 20;
 /** The reports sent in one pin mode whose pins the samples stay beside (the oldest dropped first). */
 const MAX_SENT_HERE = 50;
+/** A pin sent from this page: how often its thread looks whether its server ID is in, and for how long at most. */
+const ID_POLL_MS = 150;
+const ID_WAIT_MS = 120_000;
+/** A pin deleted before its server copy was in: tries of its delete once it is (1 s, then 2 s apart). */
+const DELETE_TRIES = 3;
+/**
+ * A send that was online at Send and that the server couldn't take: tried again after each of these
+ * (ms), quietly; after the last, the outbox sends it when the browser comes back online or on the
+ * next page load, as any saved feedback.
+ */
+const QUIET_RETRY_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
+/** When pin mode opens: the threads of the first few pins on screen are fetched ahead, at most this many. */
+const PREFETCH_FIRST = 3;
+/**
+ * Your pins deleted before their server copy was in: kept off the page for the rest of its life (a
+ * pin mode opened again too) while their delete goes, at most MAX_SENT_HERE (the oldest dropped).
+ */
+const gone = new Map<string, number>();
+const keepGone = (id: string): void => {
+  gone.set(id, 0);
+  if (gone.size > MAX_SENT_HERE) gone.delete(gone.keys().next().value ?? '');
+};
 
-export const ALL_CSS = (): string =>
-  UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + UPDATES_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS + ARCHIVE_CSS + MOVE_CSS + TOOLS_CSS + SAMPLES_CSS;
+/** The split chunks' own CSS, each added once its chunk has loaded (split.ts). */
+const splitCss: string[] = [];
+/**
+ * Every UI stylesheet, in order (each theme's sheet is built from it: forceTheme()), with the
+ * loaded chunks' own CSS (`chunks`) at their marks, where those rules were before the split.
+ */
+export const ALL_CSS = (chunks: readonly string[] = splitCss): string =>
+  fillSplitCss(
+    UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + UPDATES_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS + ARCHIVE_CSS + MOVE_CSS + TOOLS_CSS + SAMPLES_CSS,
+    chunks,
+  );
 /** The UI's sheet for each theme, built on the first open with it. */
 const uiSheets: Partial<Record<BrandTheme, CSSStyleSheet>> = {};
+// A chunk's own CSS, once it has loaded: into each theme's sheet already built (adopted, so it
+// applies at once, before the chunk draws anything), and from ALL_CSS() into each one built later.
+// A sheet that can't take it keeps what it had (the chunk still works).
+onSplitCss((css) => {
+  if (splitCss.includes(css)) return;
+  splitCss.push(css);
+  for (const theme of Object.keys(uiSheets) as BrandTheme[]) {
+    try {
+      uiSheets[theme]?.replaceSync(forceTheme(ALL_CSS(), theme));
+    } catch {
+      /* this theme's sheet stays as it was */
+    }
+  }
+});
 /** Branding's sheet (brandCss()), and the CSS it holds. */
 let brandSheet: CSSStyleSheet | null = null;
 let brandSheetCss = '';
@@ -141,9 +198,23 @@ export { report } from './diagnostics.ts';
 // What an event's properties may hold (the core runs every event through it once the UI loaded).
 export { cleanProperties as clean } from './props.ts';
 
+/**
+ * A config served "Is this fixed for you?" (src/ui/fix-ask.ts): the card waits for its moment,
+ * never while feedback is open. Never throws.
+ */
+export function ask(link: AskLink): void {
+  try {
+    startAsk(link, () => session !== null);
+  } catch (err) {
+    fail('sheet', err);
+  }
+}
+
 export function open(ctx: CoreContext): void {
   try {
     setFail(ctx.fail);
+    // "Is this fixed for you?" never stays over feedback: a card on screen counts as Not now.
+    askPutOff();
     // From the first open on, a password field a show-password toggle turns into text stays covered.
     watchPasswords();
     if (session) return;
@@ -239,6 +310,8 @@ export async function clearOutbox(): Promise<void> {
 /** identify() or reset() changed who is signed in: what's open and per person follows at once. */
 export function identityChanged(): void {
   try {
+    // The ask was the previous person's.
+    askForget();
     session?.identityChanged();
   } catch (err) {
     fail('identity', err);
@@ -250,8 +323,14 @@ function droppedPin(): HTMLElement {
   return h('span', { class: 'pv-pin', 'aria-hidden': 'true' }, svg(PIN_BACKING), svg(PIN_MARK));
 }
 
-function powered(): HTMLElement {
-  return h('div', { class: 'pv-powered' }, 'Powered by', icon(LOGO_PIN), h('b', {}, 'pintiv'));
+/**
+ * "Powered by pintiv" under the sheets: a link to the organization's referral link
+ * (the config's `branding.referralUrl`, read by referralUrlOf() in brand.ts) in a new tab, with no
+ * referrer; plain text without one.
+ */
+function powered(url: string | null): HTMLElement {
+  const parts = ['Powered by', icon(LOGO_PIN), h('b', {}, 'pintiv')] as const;
+  return h('div', { class: 'pv-powered' }, ...(url ? [h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, ...parts)] : parts));
 }
 
 const OPTION_TEXT = {
@@ -354,6 +433,19 @@ interface SendJob {
   epoch: number;
   /** For the site's on('sent') listeners (src/ui/sent.ts): the report but its ID; null once told. */
   report?: Omit<PintivSentReport, 'id'> | null;
+  /** The comment as sent (its thread shows it before the server's copy is in). */
+  comment: string;
+  /** Deleted from its thread before its server copy was in: deleted once it is, never shown again. */
+  deleted?: boolean;
+  /** It never goes in from this page: undone, reset, sent or dropped elsewhere, or deleted before it went. */
+  over?: boolean;
+  /**
+   * Online at Send, and the server couldn't take it (no answer, 408, 429, 5xx, once the outbox's
+   * retries were spent): kept as saved in the outbox and tried again quietly (QUIET_RETRY_MS), the pin
+   * still looking sent. `quietTries`: how many of those tries so far.
+   */
+  quiet?: boolean;
+  quietTries?: number;
 }
 
 /** A full-page render, shared by the sends from one frozen capture. */
@@ -464,12 +556,21 @@ class Session {
   private filterDefaults: PinFilters | null = null;
   private filterBtn: { el: HTMLButtonElement; setCount: (n: number) => void } | null = null;
   private filtersPanel: { close: () => void } | null = null;
+  /** The filters' chunk is loading (a click meanwhile opens nothing more). */
+  private filtersLoading = false;
   private pinsLoad: AbortController | null = null;
   /** The open thread, or a sample's box or your feedback's (which also place themselves: `place`). */
   private thread: (ThreadHandle & { place?: () => void }) | null = null;
   private threadPin: string | null = null;
   private myFeedback: MyFeedbackView | null = null;
   private drawing: DrawingHandle | null = null;
+  /**
+   * A drawing tool picked while the drawing surface's chunk loads (its first use; split.ts): the
+   * turn that opens it once it's in, 0 when none waits. Comment, a thread or the end of pin mode
+   * meanwhile drops it.
+   */
+  #drawWaiting = 0;
+  #drawTurns = 0;
   private readonly drawModel = new DrawingModel();
   /** Drawing is on for this pin mode (features.drawing, and screenshots are taken here). */
   private canDraw = false;
@@ -483,13 +584,25 @@ class Session {
   private archToast: ArchivedToast | null = null;
   /** Moving your own pin (pin-move.ts): the "Pin moved" toast with Undo, the tip, a drag under way, the keys' move. */
   #moveToast: Toast | null = null;
+  /** The pins layer's peek (a pin under the mouse or focused, or none), kept to run again (rePeek). */
+  #peek: ((pin: Pin | null, badge: HTMLElement | null, how: 'pointer' | 'focus') => void) | null = null;
+  /** The pin under the mouse, as the last pointer peek said (null: none). */
+  #pointerPeek: { pin: Pin; badge: HTMLElement } | null = null;
+  /** Pointer peeks so far: a thread that waited for its chunk peeks again only when one came meanwhile. */
+  #pointerPeeks = 0;
+  /** A split chunk's "couldn't load" note (splitFailed): its own slot, so it never closes the move toast's Undo. */
+  #splitNote: Toast | null = null;
   #moveTip: PinTip | null = null;
   #moveDrag: (() => void) | null = null;
   /** A drag of a pin is under way (a press that moved). */
   #dragging = false;
+  /** The first pins on screen had their threads fetched ahead (once a pin mode). */
+  #prefetched = false;
   #keyMoving: { pin: Pin; from: Point; to: Point; timer: number } | null = null;
   /** When a drag of a pin last ended: the click that follows it doesn't open the pin. */
   #movedAt = 0;
+  /** Bumped by each sample box asked for: of the asks made while its chunk loaded, only the latest opens. */
+  #samplesAsk = 0;
   /** The open comment box's pin moved (before Send): its element, anchor and field follow. */
   #redrop: ((q: Point, live: boolean) => void) | null = null;
   /** The chooser's My feedback option (its list is handed to My feedback): loaded again after an Undo. */
@@ -507,6 +620,8 @@ class Session {
   private plan: OpenPlan = { kind: 'pin' };
   /** Bumped by each pin opened or jumped to, so a slower jump can't reopen an older pin. */
   private navs = 0;
+  /** Bumped by each thread asked for: one still waiting for its chunk opens only when it's the latest (withThread). */
+  private threadAsks = 0;
   /** The sends from this session that kept their screenshot (pintiv's counts: the screens covered). */
   private shotsSent = 0;
   /**
@@ -570,7 +685,7 @@ class Session {
     this.preview = new PinPreview({
       layer: this.layer,
       build: (pin, thread) =>
-        pinCard({ pin, statuses: this.ctx.config.statuses, phone: this.phone, sendState: this.shownState(pin.id), thread }),
+        pinCard({ pin, statuses: this.ctx.config.statuses, phone: this.phone, sendState: this.shownState(pin.id), thread, movable: !this.phone && this.#movableId(pin) !== null }),
       place: (el, badge) => placeCard(el, badge.getBoundingClientRect(), { w: innerWidth, h: innerHeight }, this.barH),
       load: (id, signal) => api.thread(this.ctx, id, signal),
       // A pin sent from this page has a thread once the server's copy is in (its own ID until then).
@@ -677,7 +792,7 @@ class Session {
     // Sends under way go on in the background (kept in the outbox until the server has them); the
     // full-page render is freed once they're done with it.
     this.dropFull();
-    for (const c of [() => this.#moveToast?.close(), () => this.archToast?.close(), () => this.thread?.close(), () => this.filtersPanel?.close(), () => this.drawing?.close(), () => this.myFeedback?.close(), () => this.pins?.destroy(), () => this.tools?.destroy()]) safe(c);
+    for (const c of [() => this.#moveToast?.close(), () => this.#splitNote?.close(), () => this.archToast?.close(), () => this.thread?.close(), () => this.filtersPanel?.close(), () => this.drawing?.close(), () => this.myFeedback?.close(), () => this.pins?.destroy(), () => this.tools?.destroy()]) safe(c);
     this.tools = null;
     this.archToast = null;
     this.#moveToast = null;
@@ -708,7 +823,7 @@ class Session {
     // A drawing tool stays picked while commenting and sending: those come first.
     const step = this.composer
       ? 'comment'
-      : held || this.jobs.some((j) => j.state === 'sending')
+      : held || this.jobs.some((j) => j.state === 'sending' && !j.quiet)
         ? 'sending'
         : this.drawing
           ? 'draw'
@@ -764,6 +879,8 @@ class Session {
     // The "Pin moved" toast's Undo is the previous person's too.
     safe(() => this.#moveToast?.close());
     this.#moveToast = null;
+    safe(() => this.#splitNote?.close());
+    this.#splitNote = null;
     safe(() => this.myFeedback?.whoChanged());
     if (hadFocus) safe(() => this.focusAfterToast(null));
     safe(() => this.composerIdentity?.());
@@ -887,7 +1004,7 @@ class Session {
       list,
       hasIdeas && h('p', { class: 'pv-note' }, icon(ICON_INFO), 'Explore ideas opens the community feedback board.'),
       phone && h('button', { type: 'button', class: 'pv-close-link' }, 'Close'),
-      ctx.config.poweredBy && powered(),
+      ctx.config.poweredBy && powered(referralUrlOf(ctx.config.branding)),
     );
     pop.querySelector('.pv-close-link')?.addEventListener('click', guard('sheet', () => this.turnOff('done')));
     this.layer.append(scrim, pop);
@@ -898,7 +1015,40 @@ class Session {
   }
 
   // My feedback, in place of the chooser; an item opens its thread over the list.
+  // Its chunk loads the first time (split.ts): the chooser stays until it's in; a chunk that can't
+  // load leaves the chooser as it was, with the note a failed load of the list shows.
   private showMyFeedback(initial: MyFeedbackItem[] | null): void {
+    const chooser = this.layer.querySelector('[data-pintiv=chooser]');
+    const who = this.who;
+    settle(
+      'sheet',
+      loadMyFeedback().then((m) => {
+        // Closed, or on to something else, while it loaded: nothing to open.
+        if (!chooser?.isConnected || this.myFeedback) return;
+        if (!m) {
+          this.splitFailed(MY_FEEDBACK_TEXT.failed);
+          return;
+        }
+        // identify() or reset() while it loaded: the list loads again for who is here now.
+        this.openMyFeedbackView(m.openMyFeedback, who === this.who ? initial : null);
+      }),
+    );
+  }
+
+  /**
+   * A split chunk couldn't load (offline, blocked): the note a failed request shows, and what was on
+   * screen stays as it was. The next use tries the chunk again.
+   */
+  private splitFailed(text: string): void {
+    this.#splitNote?.close();
+    const note = moveToast(this.layer, text);
+    this.#splitNote = note;
+    // Above a "Pin moved" toast that's still up (its Undo stays), rather than over it.
+    const move = this.#moveToast?.el;
+    if (move?.isConnected) note.el.style.setProperty('bottom', `${64 + move.offsetHeight + 8}px`, 'important');
+  }
+
+  private openMyFeedbackView(openMyFeedback: typeof OpenMyFeedback, initial: MyFeedbackItem[] | null): void {
     const { ctx, phone } = this;
     this.layer.replaceChildren(...this.keptInLayer());
     this.myFeedback = openMyFeedback({
@@ -972,6 +1122,10 @@ class Session {
   }
 
   private openListThread(item: MyFeedbackItem): void {
+    this.withThread((open) => this.openListThreadWith(open, item));
+  }
+
+  private openListThreadWith(openThread: OpenThread, item: MyFeedbackItem): void {
     const list = this.myFeedback?.el ?? null;
     this.thread?.close();
     const who = this.who;
@@ -1165,7 +1319,7 @@ class Session {
             ctx.emit('edgeMarkerClicked');
             safe(() => this.goToPin(pin));
           },
-          avoid: () => [this.toast, this.sentNote, this.#moveToast?.el].filter((e): e is HTMLElement => !!e?.isConnected),
+          avoid: () => [this.toast, this.sentNote, this.#moveToast?.el, this.#splitNote?.el].filter((e): e is HTMLElement => !!e?.isConnected),
           look: (pin) => {
             const job = this.jobOf(pin.id);
             return {
@@ -1179,14 +1333,18 @@ class Session {
           },
           onPress: (pin, badge, e) => this.#onPinPress(pin, badge, e),
           onKey: (pin, badge, e) => this.#onPinKey(pin, badge, e),
-          onPeek: (pin, badge, how) => {
-            // Your pin (one you can move), under the mouse: "Your pin · Drag to move" above it, alone (as
-            // the approved frame draws it: no hover card; a click still opens it, keyboard focus shows its card).
-            if (pin && badge && how === 'pointer' && this.#movableId(pin) !== null) {
-              if (!this.#dragging) this.#moveTip?.show(badge.getBoundingClientRect(), PIN_MOVE_TEXT.tipMine);
-              this.preview.leave();
+          onPeek: (this.#peek = (pin, badge, how) => {
+            if (how === 'pointer') {
+              this.#pointerPeek = pin && badge ? { pin, badge } : null;
+              this.#pointerPeeks++;
+            }
+            // Your pin shows its card under the mouse as any pin does, its footer saying it drags too;
+            // while it's being dragged, none.
+            if (how === 'pointer' || !pin) this.#moveTip?.hide();
+            if (pin && badge && how === 'pointer' && this.#dragging) {
+              this.preview.close();
               return;
-            } else if (how === 'pointer' || !pin) this.#moveTip?.hide();
+            }
             // Focus moved there by pintiv (back to the pin after Send): no preview pops up.
             if (pin && badge && isSampleId(pin.id)) this.preview.leave();
             else if (pin && badge) {
@@ -1194,7 +1352,7 @@ class Session {
               const keyboard = how === 'focus' && Date.now() - this.pressAt > 500;
               if (!this.quietFocus && !(this.thread && this.threadPin === pin.id)) this.preview.enter(pin, badge, keyboard ? 'focus' : 'pointer');
             } else this.preview.leave();
-          },
+          }),
           // Each placement (a scroll, a resize): the drop, the boxes and the drawing follow.
           onPlaced: () => this.follow(),
         }),
@@ -1507,7 +1665,7 @@ class Session {
       safe(() => this.placeComposer?.());
     }
     const th = this.thread;
-    if (th?.place && (isSampleId(this.threadPin) || this.isYours(this.threadPin))) {
+    if (th?.place && (isSampleId(this.threadPin) || this.#yoursBoxOpen())) {
       const place = th.place;
       safe(() => place());
     } else if (th && this.threadPin && !this.phone) {
@@ -1547,8 +1705,11 @@ class Session {
     this.pinsLoad?.abort();
     const ctrl = new AbortController();
     this.pinsLoad = ctrl;
+    const asked = Date.now();
     const r = await api.pins(this.ctx, q, ctrl.signal);
     if (this.ended || ctrl.signal.aborted) return;
+    // Pins deleted before this list was asked for are the server's to leave out now.
+    for (const [id, at] of gone) if (at && at < asked) gone.delete(id);
     if (!r.ok) {
       // 403 feature_off with Pins on: the feature is off for this visitor after all; only yours
       // then. Any other failure (or an older API that refuses even yours): none this time, quietly.
@@ -1565,7 +1726,7 @@ class Session {
     }
     this.pinsKnown = true;
     // With Pins off only yours ever show (the server sends only yours; anything else is dropped).
-    this.pinList = on ? r.value.pins : r.value.pins.filter((p) => p.mine);
+    this.pinList = (on ? r.value.pins : r.value.pins.filter((p) => p.mine)).filter((p) => !gone.has(p.id));
     this.pinVersions = r.value.versions;
     // Sent without its ID (the server had it already): its server copy is in this list by now.
     for (const j of this.jobs) if (j.state === 'sent' && !j.serverId) this.noteIdlessSent();
@@ -1573,10 +1734,15 @@ class Session {
     safe(() => this.dropYoursPending());
     // What waited for an ID that will never come here goes (nothing on screen shows it any more).
     if (this.yoursLeft && !this.jobOf(this.yoursLeft.localId)) this.yoursLeft = null;
-    // A sample's box and your feedback's (its pin still local) aren't the server's to close.
+    // A thread open on a pin sent from this page follows it to the server's copy.
+    const swapped = this.jobs.find((j) => j.pin.id === this.threadPin && j.serverId && this.pinList.some((p) => p.id === j.serverId));
+    if (swapped?.serverId) this.threadPin = swapped.serverId;
+    // A sample's box, your feedback's and a pin still on its way (its pin still local) aren't the server's to close.
     const tp = this.threadPin;
-    if (tp && !this.pinList.some((p) => p.id === tp) && !isSampleId(tp) && !this.isYours(tp)) this.closeThread();
+    if (tp && !this.pinList.some((p) => p.id === tp) && !isSampleId(tp) && !this.isYours(tp) && !this.jobOf(tp)) this.closeThread();
     const counts = this.drawPins();
+    if (this.threadPin) this.pins?.select(this.threadPin);
+    safe(() => this.prefetchFirst());
     // The samples are never counted as pins shown.
     if (counts) this.ctx.emit('pinsShown', this.samples.length ? (safe(() => placementCounts((this.pins?.placements() ?? []).filter((p) => !isSampleId(p.pin.id)))) ?? counts) : counts);
   }
@@ -1637,6 +1803,27 @@ class Session {
   }
 
   /**
+   * Once a pin mode, when its pins are first drawn: the threads of the first PREFETCH_FIRST on screen
+   * (by number) are fetched ahead, so opening one shows it at once.
+   */
+  private prefetchFirst(): void {
+    if (this.#prefetched || this.ended || !this.pins) return;
+    this.#prefetched = true;
+    const pins = new Map(this.pinList.map((p) => [p.id, p]));
+    let n = 0;
+    for (const id of this.stepIds()) {
+      if (n >= PREFETCH_FIRST) break;
+      const pin = pins.get(id);
+      const b = this.pins.badge(id);
+      if (!pin || !b || b.hidden || !b.isConnected) continue;
+      const r = b.getBoundingClientRect();
+      if (r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
+      this.preview.prefetch(pin);
+      n++;
+    }
+  }
+
+  /**
    * The server's ID of a pin you may move now, else null: yours (the server's `mine`: this browser's,
    * or as you with a valid identity token), as the server has it: never a sample, nor a pin sent from
    * this page until the server's copy is in (only that has the spot as stored).
@@ -1673,7 +1860,8 @@ class Session {
         this.#dragging = true;
         el.dataset.moving = '';
         this.#moveTip?.hide();
-        this.preview.leave();
+        // The card goes at once: the pin moves without it.
+        this.preview.close();
       },
       onMove: (p) => move(at(p)),
       onEnd: (p) => {
@@ -1783,14 +1971,17 @@ class Session {
   }
 
   /**
-   * What a local pin and its card say about its send. While the browser is offline a send that
-   * hasn't gone yet (held for Undo, being prepared, or about to be tried) is saved, as the Send
-   * toast already said: never "Sending…" for a report that waits for the connection.
+   * What a local pin and its card say about its send: only a send that didn't go (failed, or saved
+   * for later). One on its way (held for Undo, being prepared, uploading or retrying) or sent shows
+   * nothing: the pin looks sent from Send on. While the browser is offline a send
+   * that hasn't gone yet is saved, as the Send toast already said.
    */
-  private shownState(pinId: string): SendJob['state'] | null {
+  private shownState(pinId: string): LocalState | null {
     const job = this.jobOf(pinId);
     if (!job) return null;
-    return job.state === 'sending' && browserOffline() ? 'saved' : job.state;
+    // Saved only for a send offline at Send (the person was told so then); online at Send, nothing shows.
+    if (job.state === 'sending') return browserOffline() && job.offlineAtSend ? 'saved' : null;
+    return job.state === 'sent' ? null : job.state;
   }
 
   /** A pin's click: the thread; a pin sent from this page shows its card until it's in. */
@@ -1803,7 +1994,11 @@ class Session {
       return;
     }
     if (this.isYours(pin.id)) {
-      this.openYoursBox(true);
+      // The sample "Your feedback" box only until its pin is on the server: then its real thread.
+      const y = this.yours;
+      const sid = y ? (y.serverId ?? this.jobOf(y.localId)?.serverId ?? null) : null;
+      if (sid) this.openPin({ ...pin, id: sid });
+      else this.openYoursBox(true);
       return;
     }
     const job = this.jobOf(pin.id);
@@ -1815,8 +2010,96 @@ class Session {
       this.openPin({ ...pin, id: job.serverId });
       return;
     }
+    // On its way (held for Undo, or uploading): its thread opens at once, as any of yours does.
+    if (!this.shownState(pin.id) && job.state === 'sending') {
+      this.openPin(pin, false, job);
+      return;
+    }
+    // A send that didn't go (failed, or saved for later): its card says so.
     const b = this.pins?.badge(pin.id);
     if (b) this.showCard(pin, b);
+  }
+
+  /**
+   * A pin sent from this page: the server's ID once it's in; null when it never goes in (failed,
+   * saved for later, undone or gone). Looked at every ID_POLL_MS, for ID_WAIT_MS at most.
+   */
+  private waitId(job: SendJob, pastEnd = false): Promise<string | null> {
+    const t0 = Date.now();
+    return new Promise((resolve) => {
+      const look = (): void => {
+        if (job.serverId) return resolve(job.serverId);
+        const never = job.over || (job.deleted && job.quiet) || job.state === 'failed' || job.state === 'saved' || (job.state === 'sent' && !job.serverId);
+        // A delete waits past the end of pin mode too (the upload goes on in the background).
+        if (never || (this.ended && !pastEnd) || Date.now() - t0 > (pastEnd ? 5 * ID_WAIT_MS : ID_WAIT_MS)) return resolve(null);
+        window.setTimeout(guard('upload', look), ID_POLL_MS);
+      };
+      look();
+    });
+  }
+
+  /**
+   * Delete, from the thread of a pin sent from this page whose server copy isn't in yet. Held for
+   * Undo: the same as Undo, so nothing is sent (the comment field doesn't come back). Uploading: the
+   * pin goes now, and the feedback is deleted once it's in, with nothing shown; a send that then
+   * never goes in is taken out of the outbox, so it never goes.
+   */
+  private deleteLocal(job: SendJob): boolean {
+    if (this.held?.job === job) {
+      this.closeThread();
+      this.undo(true);
+      return true;
+    }
+    // Failed, saved, or waiting between quiet tries (nothing on its way): it never goes now, as Discard.
+    if (job.state === 'failed' || job.state === 'saved' || job.quiet) {
+      // It didn't go (its thread stayed open as it failed or was saved): it never will, as Discard.
+      this.closeThread();
+      job.over = true;
+      this.jobs = this.jobs.filter((j) => j !== job);
+      const key = job.item?.key;
+      if (key) this.go(outbox().drop(key));
+      this.ctx.emit('submitDiscarded');
+      safe(() => this.drawPins());
+      this.renderNotice();
+      return true;
+    }
+    if (job.state !== 'sending') return false;
+    job.deleted = true;
+    this.closeThread();
+    this.jobs = this.jobs.filter((j) => j !== job);
+    // Out of this browser's unsent feedback now: leaving the page meanwhile never sends it later.
+    // A send already on its way goes on (and is deleted once in).
+    const key = job.item?.key;
+    if (key) this.go(outbox().drop(key));
+    safe(() => this.drawPins());
+    this.go(this.deleteWhenIn(job));
+    return true;
+  }
+
+  private async deleteWhenIn(job: SendJob): Promise<void> {
+    const id = await this.waitId(job, true);
+    if (!id) {
+      // Never went in: it never goes (the outbox would send it once back online).
+      const key = job.item?.key;
+      if (key) await outbox().drop(key);
+      return;
+    }
+    keepGone(id);
+    this.pinList = this.pinList.filter((p) => p.id !== id);
+    if (!this.ended) safe(() => this.drawPins());
+    for (let i = 0; i < DELETE_TRIES; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, 1000 * i));
+      const r = await api.deleteFeedback(this.ctx, id).catch(() => ({ ok: false as const }));
+      if (r.ok) {
+        // Deleted: a pins list asked for after now no longer has it (one asked before may still).
+        if (gone.has(id)) gone.set(id, Date.now());
+        // As a Delete in the thread counts it.
+        this.ctx.emit('commentDeleted');
+        safe(() => this.preview.drop(id));
+        return;
+      }
+    }
+    // It couldn't be deleted: it stays off this page; a later look (a reload) shows it again.
   }
 
   /** A pin sent from this page shows its card (its send's state) at once, until it's in. */
@@ -1889,6 +2172,8 @@ class Session {
     // archived): the samples don't join it.
     if (this.jobs.length || this.pinList.length) return;
     this.samples = samplePins();
+    // Their boxes' chunk loads now (split.ts), so a box opens at once when it's asked for.
+    void loadSamples();
     // After the bar, as the tip is (the label sits above both, on the bar's side).
     this.samplesTag = samplesLabel();
     this.layer.append(this.samplesTag);
@@ -1921,6 +2206,11 @@ class Session {
     return (this.pins?.orderedIds() ?? []).filter((id) => !isSampleId(id));
   }
 
+  /** The sample "Your feedback" box is what's open (not its pin's real thread, once it's in). */
+  #yoursBoxOpen(): boolean {
+    return this.yoursBox !== null && this.isYours(this.threadPin);
+  }
+
   /** Whether `id` is the pin of your first Send's sample 🔥 and reply (its local or server ID). */
   private isYours(id: string | null): boolean {
     const y = this.yours;
@@ -1937,14 +2227,52 @@ class Session {
     placeNear(box, pt ? { x: pt.x, y: pt.y + this.barH } : null, this.phone, innerWidth, foot - 8 - reserve);
   }
 
+  /**
+   * Runs `open` with the samples' boxes' chunk (split.ts): at once when it's in (as before the
+   * split; it loads as the samples show), else once it has loaded, with the screen as it was
+   * meanwhile. Dropped if the person moved on while it loaded: pintiv closed, a pin opened, a
+   * comment field, a drawing or a box opened or closed, another box asked for since (only the
+   * latest opens: a double click opens one), or `still` says it no longer applies. A chunk that
+   * can't load leaves the screen as it was, with the note (`quiet`: without it, for a box the person
+   * didn't ask for); the next ask tries again.
+   */
+  private withSamples(open: (m: SamplesChunk) => void, still: () => boolean, quiet = false): void {
+    const ask = ++this.#samplesAsk;
+    const now = samplesLoaded();
+    if (now) {
+      open(now);
+      return;
+    }
+    const was = { navs: this.navs, composer: this.composer, drawing: this.drawing, thread: this.thread };
+    settle(
+      'sheet',
+      loadSamples().then((m) => {
+        if (this.ended || ask !== this.#samplesAsk) return;
+        if (this.navs !== was.navs || this.composer !== was.composer || this.drawing !== was.drawing || this.thread !== was.thread || !still()) return;
+        if (!m) {
+          if (!quiet) this.splitFailed(SPLIT_TEXT.failed);
+          return;
+        }
+        open(m);
+      }),
+    );
+  }
+
   /** A sample's thread, from its local words: no request, nothing kept. */
   private openSamplePin(pin: Pin, n: 1 | 2 | 3): void {
     const sb = this.sandbox;
     if (!sb) return;
+    this.withSamples(
+      (m) => this.openSampleBox(m.openSample, pin, n, sb),
+      () => this.sandbox === sb && this.samples.some((p) => p.id === pin.id),
+    );
+  }
+
+  private openSampleBox(openSample: SamplesChunk['openSample'], pin: Pin, n: 1 | 2 | 3, sb: { team: string; app: string }): void {
     this.navs++;
     this.closeCard();
     if (this.composer) this.closeComposer();
-    safe(() => this.drawing?.close());
+    this.closeDrawing();
     safe(() => this.thread?.close());
     this.thread = null;
     this.threadPin = pin.id;
@@ -1971,11 +2299,21 @@ class Session {
     const y = this.yours;
     const sb = this.sandbox;
     if (!y || !sb) return;
+    // Opened at Send without being asked for: a chunk that can't load just leaves it out (the
+    // "Sent" toast stays as it is); a click on their pin then tries again.
+    this.withSamples(
+      (m) => this.openYoursNow(m.openYours, y, sb, focus),
+      () => this.yours === y && this.sandbox === sb,
+      !focus,
+    );
+  }
+
+  private openYoursNow(openYours: SamplesChunk['openYours'], y: NonNullable<Session['yours']>, sb: { team: string; app: string }, focus: boolean): void {
     const id = y.serverId && !this.jobOf(y.localId) ? y.serverId : y.localId;
     this.navs++;
     this.closeCard();
     if (this.composer) this.closeComposer();
-    safe(() => this.drawing?.close());
+    this.closeDrawing();
     safe(() => this.thread?.close());
     this.thread = null;
     this.threadPin = id;
@@ -2048,7 +2386,7 @@ class Session {
 
   /**
    * A reaction they give their own report from its box (a chip, or a pick from its ☺), as its real
-   * thread gives it: on screen at once, then the request (👍 is the report's upvote); a refusal
+   * thread gives it: on screen at once, then the request (👍 too: a reaction); a refusal
    * puts the screen back. Before the report has its server ID (held for Undo, or on its way), it
    * waits and goes once the ID is in.
    */
@@ -2097,9 +2435,8 @@ class Session {
 
   private sendYours(y: NonNullable<Session['yours']>, id: string, emoji: string, want: boolean, from: ReactionFrom): void {
     y.busy.add(emoji);
-    const up = isUpvoteEmoji(emoji);
-    const req = up ? api.upvote(this.ctx, id, want, from === 'chip' ? undefined : from) : api.react(this.ctx, id, emoji, want, from);
-    void req
+    void api
+      .react(this.ctx, id, emoji, want, from)
       .then((r) => {
         y.busy.delete(emoji);
         if (this.ended) return;
@@ -2108,8 +2445,7 @@ class Session {
           if (this.yours === y) this.yoursBox?.setMine(y.mine);
           return;
         }
-        if (up) this.ctx.emit(want ? 'pinUpvoted' : 'pinUnupvoted', { from: from === 'chip' ? 'box' : 'picker' });
-        else this.ctx.emit(want ? 'reactionAdded' : 'reactionRemoved', { emoji, on: 'feedback', from });
+        this.ctx.emit(want ? 'reactionAdded' : 'reactionRemoved', { emoji, on: 'feedback', from });
         // The hover card's kept copy of the report is stale.
         safe(() => this.preview.drop(id));
       })
@@ -2123,7 +2459,7 @@ class Session {
     const y = this.yours;
     if (!y) return;
     for (const t of y.timers.splice(0)) clearTimeout(t);
-    if (this.isYours(this.threadPin)) this.closeThread();
+    if (this.#yoursBoxOpen()) this.closeThread();
     if (forget) this.yours = null;
   }
 
@@ -2150,7 +2486,32 @@ class Session {
     return this.phone ? 'top_right' : 'bar';
   }
 
+  // The filters' chunk loads the first time (split.ts): the screen stays as it is until it's in, and
+  // a click meanwhile opens nothing more. Closed, or on to something else (another pin, the
+  // composer, drawing, My feedback) while it loaded: nothing to open. A chunk that can't load leaves
+  // the screen as it was, with the note; the next click tries again.
   private showFilters(): void {
+    const btn = this.filterBtn?.el;
+    if (!btn || !this.filters || !this.filterDefaults || this.filtersPanel || this.filtersLoading) return;
+    const navs = this.navs;
+    const { composer, drawing, myFeedback } = this;
+    this.filtersLoading = true;
+    settle(
+      'pins',
+      loadFiltersPanel().then((m) => {
+        this.filtersLoading = false;
+        if (this.ended || this.navs !== navs || this.composer !== composer || this.drawing !== drawing || this.myFeedback !== myFeedback) return;
+        if (this.filterBtn?.el !== btn || !btn.isConnected || this.filtersPanel) return;
+        if (!m) {
+          this.splitFailed(SPLIT_TEXT.failed);
+          return;
+        }
+        this.openFiltersPanel(m.openFilters);
+      }),
+    );
+  }
+
+  private openFiltersPanel(openFilters: typeof OpenFilters): void {
     const btn = this.filterBtn?.el;
     const state = this.filters;
     const d = this.filterDefaults;
@@ -2183,13 +2544,87 @@ class Session {
     });
   }
 
-  /** A pin's thread, beside the pin (a sheet on a phone). */
-  private openPin(pin: Pin, stepped = false): void {
+  /**
+   * A thread opens with `run` once its chunk is in (thread-split.ts): at once when
+   * it already is, as before the split; else what's on screen stays as it is while it loads. The
+   * latest request wins: a newer one, or anything opened or closed meanwhile (pintiv itself, another
+   * pin or sample, the list, the composer, the drawing, the filters, a thread), drops it. A chunk
+   * that can't load says so as a thread that can't load does, and leaves the pin or the list as it was.
+   */
+  private withThread(run: (open: OpenThread) => void): void {
+    const ask = ++this.threadAsks;
+    const now = threadLoaded();
+    if (now) return run(now.openThread);
+    const scene = this.threadScene();
+    const peeks = this.#pointerPeeks;
+    settle(
+      'thread',
+      loadThread().then((m) => {
+        if (ask !== this.threadAsks || this.ended || this.threadScene().some((v, i) => v !== scene[i])) return;
+        if (!m) return this.splitFailed(THREAD_TEXT.loadFailed);
+        run(m.openThread);
+        // Hover events that came while it loaded come after the thread opens when it opens at once.
+        if (this.#pointerPeeks !== peeks) this.#rePeek();
+      }),
+    );
+  }
+
+  /**
+   * After a thread that waited for its chunk opens, when hover events came while it loaded: the pin
+   * still under the mouse peeks again, as when the thread opens at once. There, those events (a
+   * browser's hover after the click) come after the thread took focus (whose focusout hides the
+   * move tip), and show "Your pin · Drag to move" again; here they came before that focusout.
+   */
+  #rePeek(): void {
+    const at = this.#pointerPeek;
+    if (!at || !at.badge.isConnected || this.ended) return;
+    try {
+      if (!at.badge.matches(':hover')) return;
+    } catch {
+      return;
+    }
+    safe(() => this.#peek?.(at.pin, at.badge, 'pointer'));
+  }
+
+  /** What a thread waiting for its chunk opens over: when any of it changed, the person moved on. */
+  private threadScene(): readonly unknown[] {
+    return [this.navs, this.stage, this.thread, this.threadPin, this.composer, this.drawing, this.#drawTurns, this.filtersPanel, this.myFeedback];
+  }
+
+  /**
+   * A pin's thread, beside the pin (a sheet on a phone); its chunk loads the first time (withThread).
+   * `job`: a pin sent from this page whose server copy isn't in yet, shown from its own words.
+   */
+  private openPin(pin: Pin, stepped = false, job: SendJob | null = null): void {
+    this.withThread((open) => this.openPinWith(open, pin, stepped, job));
+  }
+
+  /** A pin sent from this page, as its thread shows it before the server's copy is in. */
+  private localThread(job: SendJob): Thread {
+    const p = job.pin;
+    return {
+      id: p.id,
+      author: 'you',
+      comment: job.comment,
+      statusId: null,
+      type: null,
+      version: p.version,
+      createdAt: p.createdAt ?? new Date().toISOString(),
+      upvotes: 0,
+      upvoted: false,
+      reactions: [],
+      editedAt: null,
+      replies: [],
+      editable: true,
+    };
+  }
+
+  private openPinWith(openThread: OpenThread, pin: Pin, stepped: boolean, job: SendJob | null = null): void {
     const { ctx } = this;
     this.navs++;
     this.closeCard();
     if (this.composer) this.closeComposer();
-    safe(() => this.drawing?.close());
+    this.closeDrawing();
     safe(() => this.thread?.close());
     this.threadPin = pin.id;
     this.pins?.select(pin.id);
@@ -2204,8 +2639,14 @@ class Session {
       phone: this.phone,
       feedbackId: pin.id,
       preview: pin,
+      // What's already known shows at once: a pin on its way, from its own words; else the hover
+      // card's kept copy (none: it loads, with nothing to see meanwhile).
+      initial: job ? this.localThread(job) : this.preview.cached(pin.id),
+      load: (signal) => this.preview.request(pin.id, signal),
+      ...(job ? { serverId: () => this.waitId(job), onDelete: () => this.deleteLocal(job) } : {}),
       place: (box) => {
-        const pt = this.pins?.pinPoint(pin.id);
+        // A pin on its way: beside the server's copy once that's in its place.
+        const pt = this.pins?.pinPoint(pin.id) ?? (job?.serverId ? this.pins?.pinPoint(job.serverId) : null);
         if (pt) positionBeside(box, pt, this.barH);
         else centerBox(box);
       },
@@ -2214,23 +2655,28 @@ class Session {
       canArchive: this.canArchive(),
       onClose: () => this.closeThread(),
       // The hover card's kept copy of this thread is stale.
-      onMutated: () => this.preview.drop(pin.id),
-      onDeleted: () => {
+      onMutated: () => {
+        this.preview.drop(pin.id);
+        if (job?.serverId) this.preview.drop(job.serverId);
+      },
+      onDeleted: (id) => {
         this.closeThread();
-        this.pinList = this.pinList.filter((p) => p.id !== pin.id);
+        this.pinList = this.pinList.filter((p) => p.id !== pin.id && p.id !== id);
+        // A pin sent from this page goes with it (its local copy, whether or not its server copy was listed yet).
+        this.jobs = this.jobs.filter((j) => j !== job && j.serverId !== id && j.serverId !== pin.id);
         safe(() => this.drawPins());
         this.go(this.loadPins(), false, 'pins');
       },
       // Archived (for this person only): the pin leaves the page at once, with Undo on a toast. Its
       // thread may have closed already (or another pin's opened) while the request was on its way.
       // A pin sent from this page whose server copy isn't listed yet goes too (its local job).
-      onArchived: () => {
-        if (this.threadPin === pin.id) this.closeThread();
-        this.pinList = this.pinList.filter((p) => p.id !== pin.id);
-        this.jobs = this.jobs.filter((j) => j.serverId !== pin.id);
+      onArchived: (id) => {
+        if (this.threadPin === pin.id || this.threadPin === id) this.closeThread();
+        this.pinList = this.pinList.filter((p) => p.id !== pin.id && p.id !== id);
+        this.jobs = this.jobs.filter((j) => j.serverId !== pin.id && j.serverId !== id && j !== job);
         safe(() => this.drawPins());
         this.go(this.loadPins(), false, 'pins');
-        this.archivedNow(pin.id, who);
+        this.archivedNow(id, who);
       },
       onChange: (st) => {
         pin.upvotes = st.upvotes;
@@ -2343,7 +2789,7 @@ class Session {
     safe(() => this.tools?.setTool(next));
     if (changed && via === 'bar') this.ctx.emit('pinModeToolPicked', { tool: next });
     if (next === 'comment') {
-      safe(() => this.drawing?.close());
+      this.closeDrawing();
       this.bringBack();
       return;
     }
@@ -2353,7 +2799,37 @@ class Session {
       this.aside = [this.composer, this.layer.querySelector<HTMLElement>('[data-pintiv=composer-scrim]')].filter((e): e is HTMLElement => !!e);
       for (const e of this.aside) e.hidden = true;
     }
-    if (this.drawing) return;
+    // Open, or on its way (another drawing tool picked meanwhile is the model's tool when it opens).
+    if (this.drawing || this.#drawWaiting) return;
+    // The surface is its own chunk (split.ts): once loaded it opens at once; the first time, the
+    // page stays as it is until it's in.
+    const chunk = drawingLoaded();
+    if (chunk) {
+      this.openSurface(chunk.openDrawing, stage);
+      return;
+    }
+    const turn = (this.#drawWaiting = ++this.#drawTurns);
+    settle(
+      'draw',
+      loadDrawing().then((m) => {
+        // Comment, a thread or the end of pin mode came meanwhile: nothing to open.
+        if (this.#drawWaiting !== turn) return;
+        this.#drawWaiting = 0;
+        if (this.ended || this.stage !== stage || this.drawing || this.tool === 'comment') return;
+        if (!m) {
+          // Couldn't load (offline, blocked): back to Comment, as when the surface closes.
+          this.bringBack();
+          this.drawingClosed();
+          this.splitFailed(SPLIT_TEXT.failed);
+          return;
+        }
+        this.openSurface(m.openDrawing, stage);
+      }),
+    );
+  }
+
+  /** The drawing surface over the page, for the picked drawing tool (its chunk loaded). */
+  private openSurface(openDrawing: typeof DrawingChunk.openDrawing, stage: HTMLElement): void {
     this.closeThread();
     safe(() => this.filtersPanel?.close());
     // A new drawing's marks are kept at the page's scroll now.
@@ -2384,14 +2860,28 @@ class Session {
       onClose: () => {
         stage.removeEventListener('wheel', wheel);
         if (this.drawing === handle) this.drawing = null;
-        if (this.tool !== 'comment') {
-          this.tool = 'comment';
-          safe(() => this.tools?.setTool('comment'));
-        }
-        this.composerDraw?.set(this.drawModel.marks.length > 0);
+        this.drawingClosed();
       },
     });
     this.drawing = handle;
+  }
+
+  /** The drawing went (or never opened): the bar back on Comment, the field's Draw switch off when no marks. */
+  private drawingClosed(): void {
+    if (this.tool !== 'comment') {
+      this.tool = 'comment';
+      safe(() => this.tools?.setTool('comment'));
+    }
+    this.composerDraw?.set(this.drawModel.marks.length > 0);
+  }
+
+  /** The drawing surface goes (its marks stay); one still waiting for its chunk won't open. */
+  private closeDrawing(): void {
+    if (this.#drawWaiting) {
+      this.#drawWaiting = 0;
+      this.drawingClosed();
+    }
+    safe(() => this.drawing?.close());
   }
 
   /**
@@ -2441,7 +2931,7 @@ class Session {
 
   /** The field's Draw switch (and the review's Draw): the last drawing tool, or back to Comment. */
   private toggleDrawing(): void {
-    if (this.drawing) {
+    if (this.drawing || this.#drawWaiting) {
       this.pickTool('comment', 'field');
       return;
     }
@@ -2480,14 +2970,15 @@ class Session {
    */
   private onPointerDown(e: PointerEvent): void {
     const stage = this.stage;
-    if (!stage || e.button !== 0 || this.drawing) return;
+    // While the drawing's chunk loads (a drawing tool picked), a press drops no pin either.
+    if (!stage || e.button !== 0 || this.drawing || this.#drawWaiting) return;
     this.gesture?.();
     this.gesture = null;
     this.tapPending = null;
     // A click beside an open thread closes it (a new pin takes the next click). Your feedback's
     // sample box (opened by pintiv at Send, nothing typed in it) gives way to the new pin at once:
     // drop() closes it, as with a live key, where no box is open after Send.
-    if (this.thread && !this.isYours(this.threadPin)) {
+    if (this.thread && !this.#yoursBoxOpen()) {
       this.closeThread();
       return;
     }
@@ -2496,7 +2987,7 @@ class Session {
     if (e.pointerType === 'touch') {
       const id = e.pointerId;
       this.tapPending = (u) => {
-        if (this.ended || this.drawing || !this.stage || u.pointerId !== id) return;
+        if (this.ended || this.drawing || this.#drawWaiting || !this.stage || u.pointerId !== id) return;
         // Moved further than a tap: not one (a browser that didn't take it for a scroll).
         if (Math.hypot(u.clientX - e.clientX, u.clientY - e.clientY) > TAP_SLOP) return;
         if (this.composer) this.closeComposer();
@@ -2569,7 +3060,7 @@ class Session {
    */
   private onStageKey(e: KeyboardEvent): void {
     const stage = this.stage;
-    if (!stage || e.target !== stage || e.isComposing) return;
+    if (!stage || e.target !== stage || e.isComposing || this.#drawWaiting) return;
     if (!this.cursor) {
       if (e.key === 'Enter' && !this.composer) {
         e.preventDefault();
@@ -2623,7 +3114,7 @@ class Session {
     // The first click: the tip fades.
     this.fadeTip();
     // A sample's box (or your feedback's) gives way to the new pin's field, however it was dropped.
-    if (isSampleId(this.threadPin) || this.isYours(this.threadPin)) this.closeThread();
+    if (isSampleId(this.threadPin) || this.#yoursBoxOpen()) this.closeThread();
     // A new pin while a send is held: the held one goes now.
     safe(() => this.commitHeld());
     const pin = droppedPin();
@@ -2737,7 +3228,7 @@ class Session {
     );
     if (tray) f.trayBox.append(tray.el);
     // "Powered by pintiv" stays where the comment is written, unless the project turned it off.
-    if (ctx.config.poweredBy) box_.append(h('div', { class: 'pv-fpowered' }, powered()));
+    if (ctx.config.poweredBy) box_.append(h('div', { class: 'pv-fpowered' }, powered(referralUrlOf(ctx.config.branding))));
     // The field's switches: Screenshot (always on: its review), Images, Draw, Updates.
     const shotChip = chip({
       icon: CHIP_ICONS.shot,
@@ -3332,6 +3823,7 @@ class Session {
       epoch: outbox().epoch(),
       offlineAtSend: browserOffline(),
       at: (this.lastSendAt = Math.max(Date.now(), this.lastSendAt + 1)),
+      comment: s.comment,
     };
     this.jobs.push(job);
     safe(() => this.drawPins());
@@ -3448,12 +3940,24 @@ class Session {
     if (stage) safe(() => drawOverlay(stage, this.drawModel));
   }
 
-  /** Undo: nothing was sent; the field reopens at its pin with the text and the images. */
-  private undo(): void {
+  /**
+   * Undo: nothing was sent; the field reopens at its pin with the text and the images. `deleted`:
+   * Delete from its thread during the hold, the same as Undo but the pin and its comment go (no
+   * field, no marks back).
+   */
+  private undo(deleted = false): void {
     const held = this.held;
     if (!held || this.ended) return;
     this.held = null;
     clearTimeout(held.timer);
+    held.job.over = true;
+    // Its thread (opened in the hold) goes with it.
+    if (this.threadPin === held.job.pin.id) this.closeThread();
+    if (deleted) {
+      // Undo's own click closes its toast; Delete's doesn't.
+      safe(() => this.sentToast?.close());
+      this.sentNote = null;
+    }
     this.sentToast = null;
     // Nothing is sent: its job takes it out of the outbox and lets its lease go.
     held.decide(false);
@@ -3463,6 +3967,13 @@ class Session {
     if (this.yoursLeft?.localId === held.job.pin.id) this.yoursLeft = null;
     safe(() => this.drawPins());
     this.ctx.emit('commentUndone');
+    if (deleted) {
+      // Nothing reopens: the drop's capture and the images' previews are freed here.
+      held.snap.capP.then((c) => c && freeCanvas(c.canvas), () => undefined);
+      for (const i of held.images) safe(() => revokeImage(i));
+      this.pins?.schedule();
+      return;
+    }
     const stage = this.stage;
     if (!stage) return;
     // The held send's marks are the page's drawing again (with any drawn since).
@@ -3624,7 +4135,6 @@ class Session {
     let cap: Capture | null = null;
     let hides: ReturnType<DrawingModel['hideRects']> = [];
     let drawn: AnnotationMark[] = [];
-    let painted: DrawMark[] = [];
     let viewShot: (ShotMeta & { anchor: WebAnchor | null }) | null = null;
     let item: OutboxItem | null = null;
     const imgs = s.images.slice(0, 3);
@@ -3657,15 +4167,13 @@ class Session {
       // The drop's viewport capture (taken as the pin was dropped), unless the screenshot was removed.
       cap = s.removed ? null : await s.capP.catch(() => null);
       hides = cap ? s.marks.hideRects(cap.scale, cap.scale) : [];
+      // Every mark goes as meta.annotations, whatever its color: none is painted.
       drawn = cap ? fitBesideBox(s.marks.encode(cap.viewportW, cap.viewportH), s.box !== null) : [];
-      // Marks in colors meta.annotations can't carry (orange, green, black, a custom one) are
-      // painted into the pixels instead.
-      painted = cap ? s.marks.painted : [];
       // Hidden areas are burned into a copy of the screenshot's pixels before it's encoded (never
       // sent as marks); a copy that can't be made sends no screenshot at all.
       let jpeg: Blob | null = null;
-      if (cap && (hides.length || painted.length)) {
-        const burned = burnedCopy(cap.canvas, hides, painted.length ? { marks: painted, scale: cap.scale } : null);
+      if (cap && hides.length) {
+        const burned = burnedCopy(cap.canvas, hides);
         jpeg = burned ? await toJpeg(burned, max).catch(() => null) : null;
         // The thumbnail is of the copy that's uploaded (hides burned in), never of cap.canvas.
         if (burned && jpeg && report) report.thumbnail = thumbOf(burned);
@@ -3723,15 +4231,14 @@ class Session {
       job.item = free;
       await ob.keep(free, job.epoch);
     }
-    // Any hide stroke, or a painted mark: the drop's viewport screenshot with them burned in, never
-    // the full page.
-    const entry = item && cap && viewShot && !hides.length && !painted.length ? this.fullFor(s.gen, cap.hiding) : null;
+    // Any hide stroke: the drop's viewport screenshot with it burned in, never the full page.
+    const entry = item && cap && viewShot && !hides.length ? this.fullFor(s.gen, cap.hiding) : null;
     if (entry) entry.users++;
     try {
       const f = entry ? await entry.full : null;
       if (item && cap && viewShot && entry && f && f.mode !== 'viewport' && !ob.stale(job.key, job.epoch)) {
         const out = await this.heavy(() => fullShot(f, cap, { p: s.p, box: s.box, drawn, hides, at: s.at }, max), null);
-        if (out && !ob.stale(job.key, job.epoch)) {
+        if (out && !ob.stale(job.key, job.epoch) && !job.deleted) {
           // The viewport version is still this page's to send (not taken by another tab or page)?
           if (!(await ob.reclaim(job.key))) {
             this.leaveToOther(job);
@@ -3765,6 +4272,16 @@ class Session {
   private async deliver(job: SendJob, kept = false): Promise<void> {
     const { ctx } = this;
     const ob = outbox();
+    // This send is this page's now (the outbox's own changes are for jobs waiting between tries).
+    job.quiet = false;
+    // Deleted from its thread before it went: it never goes.
+    if (job.deleted) {
+      job.over = true;
+      if (job.item) await ob.drop(job.item.key);
+      ob.release(job.item?.key ?? job.key);
+      ob.release(job.key);
+      return;
+    }
     job.state = 'sending';
     job.refused = null;
     this.restyle();
@@ -3818,7 +4335,11 @@ class Session {
       job.state = 'sent';
       // Null when the server had it already (sent by another page): the pins list brings it.
       job.serverId = r.id;
-      this.jobEmit(job, 'submitted');
+      // Deleted from its thread meanwhile: its server copy never shows here (deleteWhenIn deletes it).
+      if (job.deleted && r.id) keepGone(r.id);
+      // A quiet try: it was saved first, so it counts as saved feedback sent (savedReportSent), as
+      // when the outbox sends it, not as a submission again.
+      if (!job.quietTries) this.jobEmit(job, 'submitted');
       this.tellSent(job, r.id);
     } else if (item && offlineResult(r)) {
       // No connection (no answer, or 408/429/5xx once the retries are spent): saved, and
@@ -3831,17 +4352,25 @@ class Session {
         return;
       }
       job.item = saved;
-      job.state = 'saved';
+      // Online at Send: it keeps looking sent, and it's tried again quietly. Offline at Send: saved, as before.
+      if (job.offlineAtSend) job.state = 'saved';
+      else {
+        job.state = 'sending';
+        job.quiet = true;
+        this.quietRetry(job);
+      }
       // The Saved pill: "Saved on your device. We'll send it when you're back online." (the Send toast said so already
       // when offline then).
-      if (!job.offlineAtSend) {
+      // (Once: not again on each quiet try.)
+      if (!job.offlineAtSend && !job.deleted && (job.quietTries ?? 0) <= 1) {
         safe(() => showPill('saved', 0, ctx.root));
         this.announce(OFFLINE_TEXT.saved);
       }
     } else {
       job.state = 'failed';
       job.refused = refusal(r.status, kept) ? refusedReason(r.status, r.code, (item?.images?.length ?? 0) > 0) : null;
-      this.jobEmit(job, 'submitFailed');
+      // A quiet try refused: counted as saved feedback refused (savedReportExpired), as by the outbox.
+      if (!job.quietTries) this.jobEmit(job, 'submitFailed');
     }
     if (this.ended) return;
     this.restyle();
@@ -3850,10 +4379,39 @@ class Session {
     if (job.state === 'sent') this.go(this.loadPins(), false, 'pins');
   }
 
+  /**
+   * A send online at Send that the server couldn't take, tried again after QUIET_RETRY_MS[n]: nothing
+   * shows (no submitRetried: nobody asked). Stops once it's in, gone, deleted or pin mode ends; past
+   * the last, the outbox sends it as any saved feedback.
+   */
+  private quietRetry(job: SendJob): void {
+    const n = job.quietTries ?? 0;
+    const wait = QUIET_RETRY_MS[n];
+    if (wait === undefined || this.ended) return;
+    job.quietTries = n + 1;
+    const timer = window.setTimeout(guard('upload', () => {
+      if (job.deleted) job.over = true;
+      if (this.ended || job.deleted || !job.quiet || job.state !== 'sending' || !this.jobs.includes(job)) return;
+      // Offline meanwhile: the outbox sends it once the browser is back.
+      if (browserOffline()) return this.quietRetry(job);
+      const ob = outbox();
+      const item = job.item;
+      // Another tab or page is sending it now: theirs to send.
+      if (item && !ob.lease(item.key)) return this.leaveToOther(job);
+      this.go(
+        (async () => {
+          if (item) await ob.keep(item, job.epoch);
+          await this.deliver(job, true);
+        })(),
+      );
+    }), wait);
+    this.cleanups.push(() => clearTimeout(timer));
+  }
+
   /** This page's saved sends that are no longer kept (another tab sent or dropped them): their pins follow. */
   private async recheckSaved(): Promise<void> {
     const ob = outbox();
-    for (const job of this.jobs.filter((j) => j.state === 'saved')) {
+    for (const job of this.jobs.filter((j) => j.state === 'saved' || j.quiet)) {
       const key = job.item?.key ?? job.key;
       if (ob.leasedElsewhere(key)) {
         // Another tab is sending it now: look again once it's done (its hint may not change again).
@@ -3864,12 +4422,13 @@ class Session {
         continue;
       }
       if (await ob.has(key)) continue;
-      if (job.state === 'saved' && this.jobs.includes(job)) this.goneElsewhere(job);
+      if ((job.state === 'saved' || job.quiet) && this.jobs.includes(job)) this.goneElsewhere(job);
     }
   }
 
   /** A send that's no longer kept (sent by another page, or discarded): its local pin goes; the pins list brings the server's. */
   private goneElsewhere(job: SendJob): void {
+    job.over = true;
     this.jobs = this.jobs.filter((j) => j !== job);
     if (this.ended) return;
     safe(() => this.drawPins());
@@ -3883,7 +4442,7 @@ class Session {
    * its own deliver()'s.
    */
   private onOutbox(c: OutboxChange): void {
-    const job = this.jobs.find((j) => j.state === 'saved' && (j.item?.key === c.key || j.key === c.key));
+    const job = this.jobs.find((j) => (j.state === 'saved' || j.quiet) && (j.item?.key === c.key || j.key === c.key));
     if (!job || c.kind === 'saved') return;
     if (c.kind === 'sent') {
       job.state = 'sent';
@@ -3914,6 +4473,7 @@ class Session {
 
   /** reset() ran: the send is gone, and so is its pin. */
   private cancelled(job: SendJob): void {
+    job.over = true;
     this.jobs = this.jobs.filter((j) => j !== job);
     if (this.ended) return;
     safe(() => this.drawPins());
@@ -3945,7 +4505,13 @@ class Session {
         // Still kept and nobody's sending it: the other one couldn't (no connection, so
         // it waits as saved, for the outbox to send when the browser is back online).
         const saved = await ob.markSaved(kept, job.epoch);
-        if (saved) {
+        if (saved && !job.offlineAtSend) {
+          // Online at Send: it keeps looking sent, tried again quietly.
+          job.item = saved;
+          job.state = 'sending';
+          job.quiet = true;
+          this.quietRetry(job);
+        } else if (saved) {
           job.item = saved;
           job.state = 'saved';
         } else {

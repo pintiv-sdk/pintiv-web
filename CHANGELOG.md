@@ -3,6 +3,99 @@
 All notable changes to the pintiv web SDK (`@pintiv/web` on npm). Versions follow
 [Semantic Versioning](https://semver.org); before 1.0.0, a minor version may change the public API.
 
+## [0.6.0] - 2026-12-23
+
+### Added
+
+- "Is this fixed for you?" When the team ships a fix for feedback someone sent (from this browser,
+  or as the same signed-in user), and they run that version (the site's `appVersion`), a card above
+  the pintiv button asks once: "Your feedback", their own comment (its first 140 characters), a line
+  with its date, version and screen ("You sent this Dec 14 · 3.2.1 · Checkout"), its thumbnail,
+  "The team fixed this in {version}. Is it fixed for you?", and "Yes, it's fixed", "Still
+  happening" and "Not now" (its ✕, Esc or a click outside count as Not now, and so does opening
+  feedback while it shows). Never in the page's first 5 seconds (or longer, as pintiv's settings
+  say), never while feedback is open (pinning feedback included), never over another pintiv screen,
+  and each ask at most once per page. Yes shows "Thanks! The team will see that it's fixed." for 3
+  seconds. Still happening turns the card into a short reply: "What's still wrong?" (optional, up to
+  1,000 characters), "Attach this screen ({version})" (on; the visible page, masked as every screenshot
+  is, with pintiv's own card left out) and "Send to the team". Yes and Still happening go to the
+  feedback's thread as the person's reply; Not now only puts the ask off. With no connection,
+  answers wait and go later, as feedback does. The card is 360 px wide, follows Appearance and
+  branding, is reachable with Tab, and focus goes back to the page when it closes. The ask is kept
+  in memory only; `reset()` forgets it. When pintiv's settings carry an ask, the feedback UI loads
+  without feedback being opened, to show it.
+- The card's date, version, screen and thumbnail come with the ask itself, so they show even when
+  My feedback is off; My feedback is read only for an older server that leaves them out. The
+  thumbnail loads once per card shown, with no cookies, no identity token and never from the
+  browser's cache; if it has expired, is gone or isn't ready (or doesn't load in 15 seconds), the
+  card shows without it.
+- New events: `reporterAskShown`, `reporterAskAnswered` (`answer`: `fixed` or `still_happening`)
+  and `reporterAskDismissed`, never with the comment, the text or the screenshot.
+- Every call to pintiv's API (not an error report) now carries the site's `appVersion` as the
+  `X-Pintiv-App-Version` header when it sets one. "Is this fixed for you?" needs it: without `appVersion`, the card never shows.
+- pintiv button style (App settings › Appearance and branding): with Icon only, the pintiv button
+  stays the pintiv icon in every state and never grows into the "Send feedback" or "Done" pill (on
+  hover, on focus or while pinning feedback); its tooltip says "Send feedback" ("Done" when on),
+  and its accessible name and the shortcut stay. Icon and label, the default, is as before. Nothing
+  to change on the site.
+- "Powered by pintiv" links to the organization's referral link when pintiv's settings carry one
+  (opened in a new tab, with no referrer). Without one, or with Show "Powered by pintiv" off, it is
+  as before.
+
+### Changed
+
+- 👍 is an ordinary reaction on every message, the feedback included: picking 👍 on someone's
+  feedback (in the emoji picker, its Frequently used row, its search or a chip) adds or takes back
+  a 👍 chip, with its own count, and counts toward the message's 20 different emoji. It no longer
+  upvotes: only the upvote box (and the similar-feedback line) does, and its count is the upvotes
+  alone. The 👍 chip now shows on the feedback in the hover preview and in "Your feedback" after
+  Send too. Picking 👍 sends `reactionAdded` or `reactionRemoved` (`emoji` 👍, `on` `feedback`);
+  `pinUpvoted` and `pinUnupvoted` now come only with `from` `box` or `similar` (never `picker`), so
+  a site that counts `pinUpvoted` may see fewer than with 0.5.0.
+- A pin you send looks sent at once: no pulse and no "Sending…" on it; the upload and its retries
+  happen out of sight. When the browser was online at Send but pintiv couldn't take the feedback,
+  pintiv tries again quietly (after 5, 15, 30, 60 and 120 seconds), then sends it as it sends saved
+  feedback; the pin keeps looking sent, and "Saved on your device. We'll send it when you're back
+  online." shows once. A pin shows something only when the send is refused ("Couldn't send") or
+  was saved offline.
+- A pin you just sent opens its thread at once on a click, with Edit, Archive (when on) and
+  Delete, before pintiv's server has it. Delete there works as Undo during Undo's 5 seconds; during
+  the upload the pin goes at once and the feedback is deleted once it arrives.
+- Your own pin's hover shows its hover card, as any pin's does (no upvote box on your own
+  feedback), ending "Click the pin to reply · Drag it to move"; "Your pin · Drag to move" is gone.
+- Threads open at once from what's already known, with no loading text (screen readers still hear
+  "Loading"); replies and reactions fill in as they arrive. Reply shows from the start and sends
+  once the thread is in. "Couldn't load this thread." with Try again shows only if loading fails
+  twice. When pinning feedback starts, the threads of the first 3 pins on screen are fetched ahead,
+  and a thread fetched for the hover card is reused for 60 seconds.
+- Drawn marks in any color (red, orange, yellow, green, blue, black, white or a custom color) are
+  sent as marks, so a drawing no longer limits the screenshot to the viewport: only Hide is painted
+  into the screenshot (and then only the viewport goes). The `sent` listener's `thumbnail` has Hide
+  areas burned in, never drawn marks. Needs a server that takes every mark color.
+- Smaller on open: the parts most opens never use (a pin's thread, My feedback, the filters,
+  Sample feedback, the drawing tools and preparing an attached image) load the first time each is
+  used, from files of their own (`pintiv-thread.js`, `pintiv-my-feedback.js`,
+  `pintiv-filters.js`, `pintiv-samples.js`, `pintiv-drawing.js` and `pintiv-images.js` beside
+  `pintiv.js`; chunks of the npm package). If one can't load, pintiv says so ("Couldn't load
+  this. Try again.", "Couldn't load this thread." or "Couldn't load your feedback.") and the next
+  try loads it. With a strict CSP, a `script-src` that lists files rather than the origin needs
+  them all. What loads with the page is unchanged.
+
+### Fixed
+
+- Screenshots draw the page's icon fonts (such as Material Symbols, or a font of private-use
+  icons) as icons, not as their names in words. When a screenshot is taken, the capture reads the
+  page's `@font-face` rules and fetches again, with CORS, the stylesheets it can't read and the
+  font files the page already loaded (usually from the browser's cache, with no Referer and no
+  cookies cross-origin), at most 24 faces, 6 MB a file and 12 MB in all, within 4 seconds; nothing
+  runs at page load. A font it can't fetch (a CSP or a host without CORS headers) isn't drawn: its
+  text draws in a fallback font and its icons are left out, their place kept empty, never drawn as
+  words. With a strict CSP, `connect-src` should list the origins of the page's stylesheets too.
+  The README says what's fetched again (Content Security Policy). The feedback UI is about 2.7 KB
+  gzipped larger.
+- The Team label in a thread is readable in the dark theme (light text on a dark violet chip,
+  whatever the accent color).
+
 ## [0.5.0] - 2026-12-17
 
 - People can move their own pin. Before Send (on a computer), hovering the new pin shows "Drag to

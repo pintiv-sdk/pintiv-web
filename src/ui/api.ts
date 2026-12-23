@@ -61,7 +61,7 @@ export interface Pin {
   viewport: FracRect | null;
   /** When its author last edited it (ISO 8601), or null when never (or the server didn't say). */
   editedAt: string | null;
-  /** The feedback's reactions: each emoji's count and whether the caller gave it (👍 is the upvote); empty when the server didn't say. */
+  /** The feedback's reactions: each emoji's count and whether the caller gave it (👍 too, never the upvotes); empty when the server didn't say. */
   reactions: Reaction[];
   /** Who wrote it, as the server gives it; absent from older servers (or malformed). */
   byline?: Byline;
@@ -73,8 +73,8 @@ export type ReactionKey = (typeof REACTION_KEYS)[number];
 
 /** The most bytes (UTF-8) one reaction's emoji takes. */
 export const MAX_REACTION_BYTES = 32;
-/** The most entries one comment's reactions list: 20 different emoji, and on the feedback 👍 (the upvote) too. */
-export const MAX_REACTIONS_LISTED = 21;
+/** The most entries one comment's reactions list: 20 different emoji (👍 among them; the upvotes aren't). */
+export const MAX_REACTIONS_LISTED = 20;
 /** Where a reaction was given, as the reaction routes take it (`from`, for analytics only). */
 export type ReactionFrom = 'chip' | 'picker' | 'frequent' | 'search';
 const REACTION_FROM: readonly string[] = ['chip', 'picker', 'frequent', 'search'];
@@ -180,6 +180,12 @@ export interface MyFeedbackItem {
   createdAt: string;
   /** Always "You" here (every item is the caller's own); absent from older servers. */
   byline?: Byline;
+  /**
+   * The link to the small JPEG of the masked screenshot (`thumbnailUrl`: signed, on the API's own
+   * host, minutes long), as sent when it's a URL of at most 2,048 characters; absent otherwise.
+   * Only "Is this fixed for you?" shows it (ui/fix-ask.ts, which checks it's on the API's host).
+   */
+  thumbnailUrl?: string;
 }
 
 /** An item of My feedback › Archived (`GET /v1/sdk/me/feedback?archived=true`): archived by the caller, hidden for them only. */
@@ -210,7 +216,7 @@ export type Result<T> =
   | { ok: true; value: T }
   | { ok: false; featureOff: boolean; status: number; code?: string };
 
-/** A reaction's answer on the feedback (SdkReactionState): every reaction now, with the upvotes (👍). */
+/** A reaction's answer on the feedback (SdkReactionState): every reaction now (👍 too), with the upvotes (the upvote route's alone). */
 export interface ReactionState {
   reactions: Reaction[];
   upvotes: number;
@@ -313,7 +319,7 @@ const fromQuery = (from: string | undefined): string => (from !== undefined && R
 
 /**
  * A comment's reactions, read leniently: any one emoji (at most 32 bytes) given at least once, each
- * once (the first kept), in the server's order; at most 21.
+ * once (the first kept), in the server's order; at most 20.
  */
 export function parseReactions(v: unknown): Reaction[] {
   if (!Array.isArray(v)) return [];
@@ -560,6 +566,7 @@ function myFeedbackItem(i: unknown): MyFeedbackItem | null {
     hasNewReply: i.hasNewReply === true,
     createdAt: at,
     ...withByline(i),
+    ...(typeof i.thumbnailUrl === 'string' && i.thumbnailUrl.length <= 2048 && /^https?:\/\//.test(i.thumbnailUrl) ? { thumbnailUrl: i.thumbnailUrl } : {}),
   };
 }
 
@@ -744,13 +751,12 @@ export const api = {
   /** With images (up to 3; more are left out): multipart, one `text` part and the `image` parts. */
   reply: (ctx: Ctx, feedbackId: string, replyText: string, images?: readonly Blob[]) =>
     call(ctx, 'POST', `/v1/sdk/feedback/${id(feedbackId)}/replies`, parseReplyCreated, replyBody(replyText, images)),
-  /** `from`: where it was given, when the picker gave it (the box sends none). */
-  upvote: (ctx: Ctx, feedbackId: string, on: boolean, from?: ReactionFrom) =>
-    call(ctx, on ? 'PUT' : 'DELETE', `/v1/sdk/feedback/${id(feedbackId)}/upvote${fromQuery(from)}`, parseUpvote),
-  /** A reaction on the feedback: any one emoji, percent-encoded (👍 is the upvote). A refusal carries its code (`reaction_limit`, `reaction_invalid`). */
+  /** The only way to upvote (the box, or the similar-feedback line); it sends no `from`. */
+  upvote: (ctx: Ctx, feedbackId: string, on: boolean) => call(ctx, on ? 'PUT' : 'DELETE', `/v1/sdk/feedback/${id(feedbackId)}/upvote`, parseUpvote),
+  /** A reaction on the feedback: any one emoji, percent-encoded (👍 too: a reaction, never the upvote). A refusal carries its code (`reaction_limit`, `reaction_invalid`). */
   react: (ctx: Ctx, feedbackId: string, emoji: string, on: boolean, from?: ReactionFrom) =>
     call(ctx, on ? 'PUT' : 'DELETE', `/v1/sdk/feedback/${id(feedbackId)}/reactions/${id(emoji)}${fromQuery(from)}`, parseReactionState),
-  /** A reaction on a reply (anyone's, the team's too): 👍 here is an ordinary reaction. */
+  /** A reaction on a reply (anyone's, the team's too). */
   reactReply: (ctx: Ctx, feedbackId: string, replyId: string, emoji: string, on: boolean, from?: ReactionFrom) =>
     call(ctx, on ? 'PUT' : 'DELETE', `/v1/sdk/feedback/${id(feedbackId)}/replies/${id(replyId)}/reactions/${id(emoji)}${fromQuery(from)}`, parseReplyReactionState),
   editFeedback: (ctx: Ctx, feedbackId: string, newText: string) =>

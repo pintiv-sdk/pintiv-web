@@ -35,6 +35,7 @@ export const UI_CSS = `
 .pv-note{display:flex;gap:6px;align-items:center;color:var(--pv-muted);font-size:12px;margin:12px 0 0}
 .pv-powered{display:flex;gap:5px;align-items:center;justify-content:center;color:var(--pv-muted);font-size:12px;margin-top:10px}
 .pv-powered b{color:var(--pv-ink);font-weight:700;letter-spacing:-.01em}
+.pv-powered a{display:inline-flex;gap:5px;align-items:center;color:inherit;text-decoration:none}.pv-powered a:hover b{text-decoration:underline}
 .pv-close-link{all:unset;display:block;text-align:center;color:var(--pv-link);font-weight:600;font-size:16px;padding:12px;cursor:pointer}
 /* Sheets on phones */
 .pv-sheet{position:fixed;left:0;right:0;bottom:0;top:auto;width:auto;max-width:none;max-height:85vh;border-radius:24px 24px 0 0;padding:8px 20px calc(16px + env(safe-area-inset-bottom));animation:pv-up .22s ease-out}

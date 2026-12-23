@@ -1,6 +1,6 @@
 {
   "name": "@pintiv/web",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "pintiv's web SDK: visual feedback for websites and web apps.",
   "license": "Apache-2.0",
   "author": "pintiv <support@pintiv.com>",

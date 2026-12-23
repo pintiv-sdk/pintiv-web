@@ -36,8 +36,8 @@ export function tokenSaysTester(token: string | null): boolean {
   try {
     const part = token?.split('.')[1];
     if (!part || part.length > 8192) return false;
-    const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
-    const claims = JSON.parse(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4))) as { tester?: unknown } | null;
+    // atob's forgiving base64 takes the token's part without its padding.
+    const claims = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/'))) as { tester?: unknown } | null;
     return claims?.tester === true;
   } catch {
     return false;

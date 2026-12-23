@@ -5,7 +5,7 @@
 // buffers), for cacheSeconds. What an open uses is asked for again on every open, so a change made
 // in the dashboard shows the next time feedback opens; and again when the tab comes back after a
 // while (FRESH_ON_RETURN_MS).
-import type { CoreContext, DiagnosticsPart, Entry, Launch, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckLink, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
+import type { AskLink, CoreContext, DiagnosticsPart, Entry, Launch, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
 import { launchFor, rectOf } from './launch.ts';
 import { featureOn, parseConfig } from './config.ts';
 import { buildKind, installId, renewInstallId, resolveApiBase, tokenSaysTester } from './net.ts';
@@ -152,10 +152,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
       }
       const s = settings;
       if (s?.diagnostics && !originRefused) {
-        Promise.resolve(ui || loadUi()).then((u) => u.report?.(apiBase, s.projectKey, where, e)).catch(() => undefined);
+        theUi().then((u) => u.report?.(apiBase, s.projectKey, where, e)).catch(() => undefined);
       }
     });
   }
+  /** The UI chunk, loaded once (a failed load is tried again on the next call). */
+  const theUi = (): Promise<UiModule> => Promise.resolve(ui || loadUi()).then((u) => (ui = u));
   /** Runs `fn` at a way into pintiv: what it throws stays in pintiv (fail). */
   const run = <T>(where: DiagnosticsPart, fn: () => T): T | undefined => safe(fn, (e) => fail(where, e));
   // As the server decides for a web call: a local host, or an identity token with tester: true.
@@ -195,13 +197,14 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     // Origin, so X-Pintiv-Build isn't sent.
     'X-Pintiv-Platform': 'web',
     'X-Pintiv-Sdk-Version': SDK_VERSION,
+    ...(settings?.appVersion ? { 'X-Pintiv-App-Version': settings.appVersion } : {}),
   });
 
   /**
    * For the UI chunk's counts: the config request's headers (no identity token), and when they may
    * go. Where people get stuck's chunk gets it too, with the config, the screen and the version.
    */
-  const usage: StuckLink = {
+  const usage: AskLink = {
     base: () => apiBase,
     headers: baseHeaders,
     on: () => !!(settings?.usageAnalytics && enabled && !originRefused && config?.enabled),
@@ -211,6 +214,9 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     screen: () => screen,
     appVersion: () => settings?.appVersion ?? null,
     emit,
+    // "Is this fixed for you?" (applyConfig): the site's masks, and the headers with the identity token.
+    mask: () => settings?.mask,
+    auth: headers,
   };
 
   function ensureHost(): ShadowRoot | null {
@@ -245,8 +251,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
           // Moving it: the UI chunk's (ui/move.ts, whose move() never throws),
           // loaded on the first press, Shift + arrow key or (the first time in this browser) hover.
           (e) =>
-            void (ui ? Promise.resolve(ui) : loadUi()).then(
-              (u) => (ui = u).move?.({ el: button?.el, key: spotKey(settings?.projectKey ?? ''), place: (p) => void ((spot = p), refreshButton()), emit }, e),
+            void theUi().then(
+              (u) => u.move?.({ el: button?.el, key: spotKey(settings?.projectKey ?? ''), place: (p) => void ((spot = p), refreshButton()), emit }, e),
               () => undefined,
             ),
         );
@@ -259,7 +265,9 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
       // once the UI loads, its own Branding sheet (ui/brand.ts, on .pv-launch) comes after them.
       (r.host as HTMLElement).style.cssText = HOST_CSS + (config?.buttonColors ?? '');
       button.setVisible(visible);
-      button.setOn(isOpen);
+      // Branding's button label, read from the branding as sent (no parsed field:
+      // the page-load budget): `icon_only` keeps it to the disc; absent or anything else, as before.
+      button.setOn(isOpen, (config?.branding as { buttonLabel?: unknown } | undefined)?.buttonLabel === 'icon_only');
     });
   }
 
@@ -317,6 +325,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     configAt = at;
     armErrors();
     armStuck();
+    // "Is this fixed for you?": the UI chunk's ask() decides when its card may show (src/ui/fix-ask.ts).
+    if (next.fixAsk && next.enabled && enabled) void theUi().then((u) => run('open', () => u.ask?.(usage)), () => undefined);
     if (!next.enabled && isOpen) ui?.close();
     refreshButton();
   }
@@ -332,9 +342,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         if (!raw || raw.base !== apiBase || raw.key !== settings?.projectKey || !(raw.until >= now)) return null;
         const parsed = parseConfig(raw.json);
         if (!parsed) return null;
-        // A copy written before `at` was kept: as old as cacheSeconds allows.
-        const at = typeof raw.at === 'number' && raw.at <= now ? raw.at : raw.until - parsed.cacheSeconds * 1000;
-        return { config: parsed, at };
+        // A copy without a valid `at` (written before it was kept) counts as old: asked for again when the tab comes back.
+        return { config: parsed, at: Math.min(Number(raw.at) || 0, now) };
       }) ?? null
     );
   }
@@ -406,12 +415,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         const parsed = parseConfig(json);
         // The config isn't the user's (but `updates`): a reset meanwhile drops only that.
         if (parsed) {
-          parsed.updates = gen === generation ? (json as SdkConfig).updates : undefined;
+          if (gen === generation) [parsed.updates, parsed.fixAsk] = [(json as SdkConfig).updates, (json as SdkConfig).fixAsk];
           parsed.updatesFor = who;
           safe(() =>
             sessionStorage.setItem(
               CONFIG_CACHE,
-              JSON.stringify({ base: apiBase, key: settings?.projectKey, at: Date.now(), until: Date.now() + parsed.cacheSeconds * 1000, json: { ...(json as SdkConfig), updates: undefined } }),
+              JSON.stringify({ base: apiBase, key: settings?.projectKey, at: Date.now(), until: Date.now() + parsed.cacheSeconds * 1000, json: { ...(json as SdkConfig), updates: undefined, fixAsk: undefined } }),
             ),
           );
           run('config', () => applyConfig(parsed));
@@ -448,7 +457,9 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     });
   }
 
-  const headers = (): Record<string, string> => ({ ...baseHeaders(), ...(identity ? { Authorization: `Bearer ${identity}` } : {}) });
+  function headers(): Record<string, string> {
+    return { ...baseHeaders(), ...(identity ? { Authorization: `Bearer ${identity}` } : {}) };
+  }
 
   const idle = (cb: () => void): void => {
     if (typeof requestIdleCallback === 'function') requestIdleCallback(cb, { timeout: 3000 });
@@ -472,17 +483,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
       const s = settings;
       if (!s || !config?.enabled || !enabled || originRefused || failed || !waiting(s)) return;
       const gen = generation;
-      idle(() => {
-        void (async () => {
-          try {
-            ui ??= await loadUi();
-            if (gen !== generation || !enabled || originRefused) return;
-            await ui.flushOutbox?.({ apiBase, projectKey: s.projectKey, headers, emit, fail }, trigger);
-          } catch {
-            // the chunk didn't load: the next trigger tries again
-          }
-        })();
-      });
+      // A chunk that doesn't load (or a flush that fails) is dropped: the next trigger tries again.
+      idle(() =>
+        void theUi()
+          .then((u) => (gen !== generation || !enabled || originRefused ? undefined : u.flushOutbox?.({ apiBase, projectKey: s.projectKey, headers, emit, fail }, trigger)))
+          .catch(() => undefined),
+      );
     });
   }
 
@@ -596,14 +602,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
           // A second init for the same project (after the script tag's autostart) adds what it
           // can still change: masks, events, keepQuery, the button's position. Anything else is ignored.
           if (options.projectKey !== settings.projectKey) return;
-          if (Array.isArray(options.mask)) {
-            const more = options.mask.filter((m) => typeof m === 'string');
-            settings = { ...settings, mask: [...new Set(settings.mask.concat(more))] };
-          }
-          if (typeof options.onEvent === 'function') settings = { ...settings, onEvent: options.onEvent };
-          if (options.keepQuery !== undefined) settings = { ...settings, keepQuery: options.keepQuery === true };
+          const s = (settings = { ...settings });
+          if (Array.isArray(options.mask)) s.mask = [...new Set(s.mask.concat(options.mask.filter((m) => typeof m === 'string')))];
+          if (typeof options.onEvent === 'function') s.onEvent = options.onEvent;
+          if (options.keepQuery !== undefined) s.keepQuery = options.keepQuery === true;
           if (position !== undefined) {
-            settings = { ...settings, position: parsePosition(position) };
+            s.position = parsePosition(position);
             refreshButton();
             if (isOpen) ui?.moved?.(spot ?? settings.position);
           }
@@ -681,8 +685,9 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         safe(armErrors);
         // Someone else is signed in: an open My feedback shows their waiting reports, not the last one's;
         // while open, the settings are asked for again with the new token (where updates go).
+        // Closed too, once there's a config: the new person's "Is this fixed for you?" comes with it.
         if (identity !== before) {
-          if (isOpen) void fetchConfig(true);
+          if (config) void fetchConfig(true);
           ui?.identityChanged?.();
         }
       });
@@ -692,7 +697,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         generation++;
         identity = null;
         // The person's update emails (the config's `updates`) are forgotten with them.
-        if (config) config.updates = undefined;
+        if (config) config.updates = config.fixAsk = undefined;
         armErrors();
         if (isOpen) ui?.close();
         isOpen = false;

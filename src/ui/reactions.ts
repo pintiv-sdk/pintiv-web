@@ -1,12 +1,10 @@
 // Reaction chips: one emoji, its count and whether it's yours, under a comment or a reply. A chip
-// shows from a count of 1; yours is outlined. On the feedback, 👍 is the upvote (its own box), so
-// the feedback's chips never show it; on a reply, 👍 is an ordinary chip. Pure list helpers (no
+// shows from a count of 1; yours is outlined. 👍 is an ordinary chip on every comment, the feedback
+// included (the feedback's upvote is its own box, a separate count). Pure list helpers (no
 // requests) for the thread's optimistic changes and the hover card's read-only chips.
 import { emojiKey, MAX_REACTIONS_LISTED, type Reaction } from './api.ts';
 import { h } from './dom.ts';
 
-/** 👍: on the feedback, the upvote. */
-export const UPVOTE_EMOJI = '👍';
 /** The most different emoji one comment takes (the server's 409 `reaction_limit` past it). */
 export const MAX_EMOJI_PER_COMMENT = 20;
 
@@ -15,17 +13,19 @@ export const REACTION_TEXT = {
 } as const;
 
 export const sameEmoji = (a: string, b: string): boolean => emojiKey(a) === emojiKey(b);
-export const isUpvoteEmoji = (e: string): boolean => sameEmoji(e, UPVOTE_EMOJI);
 
 const n0 = (n: number): number => Math.max(0, Math.floor(n) || 0);
 
 /** "🔥, 3": a chip's label (the screen reader names the emoji itself; aria-pressed says if it's yours). */
 export const reactionLabel = (emoji: string, count: number): string => `${emoji}, ${n0(count)}`;
 
-/** The chips a comment shows: only those given (a count of 1 or more), 👍 left out on the feedback. */
-export function shownReactions(list: readonly Reaction[] | undefined, feedback: boolean): Reaction[] {
+/**
+ * The chips a comment shows: only those given (a count of 1 or more), 👍 too; at most the 20 the
+ * server lists and one more being added past them (shown until the server refuses it).
+ */
+export function shownReactions(list: readonly Reaction[] | undefined): Reaction[] {
   if (!list || !Array.isArray(list)) return [];
-  return (list as readonly Reaction[]).filter((r) => n0(r.count) >= 1 && !(feedback && isUpvoteEmoji(r.emoji))).slice(0, MAX_REACTIONS_LISTED);
+  return (list as readonly Reaction[]).filter((r) => n0(r.count) >= 1).slice(0, MAX_REACTIONS_LISTED + 1);
 }
 
 /** Whether the caller gave `emoji` in `list`. */

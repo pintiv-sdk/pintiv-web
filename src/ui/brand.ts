@@ -104,6 +104,23 @@ export function brandingOf(raw: unknown): Branding {
   return { theme: themeOf(b.theme), light: hexOrNull(b.accentColor), dark: hexOrNull(b.accentColorDark) };
 }
 
+/** An organization's referral link: `https://pintiv.com/r/` and 8 characters of its code alphabet (no 0, 1, I, L or O). */
+const REFERRAL_URL = /^https:\/\/pintiv\.com\/r\/[2-9A-HJKMNP-Z]{8}$/;
+
+/**
+ * `branding.referralUrl` (the config's branding, as sent), the link of the "Powered by
+ * pintiv" line under the sheets; null when absent or anything but a referral link (the line stays plain
+ * text). Read when feedback opens, so the page-load part stays as small as before. Never throws.
+ */
+export function referralUrlOf(raw: unknown): string | null {
+  try {
+    const url = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>).referralUrl : null;
+    return typeof url === 'string' && REFERRAL_URL.test(url) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The navy of the pin preview card (pin-card.ts), the same in both schemes. */
 const INVERSE = '#040838';
 /** How strongly the accent tints the selected and hovered backgrounds (--pv-soft, --pv-tile) over the surface. */

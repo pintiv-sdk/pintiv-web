@@ -6,18 +6,16 @@ export type Icon = [number, number, string, ...[string, Record<string, string | 
 
 const NS = 'http://www.w3.org/2000/svg';
 
+/** One element in the SVG namespace with its attributes, set in their order. */
+function make(tag: string, attrs: Record<string, string | number>): SVGElement {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  return el;
+}
+
 export function svg(icon: Icon): SVGSVGElement {
-  const [w, h, viewBox, ...shapes] = icon;
-  const el = document.createElementNS(NS, 'svg');
-  el.setAttribute('width', String(w));
-  el.setAttribute('height', String(h));
-  el.setAttribute('viewBox', viewBox);
-  el.setAttribute('aria-hidden', 'true');
-  el.setAttribute('focusable', 'false');
-  for (const [tag, attrs] of shapes) {
-    const s = document.createElementNS(NS, tag);
-    for (const [k, v] of Object.entries(attrs)) s.setAttribute(k, String(v));
-    el.append(s);
-  }
+  const [width, height, viewBox, ...shapes] = icon;
+  const el = make('svg', { width, height, viewBox, 'aria-hidden': 'true', focusable: 'false' }) as SVGSVGElement;
+  for (const [tag, attrs] of shapes) el.append(make(tag, attrs));
   return el;
 }

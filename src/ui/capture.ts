@@ -3,6 +3,7 @@ import { createContext, destroyContext, domToCanvas } from 'modern-screenshot';
 import { PINTIV_INTERNAL } from '../shared/internal.ts';
 import { guard } from './diagnostics.ts';
 import { screenshotHiding } from '../shared/hiding.ts';
+import { GLYPH_CSS, iconParts, noFonts, pageFonts, type FontPlan } from './fonts.ts';
 import type { ScreenshotHiding } from '../shared/types.ts';
 
 /** Password, card and one-time-code fields: masked at `standard` and `secure_fields_only`. */
@@ -279,6 +280,8 @@ export interface PairingOptions {
    * drawn at the render's top, so one re-pinned below a scrolled element is offset by it.
    */
   fixedOrigin?: { x: number; y: number };
+  /** Loaded font families the capture can't draw: icon text in them is hidden, its box kept. */
+  missing?: Set<string>;
 }
 
 interface Entry {
@@ -397,6 +400,8 @@ export function createClonePairing(
       boxes.push([el, live, 1]);
     } else if ((a === 'CANVAS' && b !== 'IMG') || (a === 'VIDEO' && b !== 'IMG')) {
       boxes.push([el, live, 0]);
+    } else if (opts.missing?.size && el.style) {
+      hideIcons(el, live, opts.missing);
     }
     // Inline handlers (onload, onerror...) would run again on the clone.
     if (el.hasAttributes()) for (const n of el.getAttributeNames()) if (/^on/i.test(n)) el.removeAttribute(n);
@@ -441,6 +446,30 @@ export function createClonePairing(
   return { filter, onCloneEachNode, finish, aborted: () => dead };
 }
 
+/**
+ * An icon drawn in a font the capture can't draw would show as words (its ligature's name) or
+ * boxes: its glyphs are made transparent in the clone, and its box keeps its size on the page.
+ */
+function hideIcons(el: HTMLElement, live: Element, missing: Set<string>): void {
+  const parts = iconParts(live, missing);
+  if (!parts) return;
+  if (parts.includes('t')) {
+    const h = live as HTMLElement;
+    const r = live.getBoundingClientRect();
+    const w = typeof h.offsetWidth === 'number' ? h.offsetWidth : r.width;
+    const ht = typeof h.offsetHeight === 'number' ? h.offsetHeight : r.height;
+    const display = live.ownerDocument.defaultView?.getComputedStyle(live).display ?? '';
+    const inline = display === 'inline' || display === '';
+    el.style.cssText +=
+      ';color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;' +
+      `box-sizing:border-box!important;width:${w}px!important;height:${ht}px!important;` +
+      `min-width:0!important;max-width:none!important;min-height:0!important;max-height:none!important;overflow:hidden!important` +
+      (inline ? ';display:inline-block!important;vertical-align:middle' : '');
+  }
+  const pseudo = [parts.includes('b') ? 'b' : '', parts.includes('a') ? 'a' : ''].filter(Boolean).join(' ');
+  if (pseudo) el.setAttribute('data-pintiv-glyph', pseudo);
+}
+
 function pageBackground(doc: Document, win: Window): string {
   for (const el of [doc.documentElement, doc.body]) {
     if (!el) continue;
@@ -478,14 +507,7 @@ export async function captureViewport(opts: {
     const hiding = screenshotHiding(opts.hiding);
     const selector = maskSelector(opts.mask, hiding);
     const rects = maskRects(doc, selector, opts.exclude);
-    // Web fonts first; without them when that fails (Chromium applies a strict page CSP to the
-    // library's font step, which then throws): text then draws in fallback fonts.
-    // Pages without web fonts skip the font step entirely, and after one failure it's skipped
-    // for the rest of the page's life (each try costs the site a CSP report).
-    const webFonts = !fontsFailed && (doc.fonts?.size ?? 0) > 0;
-    let canvas = webFonts ? await renderViewport(doc, win, root, vw, vh, scale, selector, opts.exclude, true) : null;
-    if (webFonts && !canvas) fontsFailed = true;
-    canvas ??= await renderViewport(doc, win, root, vw, vh, scale, selector, opts.exclude, false);
+    const canvas = await withFonts(doc, (fonts) => renderViewport(doc, win, root, vw, vh, scale, selector, opts.exclude, fonts));
     if (!canvas) return null;
     const g = canvas.getContext('2d');
     if (!g) return null;
@@ -536,6 +558,11 @@ export function cropTop(canvas: HTMLCanvasElement, rows: number): HTMLCanvasElem
 
 let fontsFailed = false;
 
+/** Adds the capture's own CSS (inlined web fonts, hidden icon glyphs) to the render's style element. */
+function addCaptureCss(ctx: { svgStyleElement?: HTMLStyleElement } | null, doc: Document, fonts: FontPlan): void {
+  ctx?.svgStyleElement?.appendChild(doc.createTextNode(`${fonts.css}\n${GLYPH_CSS}\n`));
+}
+
 /** One render of the viewport, masked in the clone; null on any failure or after 15 s. */
 async function renderViewport(
   doc: Document,
@@ -546,13 +573,13 @@ async function renderViewport(
   scale: number,
   selector: string | null,
   exclude: Element | null,
-  fonts: boolean,
+  fonts: FontPlan,
   maxCanvas = 4096,
 ): Promise<HTMLCanvasElement | null> {
   let ctx: Awaited<ReturnType<typeof createContext>> | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const pairing = createClonePairing(doc, selector, exclude, root);
+    const pairing = createClonePairing(doc, selector, exclude, root, { missing: fonts.missing });
     const rr = root.getBoundingClientRect();
     const blockRoot = win.getComputedStyle(root).display === 'block';
     ctx = await createContext(root, {
@@ -563,7 +590,9 @@ async function renderViewport(
       workerNumber: 0,
       timeout: 4000,
       maximumCanvasSize: maxCanvas,
-      ...(fonts ? {} : { font: false as const }),
+      // pintiv inlines the page's web fonts itself (fonts.ts): the library's own font step can't
+      // read cross-origin style sheets.
+      font: false,
       // Marked as pintiv's own, so the page-error buffer doesn't record its failures.
       fetch: { placeholderImage: GRAY_PNG, requestInit: { [PINTIV_INTERNAL]: true } as RequestInit },
       features: { restoreScrollPosition: true },
@@ -572,6 +601,7 @@ async function renderViewport(
       onCloneNode: (clone) => {
         // Throwing here stops the render; the error is caught below.
         if (!pairing.finish()) throw new Error('mask');
+        addCaptureCss(ctx, doc, fonts);
         const s = (clone as HTMLElement).style;
         // Shift by the page scroll with margins: a transform would pin fixed elements to the root.
         s.setProperty('margin-left', `${rr.left}px`, 'important');
@@ -1157,7 +1187,7 @@ interface PartOptions {
   scale: number;
   selector: string | null;
   exclude: Element | null;
-  fonts: boolean;
+  fonts: FontPlan;
   pairing: PairingOptions;
   /** Styles the root's clone (after masking is finished). */
   style: (set: (k: string, v: string) => void) => void;
@@ -1171,7 +1201,7 @@ async function renderPart(doc: Document, win: Window, node: HTMLElement, o: Part
   const t0 = now();
   let cloned = 0;
   try {
-    const pairing = createClonePairing(doc, o.selector, o.exclude, node, o.pairing);
+    const pairing = createClonePairing(doc, o.selector, o.exclude, node, { ...o.pairing, missing: o.fonts.missing });
     ctx = await createContext(node, {
       width: o.width,
       height: o.height,
@@ -1180,7 +1210,7 @@ async function renderPart(doc: Document, win: Window, node: HTMLElement, o: Part
       workerNumber: 0,
       timeout: 4000,
       maximumCanvasSize: MAX_FULL_SIDE,
-      ...(o.fonts ? {} : { font: false as const }),
+      font: false,
       fetch: { placeholderImage: GRAY_PNG, requestInit: { [PINTIV_INTERNAL]: true } as RequestInit },
       features: { restoreScrollPosition: true },
       filter: pairing.filter,
@@ -1188,6 +1218,7 @@ async function renderPart(doc: Document, win: Window, node: HTMLElement, o: Part
       onCloneNode: (clone) => {
         cloned = now();
         if (!pairing.finish()) throw new Error('mask');
+        addCaptureCss(ctx, doc, o.fonts);
         const s = (clone as HTMLElement).style;
         o.style((k, v) => s.setProperty(k, v, 'important'));
       },
@@ -1229,12 +1260,16 @@ function paintMasks(g: CanvasRenderingContext2D, rects: readonly Rect[], scale: 
   }
 }
 
-/** Tries `run` with web fonts first, then without (as captureViewport does). */
-async function withFonts<T>(doc: Document, run: (fonts: boolean) => Promise<T | null>): Promise<T | null> {
+/**
+ * Tries `run` with the page's loaded web fonts inlined (pageFonts), then without them when that
+ * render fails: text then draws in fallback fonts, and icons in web fonts are hidden. Pages without
+ * web fonts skip the font step, and after one failed render it's skipped for the page's life.
+ */
+async function withFonts<T>(doc: Document, run: (fonts: FontPlan) => Promise<T | null>): Promise<T | null> {
   const webFonts = !fontsFailed && (doc.fonts?.size ?? 0) > 0;
-  let out = webFonts ? await run(true) : null;
+  let out = webFonts ? await run(await pageFonts(doc)) : null;
   if (webFonts && !out) fontsFailed = true;
-  out ??= await run(false);
+  out ??= await run(noFonts(doc));
   return out;
 }
 

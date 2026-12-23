@@ -47,7 +47,8 @@ export interface SdkConfig {
   accentColor?: string | null;
   /**
    * The answer's `branding` as sent: the theme and each theme's accent color, read by the UI when
-   * feedback opens (brandingOf() in ui/brand.ts), which also colors the button from then on.
+   * feedback opens (brandingOf() in ui/brand.ts), which also colors the button from then on; and
+   * `buttonLabel`, read by the core whenever it draws the button (core/pintiv.ts).
    */
   branding?: unknown;
   /**
@@ -104,6 +105,12 @@ export interface SdkConfig {
   updates?: unknown;
   /** The identity token that request carried (null: none), so the UI uses `updates` only for that person. */
   updatesFor?: string | null;
+  /**
+   * The answer's `fixAsk` as sent (the API's SdkFixAsk: "Is this fixed for you?"),
+   * read by the UI (askOf() in ui/fix-ask.ts). Like `updates`: this person's, in memory only (never in
+   * sessionStorage), and dropped by reset().
+   */
+  fixAsk?: unknown;
 }
 
 /** The events, counts only (no text, page or user data), as the mobile SDKs name them. */
@@ -141,6 +148,10 @@ export type PintivEvent =
   | 'similarUpvoted'
   | 'myFeedbackOpened'
   | 'myFeedbackItemOpened'
+  // "Is this fixed for you?": the card showed, an answer was sent (`answer`), or it was put off (Not now, ✕, a tap outside).
+  | 'reporterAskShown'
+  | 'reporterAskAnswered'
+  | 'reporterAskDismissed'
   // New on the web.
   | 'edgeMarkerClicked'
   // A failed send's notice (Retry, Discard), and unsent feedback sent on a later page load.
@@ -232,6 +243,8 @@ export interface PintivEventProperties {
   tool?: 'comment' | 'arrow' | 'box' | 'pen' | 'highlight' | 'hide';
   /** `pinModeColorChanged`: one of the color menu's defaults, or a custom color; never the color itself. */
   kind?: 'default' | 'custom';
+  /** reporterAskAnswered: Yes, it's fixed (`fixed`) or Still happening sent (`still_happening`). */
+  answer?: 'fixed' | 'still_happening';
   /** `commentSent`: the comment's length, as a bucket (charsBucket() in shared/buckets.ts); never the text. */
   charsBucket?: CharsBucket;
   /** `commentSent`: the screenshot was kept, removed before sending, or none was taken. */
@@ -254,8 +267,10 @@ export interface PintivEventProperties {
   on?: 'feedback' | 'reply' | 'team_reply' | boolean;
   /**
    * Where it came from. `threadOpened`: pin mode. `reactionAdded`, `reactionRemoved`: a chip, the
-   * picker's grid, its Frequently used row, or its search results. `pinUpvoted`, `pinUnupvoted`: the
-   * upvote box, 👍 picked in the picker on the feedback, or the similar-feedback line.
+   * picker's grid, its Frequently used row, or its search results (👍 on the feedback too: a reaction).
+   * `pinUpvoted`, `pinUnupvoted`: the upvote box (`box`) or the similar-feedback line (`similar`) only;
+   * `picker` is no longer sent for them (deprecated there: older versions sent it for 👍 picked on the
+   * feedback, which is now a `reactionAdded`).
    * `feedbackArchived`: the thread's ⋯ (`menu`). `feedbackRestored`: the toast's Undo (`toast`) or
    * Restore in My feedback › Archived (`my_feedback`). `pinsScopeChanged`, `pinsFiltersApplied`: pin
    * mode's tools at the bottom (`bar`), or a phone browser's filter top right (`top_right`).
@@ -364,7 +379,8 @@ export interface PintivSentReport {
   window: { width: number; height: number };
   /**
    * A small JPEG of the screenshot that was sent (at most 320 px wide, a `data:image/jpeg` URL):
-   * masked, with Hide areas and painted marks burned in. Null when no screenshot was sent.
+   * masked, with Hide areas burned in (drawn marks go with the feedback as marks, never in the
+   * image). Null when no screenshot was sent.
    */
   thumbnail: string | null;
 }
@@ -494,6 +510,17 @@ export interface StuckLink extends UsageLink {
   screenChanged?: (() => void) | undefined;
 }
 
+/**
+ * What the page-load part hands the UI chunk for "Is this fixed for you?" (src/ui/fix-ask.ts):
+ * the usage link (its `cfg()` has the `fixAsk`), the site's masks and the headers of a call for this person (with
+ * the identity token). The UI finds pintiv's layer and button itself, and keeps the card away while the button
+ * says feedback is open (pin mode included) or is hidden (pintiv off here).
+ */
+export interface AskLink extends StuckLink {
+  mask(): readonly string[] | undefined;
+  auth(): Record<string, string>;
+}
+
 /** The Where people get stuck chunk's entry point. */
 export interface StuckModule {
   start(link: StuckLink): void;
@@ -533,6 +560,11 @@ export interface MoveLink {
 }
 
 export interface UiModule {
+  /**
+   * A config served a `fixAsk` (`link.cfg()`): "Is this fixed for you?" shows at the next moment it may
+   * (src/ui/fix-ask.ts). Never throws.
+   */
+  ask?(link: AskLink): void;
   open(ctx: CoreContext): void;
   close(): void;
   /** Sends what's waiting in this browser's outbox for this project and install (once per item). */

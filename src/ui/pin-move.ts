@@ -13,8 +13,6 @@ import { sentToast, UNDO_MS, type Toast } from './field.ts';
 export const PIN_MOVE_TEXT = {
   /** The new pin, before Send. */
   tipNew: 'Drag to move your pin',
-  /** A pin you sent, in pin mode. */
-  tipMine: 'Your pin · Drag to move',
   moved: 'Pin moved',
   undoLabel: 'Undo: put your pin back',
   failed: "Couldn't move your pin. Try again.",

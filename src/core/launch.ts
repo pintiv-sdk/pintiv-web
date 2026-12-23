@@ -7,9 +7,9 @@ export function rectOf(from: unknown): ViewRect | null {
   try {
     // Without Element (no DOM), instanceof throws: caught below, null.
     if (!(from instanceof Element) || !from.isConnected) return null;
-    const r = from.getBoundingClientRect();
-    const ok = [r.left, r.top, r.width, r.height].every(Number.isFinite) && (r.width > 0 || r.height > 0);
-    return ok ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
+    const { left, top, width, height } = from.getBoundingClientRect();
+    const ok = [left, top, width, height].every(Number.isFinite) && (width > 0 || height > 0);
+    return ok ? { left, top, width, height } : null;
   } catch {
     return null;
   }

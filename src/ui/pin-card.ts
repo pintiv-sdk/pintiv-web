@@ -2,8 +2,8 @@
 // with the whole thread in order (the comment and every reply): who ("You", "App user", "Another
 // app user", the name the server gives a person the site identified, with their initial, or the
 // team, with the pintiv mark or the team's initial), the age, the full text and each
-// comment's reactions someone gave (read-only chips; the feedback's upvote as its own box at the
-// right of the first comment, never a 👍 chip). Never the screenshot or images. Long threads scroll inside it (360 px at
+// comment's reactions someone gave (read-only chips, 👍 among them; the feedback's upvote as its own
+// box at the right of the first comment, a separate count). Never the screenshot or images. Long threads scroll inside it (360 px at
 // most). It takes the pointer (the lead keeps it while the pointer is on the pin or on it, and a
 // click on it opens the thread). Until the thread is in, the pin list's first comment shows.
 import type { SdkStatus } from '../shared/types.ts';
@@ -12,7 +12,7 @@ import { statusChip } from './chip.ts';
 import { OFFLINE_TEXT } from './offline.ts';
 import { h } from './dom.ts';
 import { shownReactions, staticChip } from './reactions.ts';
-import { authorLabel, avatar, relativeAge } from './thread.ts';
+import { authorLabel, avatar, relativeAge } from './thread-shared.ts';
 import { upvoteBox } from './upvote.ts';
 
 /** The card: 300 px, #040838 with white text, 12 px corners; chips on #2a2f55 (the dark variant). */
@@ -43,15 +43,16 @@ export const CARD_CSS = `
 @media (prefers-reduced-motion:reduce){.pv-card{animation:none}}
 `;
 
-/** The card's footer. */
-export const CARD_TEXT = { reply: 'Click the pin to reply', label: 'Feedback' } as const;
+/** The card's footer; on your own pin, which you can drag, it says so too. */
+export const CARD_TEXT = { reply: 'Click the pin to reply', replyMove: 'Click the pin to reply · Drag it to move', label: 'Feedback' } as const;
 
-/** A pin not yet on the server: how its send is going. */
-export type LocalState = 'sending' | 'sent' | 'failed' | 'saved';
+/**
+ * A pin not yet on the server whose send didn't go: failed, or saved for later. A send on its way
+ * shows nothing: the pin looks sent from Send on.
+ */
+export type LocalState = 'failed' | 'saved';
 
 export const LOCAL_TEXT: Readonly<Record<LocalState, string>> = {
-  sending: 'Sending…',
-  sent: 'Sent',
   failed: "Couldn't send",
   saved: OFFLINE_TEXT.pinSaved,
 };
@@ -60,25 +61,27 @@ export interface CardOptions {
   pin: Pin;
   statuses: readonly SdkStatus[];
   phone: boolean;
-  /** A pin sent from this page whose server copy isn't in yet. */
+  /** A pin sent from this page whose send didn't go (failed, or saved for later). */
   sendState?: LocalState | null;
+  /** Your own pin, which you can drag: the footer says so. */
+  movable?: boolean;
   now?: number;
   /** The whole thread, once it's in; null: the pin list's first comment only. */
   thread?: Thread | null;
 }
 
 /**
- * A comment's chips, as the card shows them: each emoji someone gave (a count of 1 or more), in the
- * server's order; on the feedback (`feedback`), never 👍 (the upvote has its box).
+ * A comment's chips, as the card shows them: each emoji someone gave (a count of 1 or more), 👍
+ * included, in the server's order.
  */
-export function reactionSummary(list: readonly Reaction[] | undefined, feedback: boolean): Reaction[] {
-  return shownReactions(list, feedback);
+export function reactionSummary(list: readonly Reaction[] | undefined): Reaction[] {
+  return shownReactions(list);
 }
 
 /** One message: the avatar, who and when; under the name, the text and the reactions given; the feedback's upvote box at the right. */
 function message(author: Author, as: 'comment' | 'reply', text: string, createdAt: string | null, now: number, reactions: readonly Reaction[] | undefined, up: HTMLElement | null, byline?: Byline): HTMLElement {
   const age = createdAt ? relativeAge(createdAt, now) : null;
-  const chips = reactionSummary(reactions, as === 'comment').map((r) => staticChip(r, 'pv-card-re'));
+  const chips = reactionSummary(reactions).map((r) => staticChip(r, 'pv-card-re'));
   return h(
     'div',
     { class: up ? 'pv-card-msg pv-card-hasup' : 'pv-card-msg' },
@@ -92,7 +95,9 @@ function message(author: Author, as: 'comment' | 'reply', text: string, createdA
 export function cardMessages(o: CardOptions): HTMLElement[] {
   const now = o.now ?? Date.now();
   const t = o.thread ?? null;
-  const up = upvoteBox({ count: t ? t.upvotes : o.pin.upvotes, upvoted: t ? t.upvoted : o.pin.upvoted, interactive: false });
+  // Your own feedback's card has no upvote box (an upvote on your own adds nothing); others' keep theirs.
+  const mine = t ? t.author === 'you' : o.pin.mine;
+  const up = mine ? null : upvoteBox({ count: t ? t.upvotes : o.pin.upvotes, upvoted: t ? t.upvoted : o.pin.upvoted, interactive: false });
   const own: Author = o.pin.mine ? 'you' : 'tester';
   const first = message(t ? t.author : own, 'comment', t ? t.comment : o.pin.preview, t ? t.createdAt : o.pin.createdAt, now, t ? t.reactions : o.pin.reactions, up, t ? t.byline : o.pin.byline);
   return [first, ...(t?.replies ?? []).map((r) => message(r.author, 'reply', r.text, r.createdAt, now, r.reactions, null, r.byline))];
@@ -101,14 +106,14 @@ export function cardMessages(o: CardOptions): HTMLElement[] {
 export function pinCard(o: CardOptions): HTMLElement {
   const statusId = o.thread ? o.thread.statusId : o.pin.statusId;
   const chip = statusChip(o.statuses, statusId);
-  const local = o.sendState && o.sendState !== 'sent' ? o.sendState : null;
+  const local = o.sendState ?? null;
   return h(
     'div',
     { class: 'pv-card', role: 'tooltip', id: 'pv-pin-card', 'aria-hidden': 'false', 'data-pintiv': 'pin-card' },
     h('div', { class: 'pv-card-head' }, h('span', {}, CARD_TEXT.label), chip),
     h('div', { class: 'pv-card-list', 'data-pintiv': 'pin-card-list' }, ...cardMessages(o)),
-    // A pin still sending has no thread to open yet: its state instead of the footer.
-    h('p', { class: 'pv-card-foot', ...(local ? { 'data-state': local } : {}) }, local ? LOCAL_TEXT[local] : CARD_TEXT.reply),
+    // A send that didn't go: its state instead of the footer.
+    h('p', { class: 'pv-card-foot', ...(local ? { 'data-state': local } : {}) }, local ? LOCAL_TEXT[local] : o.movable ? CARD_TEXT.replyMove : CARD_TEXT.reply),
   );
 }
 

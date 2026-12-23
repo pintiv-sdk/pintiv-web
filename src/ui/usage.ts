@@ -88,6 +88,7 @@ export const OWN_PROPS: Readonly<Partial<Record<PintivEvent, string>>> = {
   stuckSignalsDropped: 'reason',
   sandboxSampleOpened: 'sample',
   pintivButtonMoved: 'side by',
+  reporterAskAnswered: 'answer',
 };
 
 /**

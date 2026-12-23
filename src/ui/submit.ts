@@ -75,6 +75,63 @@ export async function sendSubmission(
   /** The person's own images, sent after the screenshot, in order; past 3 left out. */
   images?: readonly Blob[],
 ): Promise<SendResult> {
+  return post(
+    `${apiBase}/v1/submissions`,
+    { ...headers, 'Idempotency-Key': key },
+    () => {
+      const body = new FormData();
+      body.append('meta', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+      if (screenshot) body.append('screenshot', screenshot, 'screenshot.jpg');
+      appendImages(body, images);
+      return body;
+    },
+    backoff,
+    stop,
+  );
+}
+
+/**
+ * The answer to "Is this fixed for you?" (POST /v1/sdk/fix-asks/{askId}/answer; ui/fix-ask.ts), with
+ * sendSubmission's tries: `meta` is `{ answer, text? }`, sent as JSON, or as a multipart body (the
+ * parts `answer`, `text` and `image`) with the attached screen. Idempotent per ask on the server, so
+ * a try again is safe. A malformed ask ID is never sent (404, as the server would answer).
+ */
+export function sendAnswer(
+  apiBase: string,
+  headers: Record<string, string>,
+  askId: string,
+  meta: Record<string, unknown>,
+  image: Blob | null,
+  backoff: (attempt: number) => number = (a) => 1000 * 3 ** a,
+  stop: () => boolean = () => false,
+): Promise<SendResult> {
+  if (!UUID.test(askId)) return Promise.resolve({ ok: false, status: 404, id: null, code: 'not_found' });
+  const answer = meta.answer;
+  const text = typeof meta.text === 'string' && meta.text ? meta.text : undefined;
+  return post(
+    `${apiBase}/v1/sdk/fix-asks/${askId.toLowerCase()}/answer`,
+    image ? headers : { ...headers, 'Content-Type': 'application/json' },
+    () => {
+      if (!image) return JSON.stringify({ answer, ...(text ? { text } : {}) });
+      const body = new FormData();
+      body.append('answer', String(answer));
+      if (text) body.append('text', text);
+      body.append('image', image, 'screenshot.jpg');
+      return body;
+    },
+    backoff,
+    stop,
+  );
+}
+
+/** One POST with up to MAX_TRIES tries (a retryable answer waits `backoff`, then tries again). Never throws. */
+async function post(
+  url: string,
+  headers: Record<string, string>,
+  body: () => BodyInit,
+  backoff: (attempt: number) => number,
+  stop: () => boolean,
+): Promise<SendResult> {
   let status = 0;
   let code: string | null = null;
   for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
@@ -83,17 +140,7 @@ export async function sendSubmission(
     const timer = setTimeout(guard('upload', () => ctrl.abort()), TIMEOUT_MS);
     code = null;
     try {
-      const body = new FormData();
-      body.append('meta', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
-      if (screenshot) body.append('screenshot', screenshot, 'screenshot.jpg');
-      appendImages(body, images);
-      const res = await fetch(`${apiBase}/v1/submissions`, {
-        method: 'POST',
-        headers: { ...headers, 'Idempotency-Key': key },
-        body,
-        credentials: 'omit',
-        signal: ctrl.signal,
-      });
+      const res = await fetch(url, { method: 'POST', headers, body: body(), credentials: 'omit', signal: ctrl.signal });
       status = res.status;
       if (res.ok) {
         const json = await readJson(res);

@@ -193,7 +193,8 @@ export function capErrors(entries: readonly PageErrorEntry[], now: number): WebE
 }
 
 export type MarkKind = 'arrow' | 'box' | 'pen' | 'highlight';
-export type MarkColor = 'red' | 'yellow' | 'blue' | 'white';
+/** A named color, or any other as `#rrggbb` (the spec's AnnotationMark.color). */
+export type MarkColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'black' | 'white' | `#${string}`;
 
 /** A drawn mark (the spec's AnnotationMark): points are [x, y] fractions of the screenshot, 0..1. */
 export interface AnnotationMark {
@@ -203,7 +204,9 @@ export interface AnnotationMark {
 }
 
 const KINDS = new Set<unknown>(['arrow', 'box', 'pen', 'highlight']);
-const COLORS = new Set<unknown>(['red', 'yellow', 'blue', 'white']);
+const COLORS = new Set<unknown>(['red', 'orange', 'yellow', 'green', 'blue', 'black', 'white']);
+const HEX = /^#[0-9a-f]{6}$/;
+const isColor = (c: unknown): boolean => COLORS.has(c) || (typeof c === 'string' && HEX.test(c));
 const r4 = (n: number): number => Math.round(Math.min(1, Math.max(0, n)) * 10_000) / 10_000;
 
 /**
@@ -222,7 +225,7 @@ export function capMarks(marks: readonly AnnotationMark[]): AnnotationMark[] {
       if (out.length >= MAX_MARKS || used > MAX_POINTS - 2) break;
       if (typeof m !== 'object' || m === null) continue;
       const { kind, color, points } = m as Partial<AnnotationMark>;
-      if (!KINDS.has(kind) || !COLORS.has(color) || !Array.isArray(points)) continue;
+      if (!KINDS.has(kind) || !isColor(color) || !Array.isArray(points)) continue;
       const stroke = kind === 'pen' || kind === 'highlight';
       // At least 2 points are left here: a stroke is cut to what's left, an arrow or a box fits.
       const limit = stroke ? MAX_POINTS - used : 3;

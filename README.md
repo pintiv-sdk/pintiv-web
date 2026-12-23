@@ -5,7 +5,10 @@ feedback", drop a pin on a masked screenshot of the page (or select an area) and
 pintiv delivers it to your team.
 
 - What loads with the page is under 10 KB gzipped and does nothing until the browser is idle; the
-  rest (the feedback UI, the capture and the upload) loads the first time someone opens feedback.
+  rest (the feedback UI, the capture and the upload) loads the first time someone opens feedback
+  (or when "Is this fixed for you?" has a question to ask), and the parts most opens never use (a
+  pin's thread, My feedback, the filters, the drawing tools, attached images, the emoji picker)
+  the first time each is used.
 - No cookies, no `eval`, and nothing pintiv does throws into your page.
 - ESM with its own type declarations. Licensed under the [Apache License 2.0](LICENSE).
 
@@ -34,7 +37,7 @@ pintiv.init({
   projectKey: 'pk_test_…',        // required: the project's publishable key
   mask: ['.account-balance'],     // extra CSS selectors to mask in screenshots
   shortcut: 'alt+shift+f',        // the default; false turns it off
-  appVersion: '2026.12.1',        // your site's release (1 to 64 characters)
+  appVersion: '2026.12.1',        // your site's release (1 to 64 characters), sent with each call
   position: { corner: 'bottom-right', x: 24, y: 24 }, // the default: where the button sits
   diagnostics: true,              // the default; false turns pintiv's error reports off
   usageAnalytics: true,           // the default; false sends no anonymous counts (What pintiv counts)
@@ -60,6 +63,18 @@ or `keyboard`); `pintivButtonMoved` (`side`, `by`); and, for Sample feedback wit
 `sandboxSamplesShown`, `sandboxSampleOpened` (`sample`: `1` to `3`) and `sandboxSampleReplyShown`.
 `pinsScopeChanged` and `pinsFiltersApplied` carry `from` (`bar`, or `top_right` on a phone). None
 carries feedback, its ID or a position.
+
+Added in 0.6.0, for "Is this fixed for you?" (below): `reporterAskShown` (the card showed),
+`reporterAskAnswered` (`answer`: `fixed` or `still_happening`) and `reporterAskDismissed` (Not now,
+its ✕, Esc, a tap outside, or feedback opening while it shows), never with the comment, the text
+or the screenshot.
+
+**If you count upvotes with `pinUpvoted`:** from 0.6.0, 👍 is an ordinary reaction on the feedback
+as on every reply. Picking 👍 on someone's feedback (in the emoji picker or on a chip) sends
+`reactionAdded` or `reactionRemoved` (`emoji` 👍, `on` `feedback`) and no longer upvotes.
+`pinUpvoted` and `pinUnupvoted` now come only from the upvote box (`from` `box`) and the similar
+feedback line (`from` `similar`), never with `from` `picker`, so they count upvotes alone, and a
+site that counted them may see fewer than with 0.5.0.
 
 ## Or with a script tag
 
@@ -189,8 +204,8 @@ stop(); // no more calls
   send several. Not for feedback that's undone or refused, nor while it waits offline. Feedback
   saved offline fires when it goes while feedback is still on in this page; once feedback is turned
   off, or on a later page load, it goes without firing. Not for feedback sent before `reset()`.
-- `thumbnail` is made from the screenshot pintiv uploaded: masked, with Hide areas and painted
-  marks burned in, so it shows nothing the upload doesn't (when the full page went, it's the part
+- `thumbnail` is made from the screenshot pintiv uploaded: masked, with Hide areas burned in (drawn
+  marks go as marks, never in the image), so it shows nothing the upload doesn't (when the full page went, it's the part
   that was on screen). It's null when no screenshot went (removed, an excluded screen, or the
   capture failed). It's made only while a listener is registered, so register before the send.
 - It stays in your page: pintiv sends nothing for it, and it's not an `onEvent` event or one of
@@ -200,6 +215,25 @@ stop(); // no more calls
   `'sent'` is ignored. A listener added twice is called once; at most the first 50 listeners are
   called.
 - `PintivSentReport` is the report's type (`import type { PintivSentReport } from '@pintiv/web'`).
+
+## "Is this fixed for you?"
+
+When your team ships a fix for feedback someone sent (from this browser, or as the same signed-in
+user) and they run that version, a card above the pintiv button asks them once: their own comment,
+its thumbnail and date, "The team fixed this in {version}. Is it fixed for you?", and "Yes, it's
+fixed", "Still happening" and "Not now" (its ✕, Esc, a click outside or opening feedback are Not
+now too). Never in
+the page's first 5 seconds, never while feedback is open and never over another pintiv screen.
+"Yes" and "Still happening" go to the feedback's thread as their reply; "Not now" only puts the ask
+off. "Still happening" can add a few words and, unless they untick "Attach this screen
+({version})", a screenshot of the page as it is, masked as every screenshot is, with pintiv's card
+left out. With no connection, an answer waits and goes later, as feedback does.
+
+It needs `appVersion` in `init`: from 0.6.0, pintiv sends it with each call to pintiv's API (not
+with an error report), as the `X-Pintiv-App-Version` header, so pintiv can tell which version the
+person runs. Without
+`appVersion` the card never shows. The ask is kept in memory only, and `reset()` forgets it. Its
+events are `reporterAskShown`, `reporterAskAnswered` and `reporterAskDismissed` (see Install).
 
 ## When pintiv hits an error
 
@@ -233,7 +267,12 @@ settings › Appearance and branding sets:
   button's label, a pin's number) is white or near-black, whichever has more contrast (WCAG);
   where the accent is text or a line on pintiv's own surfaces, it's made darker or lighter as
   needed to stay readable. With no color set, pintiv keeps its blue. "Powered by pintiv" keeps
-  pintiv's own logo.
+  pintiv's own logo; when your organization has a referral link, it links there (in a new tab,
+  with no referrer).
+- **pintiv button style:** Icon and label (the default) or Icon only. With Icon only, the pintiv
+  button stays the pintiv icon in every state and never grows into the "Send feedback" or "Done"
+  pill; its tooltip says "Send feedback" ("Done" when on), and its accessible name and the
+  shortcut stay.
 
 pintiv reads Appearance and branding with the rest of its settings each time feedback opens, so a change shows the
 next time feedback opens. The pintiv button is in the accent from the moment the page loads: the
@@ -281,7 +320,11 @@ another frame's content. People can remove the screenshot and send text only.
 
 People comment while pinning feedback: a one-line field beside the pin with Send inside, and, once there's
 text, the Screenshot and Images switches (and Draw and Updates, when the project and the person have
-them). A pin opens its thread: the comment, its upvote, the replies and a Reply field.
+them). A pin opens its thread: the comment, its upvote, the replies and a Reply field. It opens at
+once from what's already known, with no loading text, and the replies and reactions fill in as
+they arrive. A pin you just sent looks sent at once (the upload happens out of sight), opens its
+thread at once, and can be deleted at once (during Undo's 5 seconds, Delete is Undo). Hovering
+your own pin shows its card, ending "Click the pin to reply · Drag it to move".
 
 - **Sent, with Undo:** Send closes the field, and a toast says "Sent" with Undo and ✕ for 5 seconds.
   Nothing of the comment goes to pintiv until then; ✕, a second Send, a new pin, Done, Esc or the
@@ -293,7 +336,8 @@ them). A pin opens its thread: the comment, its upvote, the replies and a Reply 
   reaction"): an emoji picker with a search (on the device only), Frequently used and every emoji by
   category, with a skin tone. A reaction shows as a chip, the emoji and its count, once someone gave
   it; yours is outlined, and a click on a chip adds or takes back yours. Up to 20 different emoji on
-  a message. On the feedback itself, 👍 is the upvote, in its own box. The picker remembers its
+  a message, 👍 among them like any other, on the feedback too; the upvote is apart, in its own box
+  on the feedback, and only that box upvotes. The picker remembers its
   Frequently used and skin tone in `localStorage`; `reset()` removes them.
 - **Images:** up to 3 on a comment, and up to 3 on each reply, picked, pasted or dropped: JPEG, PNG,
   WebP, GIF, BMP or AVIF, up to 40 MB (a picked file of another type, such as HEIC or SVG, gets
@@ -308,7 +352,9 @@ While the browser is offline, a note above Send says "You're offline. Send saves
 it when you're back online." Send then works as usual, and the toast says "Saved on your device. We'll send it
 when you're back online." A send that gets no answer (no network, a timeout), or
 `408`, `429` or `5xx` once its retries are spent, is saved the same way ("Saved on your device. We'll send it
-when you're back online." for 4 seconds), and its pin keeps a small cloud-off mark until it's sent.
+when you're back online." for 4 seconds, once). Sent while offline, its pin keeps a small cloud-off
+mark until it's sent; sent while online, the pin keeps looking sent, and pintiv tries again quietly
+after 5, 15, 30, 60 and 120 seconds before it waits with the rest of the saved feedback.
 Any other refusal shows "Couldn't send: <reason>." and is never kept. Saved feedback sends
 themselves, oldest first, each with its own `Idempotency-Key` (so none is ever made twice), when
 the browser is back online, when the tab comes back and on the next page load; with the page in
@@ -425,19 +471,24 @@ pintiv works under a strict CSP. It needs, beside your own sources:
 
 ```
 script-src  <the script's origin>
-connect-src https://api.pintiv.com <every origin your page loads images, CSS backgrounds and web fonts from>
+connect-src https://api.pintiv.com <every origin your page loads images, stylesheets, CSS backgrounds and web fonts from>
 img-src 'self' data: blob: https://api.pintiv.com
 ```
 
-- `script-src`: the origin `pintiv.js`, `pintiv-ui.js` and `pintiv-stuck.js` (Where people get
-  stuck) load from (with the npm package, your own bundle's origin, already allowed).
+- `script-src`: the origin `pintiv.js` loads from. Its other files load from the same folder, so
+  the same origin covers them: `pintiv-ui.js` (the first time someone opens feedback), the parts
+  loaded the first time each is used (`pintiv-picker.js`, `pintiv-my-feedback.js`,
+  `pintiv-samples.js`, `pintiv-filters.js`, `pintiv-drawing.js`, `pintiv-thread.js` and
+  `pintiv-images.js`) and
+  `pintiv-stuck.js` (Where people get stuck). A policy that lists files rather than the origin
+  needs all of them. With the npm package, your own bundle's origin, already allowed.
 - `connect-src`: pintiv's API (`https://staging.api.pintiv.com` for staging). The screenshot is
   uploaded to the API, which stores it in pintiv's screenshots bucket: the browser never connects
-  to the bucket. The capture also re-reads the page's own images, CSS backgrounds and web fonts
-  with `fetch`, which `connect-src` governs: list their origins too (often already there for a
-  same-origin site). An origin left out, or one that doesn't send CORS headers, comes out as a
-  neutral box in the screenshot, and the browser reports the blocked request to your
-  `report-uri`.
+  to the bucket. The capture also re-reads the page's own images, CSS backgrounds, web fonts
+  and cross-origin stylesheets with `fetch`, which `connect-src` governs: list their origins too
+  (often already there for a same-origin site). An image from an origin left out, or one that
+  doesn't send CORS headers, comes out as a neutral box in the screenshot (a web font: see below),
+  and the browser reports the blocked request to your `report-uri`.
 - `img-src`, what each part is for:
   - `data:`: the capture draws the page through an in-memory SVG image.
   - `blob:`: thumbnails made in the browser: the previews of images someone attaches before
@@ -450,9 +501,12 @@ img-src 'self' data: blob: https://api.pintiv.com
   both `connect-src` and `img-src`.
 
 pintiv's styles are constructable stylesheets inside its shadow root, so `style-src` needs nothing
-added. No `unsafe-eval`, no `unsafe-inline`, no workers. When a strict CSP blocks the capture
-library's web-font step, pintiv captures again without the page's web fonts (text then draws in a
-fallback font), and doesn't try them again on that page.
+added. No `unsafe-eval`, no `unsafe-inline`, no workers. A web font the capture can't fetch again
+(the policy blocks its stylesheet or file, or its host sends no CORS headers) isn't drawn: its text
+draws in a fallback font, and its icons are left out (their place kept empty). A request refused
+that way isn't tried again on that page. If the screenshot can't be drawn with the page's web fonts
+at all, pintiv draws it again without them (text in a fallback font, icons left out) and leaves them
+out for the rest of that page.
 
 Under Trusted Types (`require-trusted-types-for 'script'`), pintiv works too: its UI uses no
 HTML string sinks. The capture library's one (`srcdoc`, for a sandbox it reads default styles

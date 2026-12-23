@@ -7,231 +7,103 @@
 // the thread has none. Every listener and async path catches its errors (pintiv's own go to
 // diagnostics.ts); nothing is logged; requests are only ever made on open or on a click (no retry
 // loop), and at most one per comment and emoji, one upvote, one reply, one edit or delete at a time.
-import type { CoreContext, PintivEvent, PintivEventProperties, SdkConfig } from '../shared/types.ts';
-import type { Icon } from '../shared/svg.ts';
-import { api, emojiKey, type Author, type Byline, type Reaction, type ReactionFrom, type Thread, type ThreadImage } from './api.ts';
-import { statusChip } from './chip.ts';
-import { openEmojiPicker, type PickerHandle, type PickFrom } from './emoji/load.ts';
-import { isUpvoteEmoji, REACTION_TEXT, reactedIn, setChip, shownReactions, UPVOTE_EMOJI, withReaction } from './reactions.ts';
-import { setUpvoteBox, upvoteBox } from './upvote.ts';
-import { guard, settle } from './diagnostics.ts';
-import { h, icon, trapFocus } from './dom.ts';
-import { CHIP_ICONS, growField, isSendKey } from './field.ts';
-import { ICON_CLOSE, ICON_MARK, ICON_SEND } from './icons.ts';
-import { imageTray, wireDropAndPaste, type ImageTray } from './images.ts';
+//
+// A chunk of its own (pintiv-thread.js; split.ts), loaded the first time a thread opens: it imports
+// nothing at run time, and gets the UI's helpers from use() (thread-split.ts). What the rest of the
+// UI uses without opening a thread (the copy, bylines, avatars, ages, the step hint, the CSS but
+// for the rules only this chunk's elements use: CSS below) is thread-shared.ts's.
+import type { PintivEvent, PintivEventProperties } from '../../shared/types.ts';
+import type { Icon } from '../../shared/svg.ts';
+import type { Author, Byline, Reaction, ReactionFrom, Result, Thread, ThreadImage, UpvoteState } from '../api.ts';
+import type { PickerHandle, PickFrom } from '../emoji/load.ts';
+import type { ImageTray } from '../images.ts';
+import type { Kit } from '../thread-split.ts';
+import type { ThreadHandle, ThreadOptions } from '../thread-shared.ts';
 
-/** The most replies kept in the box (the API sends at most the newest 200). */
-export const MAX_REPLIES = 200;
-/** A reply: at most this many code points, after trimming. */
-export const MAX_REPLY = 2000;
-/** An edited comment: at most this many code points (the comment's own limit). */
-export const MAX_COMMENT = 5000;
+export type { ThreadCtx, ThreadHandle, ThreadOptions, ThreadPreview, ThreadState } from '../thread-shared.ts';
 
-export const THREAD_TEXT = {
-  title: 'Feedback',
-  you: 'You',
-  tester: 'App user',
-  anotherTester: 'Another app user',
-  team: 'The team',
-  teamTag: 'Team',
-  reply: 'Reply',
-  sendReply: 'Send reply',
-  sending: 'Sending',
-  attach: 'Attach images',
-  replyFailed: "Couldn't send. Try again.",
-  imagesRefused: 'Sent without the images.',
-  loadFailed: "Couldn't load this thread.",
-  tryAgain: 'Try again',
-  loading: 'Loading',
-  label: 'Pin thread',
-  close: 'Close',
-  more: 'More',
-  edit: 'Edit',
-  editLabel: 'Edit the text',
-  del: 'Delete',
-  save: 'Save',
-  cancel: 'Cancel',
-  edited: '(edited)',
-  deleteComment: 'Delete this comment?',
-  deleteReply: 'Delete this reply?',
-  editClosed: "The team has replied, so this can't be changed now.",
-  saveFailed: "Couldn't save. Try again.",
-  deleteFailed: "Couldn't delete. Try again.",
-  archive: 'Archive',
-  archiveFailed: "Couldn't archive. Try again.",
-  addReaction: 'Add reaction',
-  reactions: 'Reactions',
-  reactionLimit: REACTION_TEXT.limit,
-  replies: 'Replies',
-  openImage: (n: number): string => `Open image ${n}`,
-  justNow: 'just now',
-} as const;
+let api: Kit['api'];
+let emojiKey: Kit['emojiKey'];
+let statusChip: Kit['statusChip'];
+let guard: Kit['guard'];
+let settle: Kit['settle'];
+let h: Kit['h'];
+let icon: Kit['icon'];
+let trapFocus: Kit['trapFocus'];
+let openEmojiPicker: Kit['openEmojiPicker'];
+let CHIP_ICONS: Kit['CHIP_ICONS'];
+let growField: Kit['growField'];
+let isSendKey: Kit['isSendKey'];
+let ICON_CLOSE: Kit['ICON_CLOSE'];
+let ICON_SEND: Kit['ICON_SEND'];
+let imageTray: Kit['imageTray'];
+let wireDropAndPaste: Kit['wireDropAndPaste'];
+let reactedIn: Kit['reactedIn'];
+let setChip: Kit['setChip'];
+let shownReactions: Kit['shownReactions'];
+let withReaction: Kit['withReaction'];
+let authorLabel: Kit['authorLabel'];
+let avatar: Kit['avatar'];
+let ICON_SMILE: Kit['ICON_SMILE'];
+let MAX_COMMENT: Kit['MAX_COMMENT'];
+let MAX_REPLIES: Kit['MAX_REPLIES'];
+let MAX_REPLY: Kit['MAX_REPLY'];
+let relativeAge: Kit['relativeAge'];
+let teamLabel: Kit['teamLabel'];
+let THREAD_TEXT: Kit['THREAD_TEXT'];
+let setUpvoteBox: Kit['setUpvoteBox'];
+let upvoteBox: Kit['upvoteBox'];
 
-export { reactionLabel } from './reactions.ts';
-
-/**
- * Someone else's byline the server named (`identified`: a person the site identified, with the
- * name it gives), or its "App user" / "Another app user" (`tester`); null for anything else, and for
- * your own and the team's messages, which show as before whatever a byline says.
- */
-const otherByline = (author: Author, byline: Byline | null | undefined): Byline | null =>
-  author === 'tester' && (byline?.kind === 'identified' || byline?.kind === 'tester') ? byline : null;
-
-/**
- * Who wrote it, as people see it. Someone else's message shows the server's byline as it comes
- * (a person the site identified by the name the server gives, or "App user"); with none (an older
- * server), the feedback's own author is "App user" and another tester's reply "Another app user".
- * "You" and "The team" either way.
- */
-export function authorLabel(author: Author, as: 'comment' | 'reply', byline?: Byline | null): string {
-  if (author === 'you') return THREAD_TEXT.you;
-  if (author === 'team') return THREAD_TEXT.team;
-  const b = otherByline(author, byline);
-  if (b) return b.name;
-  return as === 'reply' ? THREAD_TEXT.anotherTester : THREAD_TEXT.tester;
-}
-
-/** The team's name as the config gives it (at most 60 code points), else null. */
-export const teamLabel = (name: string | null | undefined): string | null => {
-  const t = typeof name === 'string' ? name.trim() : '';
-  return t.length > 0 ? Array.from(t).slice(0, 60).join('') : null;
-};
-
-const firstLetter = (s: string): string => (Array.from(s.trim())[0] ?? '').toUpperCase();
-
-/**
- * The avatar: the pintiv mark for you (white on brand blue) and for testers (grey); the
- * team's initial; a person the site identified gets the initial the server gives, in a round
- * avatar of their own. Decorative: the name is beside it.
- */
-export function avatar(who: Author, teamInitial: string | null = null, byline?: Byline | null): HTMLElement {
-  if (who === 'team') return h('span', { class: 'pv-av pv-av-team', 'aria-hidden': 'true' }, firstLetter(teamInitial ?? THREAD_TEXT.team) || 'T');
-  const b = otherByline(who, byline);
-  if (b?.kind === 'identified') return h('span', { class: 'pv-av pv-av-id', 'aria-hidden': 'true', 'data-initial': '' }, b.initial);
-  return h('span', { class: who === 'you' ? 'pv-av pv-av-me' : 'pv-av', 'aria-hidden': 'true', 'data-mark': '' }, icon(ICON_MARK(11, 13)));
-}
-
-const plural = (n: number, unit: string): string => `${n} ${unit}${n === 1 ? '' : 's'} ago`;
-
-/**
- * "just now", "5 minutes ago", "1 hour ago", "2 days ago", "3 weeks ago", "4 months ago",
- * "1 year ago" (the largest whole unit, as on mobile). A time in the future (a skewed clock) is
- * "just now"; a malformed one is null (the line leaves it out).
- */
-export function relativeAge(iso: string, now: number | Date = Date.now()): string | null {
-  const t = typeof iso === 'string' ? Date.parse(iso) : NaN;
-  const n = typeof now === 'number' ? now : now.getTime();
-  if (!Number.isFinite(t) || !Number.isFinite(n)) return null;
-  const s = Math.floor((n - t) / 1000);
-  if (s < 60) return THREAD_TEXT.justNow;
-  const m = Math.floor(s / 60);
-  if (m < 60) return plural(m, 'minute');
-  const hr = Math.floor(m / 60);
-  if (hr < 24) return plural(hr, 'hour');
-  const d = Math.floor(hr / 24);
-  if (d < 7) return plural(d, 'day');
-  if (d < 30) return plural(Math.floor(d / 7), 'week');
-  // 11 at most: 360 to 364 days is still under a year, never '12 months ago'.
-  if (d < 365) return plural(Math.min(11, Math.max(1, Math.floor(d / 30))), 'month');
-  return plural(Math.floor(d / 365), 'year');
+/** Wires the UI's helpers in (split.ts calls it once the chunk has loaded, before anything else). */
+export function use(k: Kit): void {
+  ({ api, emojiKey, statusChip, guard, settle, h, icon, trapFocus, openEmojiPicker, CHIP_ICONS, growField, isSendKey, ICON_CLOSE, ICON_SEND, imageTray, wireDropAndPaste, reactedIn, setChip, shownReactions, withReaction, authorLabel, avatar, ICON_SMILE, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT, setUpvoteBox, upvoteBox } = k);
 }
 
 /**
- * The bar's hint while a thread is open: "Pin 2 of 5. ← → to step through. Esc to close."
- * `index` is 1-based; with one pin, there's nothing to step through.
+ * The rules of THREAD_CSS (thread-shared.ts) only this chunk's elements use, in the UI's
+ * stylesheet once it has loaded (split.ts): the run after each of its marks goes at the matching
+ * mark there, in order.
  */
-export function stepHint(index: number, total: number): string {
-  const t = Math.max(1, Math.floor(total) || 1);
-  const i = Math.min(t, Math.max(1, Math.floor(index) || 1));
-  return t > 1 ? `Pin ${i} of ${t} · ← → to step through · Esc to close` : `Pin ${i} of ${t} · Esc to close`;
-}
+export const CSS = `/*@thread*/
+.pv-th-more[hidden],.pv-th-clip[hidden]{display:none}
+.pv-th-mw{position:relative;display:inline-flex}
+.pv-th-menu{position:absolute;top:calc(100% + 4px);right:0;z-index:3;background:var(--pv-surface);border:1px solid var(--pv-line);border-radius:8px;box-shadow:var(--pv-shadow);padding:4px 0;display:grid}
+.pv-th-mi{all:unset;box-sizing:border-box;min-width:166px;display:flex;align-items:center;gap:10px;padding:8px 12px;font-size:13px;line-height:17px;cursor:pointer}/*@thread*/
+.pv-th-mi:hover,.pv-th-mi:focus-visible{background:var(--pv-th-bg)}/*@thread*/
+.pv-th-lmw{flex:none;margin:-2px 0 0 auto}/*@thread*/
+@media (hover:none){.pv-th-lmw:not([data-chips]) .pv-th-ladd{opacity:1}}/*@thread*/
+.pv-th-edited{color:var(--pv-muted);font-size:12px}
+.pv-th-imgs{display:flex;gap:6px}
+.pv-th-img{display:block;width:48px;height:48px;border-radius:8px;overflow:hidden;background:var(--pv-tile)}
+.pv-th-img img{display:block;width:100%;height:100%;object-fit:cover}/*@thread*/
+.pv-th-rnote{padding:0 14px 8px;font-size:12px;color:var(--pv-muted)}
+.pv-th-rnote:empty{display:none}/*@thread*/
+.pv-th-editw{display:grid;gap:6px}
+.pv-th-etext{all:unset;box-sizing:border-box;width:100%;padding:6px 10px;border:1px solid var(--pv-line);border-radius:10px;font-size:14px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:currentColor}
+.pv-th-confirm{display:grid;gap:8px;padding:10px;border-radius:10px;background:var(--pv-th-bg);font-size:13px}
+.pv-th-btns{display:flex;justify-content:flex-end;gap:8px}
+.pv-th-btn{all:unset;box-sizing:border-box;height:28px;padding:0 12px;border-radius:14px;border:1px solid var(--pv-line);background:var(--pv-surface);font-size:13px;font-weight:600;cursor:pointer}
+.pv-th-btn[disabled]{opacity:.5;cursor:default}
+.pv-th-primary{background:var(--pv-blue);border-color:transparent;color:var(--pv-on,#fff)}
+.pv-th-del{background:#c4231c;border-color:transparent;color:#fff}/*@thread*/
+.pv-th-foot{flex:none;padding:6px 10px 10px}
+.pv-th-foot[hidden]{display:none}/*@thread*/
+.pv-th-field{display:flex;align-items:flex-end;gap:6px;background:var(--pv-th-bg);border-radius:18px;padding:6px 6px 6px 14px}
+.pv-th-text{all:unset;box-sizing:border-box;flex:1;min-width:0;height:22px;margin:3px 0;padding:0;overflow:hidden;font-size:14px;line-height:22px;color:var(--pv-ink);white-space:pre-wrap;word-break:break-word;caret-color:currentColor}
+.pv-th-text::placeholder{color:#9a9fb5}
+.pv-th-clip{width:28px;height:28px;border-radius:14px}
+.pv-th-send{width:28px;height:28px}
+.pv-th-send[disabled]{background:#c9ccd8;opacity:1}
+.pv-th-send svg{width:11px;height:13px}
+.pv-th-note{font-size:12px;color:var(--pv-muted);padding:4px 4px 0}
+.pv-th-note:empty,.pv-th-err:empty{display:none}
+.pv-th-retry,.pv-th-again{all:unset;cursor:pointer;font-size:13px;font-weight:600}
+.pv-th-retry{color:#c4231c;margin-top:8px;min-height:24px}
+.pv-th-fail{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px 0;color:var(--pv-muted);font-size:13px}
+.pv-th-again{color:var(--pv-link)}`;
 
 /** Trimmed and cut to `max` code points (a reply's 2,000 by default). */
 export const cleanReply = (text: string, max: number = MAX_REPLY): string => Array.from(text.trim()).slice(0, max).join('');
-
-export type ThreadCtx = Pick<CoreContext, 'apiBase' | 'headers' | 'originRefused' | 'emit'> & {
-  readonly config: Pick<SdkConfig, 'statuses'>;
-};
-
-/** What's known from the pin list, shown at once while the thread loads. */
-export interface ThreadPreview {
-  upvotes: number;
-  upvoted: boolean;
-  statusId: string | null;
-  version: string | null;
-  preview: string;
-  /** The pin's reply count (optional). */
-  replies?: number;
-  /** The caller's own feedback (optional: the line says "You" before the thread is in). */
-  mine?: boolean;
-  /** Optional (a Pin has them): when it was sent, edited, and its reactions. */
-  createdAt?: string | null;
-  editedAt?: string | null;
-  reactions?: Reaction[];
-  /** Who wrote it, as the server gives it (a Pin has it from newer servers). */
-  byline?: Byline;
-}
-
-export interface ThreadState {
-  upvotes: number;
-  upvoted: boolean;
-  replies: number;
-  /** The feedback's reactions now (👍 as the upvote, first, when it has any), server-confirmed. */
-  reactions: Reaction[];
-}
-
-export interface ThreadOptions {
-  ctx: ThreadCtx;
-  /** pintiv's layer (.pv-layer): the box (and a phone's scrim) is appended to it. */
-  layer: HTMLElement;
-  phone: boolean;
-  feedbackId: string;
-  preview?: ThreadPreview;
-  /** Positions the box beside the pin (computers only); called again when its height changes. */
-  place: (box: HTMLElement) => void;
-  /** ← or → while focus isn't in a text field. */
-  onStep?: (dir: -1 | 1) => void;
-  /** Esc, the close button or (phone) the scrim: the lead calls close(). */
-  onClose: () => void;
-  /** The reactions or the reply count changed (server-confirmed). */
-  onChange?: (state: ThreadState) => void;
-  /** Anything in the thread changed for good (a reply, a reaction, an edit or a delete): a kept copy is stale. */
-  onMutated?: () => void;
-  /**
-   * Whether this visitor may reply (default true). False when Pins, Similar and My feedback are
-   * all off for them: the reply field is left out (the server would refuse a reply with a 403).
-   */
-  canReply?: boolean;
-  /**
-   * Whether ⋯ on your own feedback offers Archive (default true). False when My feedback is off for
-   * this visitor: the archived list (My feedback › Archived) is the only way back, so with it off
-   * Archive is left out; Edit and Delete stay.
-   */
-  canArchive?: boolean;
-  /** Your feedback was deleted (the lead closes the thread and drops the pin); else onClose. */
-  onDeleted?: (feedbackId: string) => void;
-  /**
-   * Your feedback was archived (server-confirmed; hidden for you only): the lead closes the thread,
-   * takes the pin off the page and offers Undo. Else onClose. Called even when the thread was closed
-   * while the request was on its way (the archive happened all the same).
-   */
-  onArchived?: (feedbackId: string) => void;
-  /** The team's name for its replies (and its avatar's initial); else "The team". */
-  teamName?: string | null;
-  /**
-   * Called once the box is on the page, with its message list; what it returns runs as the box
-   * closes. On a phone the lead docks the sheet (and its reply field) on the keyboard with it.
-   */
-  onMount?: (box: HTMLElement, parts: { scroll: HTMLElement; text: HTMLTextAreaElement }) => (() => void) | void;
-}
-
-export interface ThreadHandle {
-  el: HTMLElement;
-  /** Removes the box; drops the load. A reaction or reply already sent still reports onChange. */
-  close(): void;
-  /** Focuses the reply field (or the box while the thread loads). */
-  focus(): void;
-}
 
 type Load = 'loading' | 'loaded' | 'failed';
 type Mode = { id: string; kind: 'edit' | 'confirm' } | null;
@@ -264,9 +136,6 @@ const menuIcon = (d: string): Icon => [16, 16, '0 0 24 24', ['path', { d, fill: 
 export const ICON_ARCHIVE = menuIcon('M4.5 4h15A1.5 1.5 0 0 1 21 5.5v2A1.5 1.5 0 0 1 19.5 9h-15A1.5 1.5 0 0 1 3 7.5v-2A1.5 1.5 0 0 1 4.5 4ZM5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4');
 export const ICON_EDIT = menuIcon('M15.5 5.5l3 3M4 20l1-4L16.2 4.8a2.1 2.1 0 0 1 3 3L8 19l-4 1Z');
 export const ICON_TRASH = menuIcon('M3.5 6h17M8.5 6V4.5A1.5 1.5 0 0 1 10 3h4a1.5 1.5 0 0 1 1.5 1.5V6M5.5 6l1 13.5A2 2 0 0 0 8.5 21.5h7a2 2 0 0 0 2-2L18.5 6M10 11v6M14 11v6');
-export const ICON_SMILE: Icon = [14, 14, '0 0 24 24',
-  ['circle', { cx: 12, cy: 12, r: 9.5, fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }],
-  ['path', { d: 'M8 14.5a5 5 0 0 0 8 0M9 9.5h.01M15 9.5h.01', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round' }]];
 
 const n0 = (n: number): number => Math.max(0, Math.floor(n) || 0);
 /** One request per comment and emoji. */
@@ -276,16 +145,41 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   const { ctx, phone, feedbackId } = o;
   const pv = o.preview;
   const teamName = teamLabel(o.teamName);
-  let thread: Thread | null = null;
-  let load: Load = 'loading';
-  // The feedback's upvote (its 👍) and its other reactions; each reply's are on the reply.
-  let upvotes = n0(pv?.upvotes ?? 0);
-  let upvoted = pv?.upvoted === true;
+  // What's already known (the hover card's copy, or a pin sent from this page) shows at once.
+  let thread: Thread | null = o.initial ? { ...o.initial, replies: o.initial.replies.slice(-MAX_REPLIES) } : null;
+  let load: Load = thread ? 'loaded' : 'loading';
+  /** The load failed twice (once quietly, then again as the person acted): today's error line shows. */
+  let failShown = false;
+  /** The load on its way: whether it ended loaded. */
+  let loadP: Promise<boolean> | null = null;
+  /** An action waiting for the thread (a reply, a reaction, ⋯): one at a time. */
+  let waiting = false;
+  /** Counts each change you make here (sent or done): a quiet refresh asked before one is dropped. */
+  let changes = 0;
+  /**
+   * The feedback's ID for requests: a pin sent from this page waits for the server's (null: it
+   * never went in, and the request fails as any failed one does).
+   */
+  const apiId = async (): Promise<string | null> => {
+    if (!o.serverId) return feedbackId;
+    try {
+      return await o.serverId();
+    } catch {
+      return null;
+    }
+  };
+  const noId = { ok: false as const, status: 0, featureOff: false };
+  /** `fn` with the feedback's ID for requests: at once for a pin on the server, else once its ID is in (`fail` without one). */
+  const withId = <T,>(fn: (fid: string) => Promise<T>, fail: T): Promise<T> =>
+    o.serverId ? apiId().then((fid) => (fid === null ? fail : fn(fid))) : fn(feedbackId);
+  // The feedback's upvote (the box) and its reactions (👍 among them, a separate count); each reply's are on the reply.
+  let upvotes = n0(thread ? thread.upvotes : (pv?.upvotes ?? 0));
+  let upvoted = thread ? thread.upvoted : pv?.upvoted === true;
   let upBusy = false;
   /** Counts each upvote start and finish: a reaction answer carries the upvote only when none came since it was sent. */
   let upTurn = 0;
-  let fbReacts: Reaction[] = pv?.reactions ? pv.reactions.map((r) => ({ ...r })) : [];
-  let replyCount = Math.max(0, pv?.replies ?? 0);
+  let fbReacts: Reaction[] = (thread ? thread.reactions : (pv?.reactions ?? [])).map((r) => ({ ...r }));
+  let replyCount = thread ? thread.replies.length : Math.max(0, pv?.replies ?? 0);
   /** Reactions on their way: what each wants, by comment and emoji. */
   const inflight = new Map<string, { id: string; emoji: string; want: boolean }>();
   /** By comment: how many reaction requests were sent, and the number of the newest answer applied. */
@@ -348,7 +242,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   // The feedback's upvote, its own box at the right of the comment (kept across renders).
   const upBox = upvoteBox({ count: upvotes, upvoted, interactive: true });
   upBox.classList.add('pv-th-up');
-  on(upBox, 'click', () => toggleUpvote('box'));
+  on(upBox, 'click', () => toggleUpvote());
   // A reaction the server refused for the comment's 20-emoji limit, said politely.
   const reactNote = h('p', { class: 'pv-th-rnote', role: 'status', 'aria-live': 'polite' });
   const statusSlot = h('div', { class: 'pv-th-state' });
@@ -402,6 +296,22 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   }
 
   const author = (): Author => (thread ? thread.author : pv?.mine ? 'you' : 'tester');
+  /**
+   * Runs `fn` once the thread is in: at once when it is; else after the load on its way, or a quiet
+   * second try of a failed one (only a second failure shows the error line). Nothing shows meanwhile.
+   */
+  const whenLoaded = (fn: () => void): void => {
+    if (load === 'loaded') return fn();
+    if (waiting || closed) return;
+    waiting = true;
+    settle(
+      'thread',
+      ensure().then((ok) => {
+        waiting = false;
+        if (ok && !closed) fn();
+      }),
+    );
+  };
   const nameOf = (a: Author, as: 'comment' | 'reply', b?: Byline): string => (a === 'team' ? (teamName ?? THREAD_TEXT.team) : authorLabel(a, as, b));
   /** The team acted after this message (a team reply after it): the server would say edit_closed. */
   const teamAfter = (id: string): boolean => {
@@ -462,6 +372,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       onEl(b, 'click', () => (kind === 'archive' ? settle('thread', archive()) : startMode(id, kind)));
       return b;
     };
+    if (load !== 'loaded') return whenLoaded(() => openMenu(id, btn));
     const items = [
       id === feedbackId && canArchive() ? item(THREAD_TEXT.archive, 'archive', ICON_ARCHIVE) : null,
       canEdit(id) ? item(THREAD_TEXT.edit, 'edit', ICON_EDIT) : null,
@@ -521,11 +432,12 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   }
   /** What a message is, for analytics: the feedback, an app user's reply or the team's. */
   const onOf = (id: string): ReactOn => (id === feedbackId ? 'feedback' : thread?.replies.find((r) => r.id === id)?.author === 'team' ? 'team_reply' : 'reply');
-  /** Whether the caller gave `emoji` on a message (the feedback's 👍: the upvote). */
-  const isPicked = (id: string, emoji: string): boolean => (id === feedbackId && isUpvoteEmoji(emoji) ? upvoted : reactedIn(reactsOf(id), emoji));
+  /** Whether the caller gave `emoji` on a message (👍 too: a reaction, never the upvote). */
+  const isPicked = (id: string, emoji: string): boolean => reactedIn(reactsOf(id), emoji);
   /** Opens the emoji picker from a message's ☺ (its chunk loads the first time; a failure changes nothing). */
   function openPicker(id: string, btn: HTMLElement): void {
-    if (closed || load !== 'loaded') return;
+    if (closed) return;
+    if (load !== 'loaded') return whenLoaded(() => openPicker(id, btn));
     if (pickerOpen() || picker) {
       const same = pickerBtn === btn;
       closePicker(same);
@@ -589,13 +501,12 @@ export function openThread(o: ThreadOptions): ThreadHandle {
         if (pickerTok === tok) pickerTok = null;
       });
   }
-  /** The picker's pick: the feedback's 👍 is the upvote; anything else a reaction, on or off. */
+  /** The picker's pick: a reaction on or off, 👍 on the feedback too (only the box upvotes). */
   function pick(id: string, emoji: string, from: PickFrom): void {
-    if (id === feedbackId && isUpvoteEmoji(emoji)) toggleUpvote('picker', from);
-    else toggleReaction(id, emoji, from);
+    toggleReaction(id, emoji, from);
   }
 
-  /** A message's reactions now (the feedback's without its upvote). */
+  /** A message's reactions now (the feedback's upvotes aren't among them). */
   function reactsOf(id: string): Reaction[] {
     if (id === feedbackId) return fbReacts;
     return thread?.replies.find((r) => r.id === id)?.reactions ?? [];
@@ -752,7 +663,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     );
     list.replaceChildren(...(thread?.replies ?? []).map((r) => msgEl({ ...r, as: 'reply' })));
     list.hidden = list.childElementCount === 0;
-    headMore.hidden = !(thread?.author === 'you' && canDelete(feedbackId));
+    // Your own feedback's ⋯ shows from the start (no jump when the thread comes in).
+    headMore.hidden = !(author() === 'you' && (load !== 'loaded' || canDelete(feedbackId)));
     chipSlot.replaceChildren();
     const chip = statusChip(ctx.config?.statuses, thread ? thread.statusId : pv?.statusId);
     if (chip) chipSlot.append(chip);
@@ -762,8 +674,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   const renderReacts = (): void => {
     for (const [id, p] of parts) {
       if (!box.contains(p.row)) continue;
-      // A chip only from a count of 1 (never "🔥 0"); the feedback's 👍 is its upvote box instead.
-      const shown = shownReactions(reactsOf(id), id === feedbackId);
+      // A chip only from a count of 1 (never "🔥 0"); 👍 is a chip like any other.
+      const shown = shownReactions(reactsOf(id));
       const focused = active();
       const old = new Map<string, HTMLElement>();
       for (const b of Array.from(p.row.querySelectorAll<HTMLElement>('.pv-th-re'))) old.set(emojiKey(b.dataset.emoji ?? ''), b);
@@ -807,7 +719,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       return false;
     }
   };
-  const canSend = (): boolean => o.canReply !== false && !sending && !closed && load === 'loaded' && !preparing() && cleanReply(text.value).length > 0;
+  const canSend = (): boolean => o.canReply !== false && !sending && !closed && !preparing() && cleanReply(text.value).length > 0;
   const renderSend = (): void => {
     send.disabled = !canSend() && !sending;
     if (sending) {
@@ -824,18 +736,21 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   const renderBody = (): void => {
     const hadFocus = box.contains(active());
     if (load === 'loading') {
-      statusSlot.replaceChildren(h('p', { class: 'pv-th-status', role: 'status', 'aria-busy': 'true' }, h('span', { class: 'pv-th-spin', 'aria-hidden': 'true' }), THREAD_TEXT.loading));
-    } else if (load === 'failed') {
+      // Nothing to see while it loads (the comment shows from the pin): screen readers hear it's busy.
+      statusSlot.replaceChildren(h('p', { class: 'pv-sr', role: 'status', 'aria-busy': 'true' }, THREAD_TEXT.loading));
+    } else if (load === 'failed' && failShown) {
       const again = h('button', { type: 'button', class: 'pv-th-again' }, THREAD_TEXT.tryAgain);
-      onEl(again, 'click', () => startLoad());
+      onEl(again, 'click', () => void startLoad());
       statusSlot.replaceChildren(h('div', { class: 'pv-th-fail', role: 'alert' }, h('span', {}, THREAD_TEXT.loadFailed), again));
     } else {
+      // Loaded, or a failure nobody has acted on yet: nothing shows.
       statusSlot.replaceChildren();
-      renderErr();
-      renderSend();
     }
-    // Read-only (canReply false): no reply field at all (never an error after a refused reply).
-    foot.hidden = load !== 'loaded' || o.canReply === false;
+    renderErr();
+    renderSend();
+    // Read-only (canReply false): no reply field at all (never an error after a refused reply). It
+    // shows from the start; only the error line takes its place.
+    foot.hidden = (load === 'failed' && failShown) || o.canReply === false;
     renderMsgs();
     renderReacts();
     // The body's buttons were replaced: focus goes back into the box (never lost to the page).
@@ -844,52 +759,105 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   };
 
   const emitChange = (): void => {
-    const others = fbReacts.filter((r) => !isUpvoteEmoji(r.emoji)).map((r) => ({ ...r }));
     call(() =>
       o.onChange?.({
         upvotes,
         upvoted,
         replies: replyCount,
-        reactions: upvotes > 0 ? [{ emoji: UPVOTE_EMOJI, count: upvotes, reacted: upvoted }, ...others] : others,
+        reactions: fbReacts.map((r) => ({ ...r })),
       }),
     );
   };
 
-  function startLoad(): void {
-    if (closed) return;
+  /** The server's thread in place of what showed (a reaction or upvote still on its way keeps what it shows). */
+  const apply = (t: Thread): void => {
+    if (t.replies.length > MAX_REPLIES) t.replies = t.replies.slice(-MAX_REPLIES);
+    for (const rep of t.replies) rep.reactions = withFlights(rep.id, rep.reactions ?? []);
+    thread = t;
+    fbReacts = withFlights(feedbackId, t.reactions);
+    if (!upBusy) {
+      upvotes = n0(t.upvotes);
+      upvoted = t.upvoted;
+    }
+    replyCount = t.replies.length;
+  };
+  const fetchThread = (signal: AbortSignal): Promise<{ ok: true; value: Thread } | { ok: false }> => (o.load ? o.load(signal) : api.thread(ctx, feedbackId, signal));
+
+  /** Loads the thread; whether it ended loaded (a newer load in its place: that one's outcome). */
+  function startLoad(): Promise<boolean> {
+    if (closed) return Promise.resolve(false);
     loadCtrl?.abort();
     const ctrl = new AbortController();
     loadCtrl = ctrl;
     load = 'loading';
     renderBody();
-    void api
-      .thread(ctx, feedbackId, ctrl.signal)
-      .then((r) => {
-        if (closed || ctrl !== loadCtrl) return;
+    let p: Promise<{ ok: true; value: Thread } | { ok: false }>;
+    try {
+      p = fetchThread(ctrl.signal);
+    } catch {
+      p = Promise.resolve({ ok: false });
+    }
+    const done: Promise<boolean> = p
+      .then(
+        (r) => r,
+        () => ({ ok: false }) as const,
+      )
+      .then((r): boolean | Promise<boolean> => {
+        if (closed) return false;
+        if (ctrl !== loadCtrl) return loadP && loadP !== done ? loadP : false;
         loadCtrl = null;
         if (r.ok) {
-          const t = r.value;
-          if (t.replies.length > MAX_REPLIES) t.replies = t.replies.slice(-MAX_REPLIES);
-          // A reaction or upvote still on its way keeps what it shows.
-          for (const rep of t.replies) rep.reactions = withFlights(rep.id, rep.reactions ?? []);
-          thread = t;
-          fbReacts = withFlights(feedbackId, t.reactions);
-          if (!upBusy) {
-            upvotes = n0(t.upvotes);
-            upvoted = t.upvoted;
-          }
-          replyCount = t.replies.length;
+          apply(r.value);
           load = 'loaded';
-        } else {
-          load = 'failed';
-        }
+          failShown = false;
+        } else load = 'failed';
         renderBody();
-      })
-      .catch(() => {
-        if (closed || ctrl !== loadCtrl) return;
-        load = 'failed';
-        renderBody();
+        return load === 'loaded';
       });
+    loadP = done;
+    return done;
+  }
+
+  /** The thread is in: waits for the load on its way, and tries once more quietly after a failure; a second failure shows the error line. */
+  async function ensure(): Promise<boolean> {
+    if (load === 'loaded') return true;
+    if (load === 'loading' && loadP && (await loadP)) return true;
+    if (closed) return false;
+    // A newer load may have ended meanwhile.
+    if ((load as Load) === 'loaded') return true;
+    if (await startLoad()) return true;
+    if (closed) return false;
+    failShown = true;
+    renderBody();
+    return false;
+  }
+
+  /** A thread shown from a kept copy: the server's, quietly, when it comes (nothing changes on a failure). */
+  function refresh(): void {
+    if (o.serverId) return;
+    const at = changes;
+    const ctrl = new AbortController();
+    loadCtrl = ctrl;
+    let p: Promise<{ ok: true; value: Thread } | { ok: false }>;
+    try {
+      p = fetchThread(ctrl.signal);
+    } catch {
+      return;
+    }
+    settle(
+      'thread',
+      p
+        .then((r) => {
+          if (closed || ctrl !== loadCtrl) return;
+          loadCtrl = null;
+          // Mid-change (an edit, a question, a reply or a reaction on its way): what shows stays.
+          // Or one made since it was asked for (its answer may not have it).
+          if (!r.ok || at !== changes || mode || busy || sending || inflight.size || upBusy) return;
+          apply(r.value);
+          renderBody();
+        })
+        .catch(() => undefined),
+    );
   }
 
   /**
@@ -897,9 +865,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
    * it refuses (a 20-emoji limit is said in the live note). One request per message and emoji.
    */
   function toggleReaction(id: string, emoji: string, from: ReactionFrom): void {
-    if (closed || load !== 'loaded') return;
-    // The feedback's 👍 is the upvote, never a reaction here.
-    if (id === feedbackId && isUpvoteEmoji(emoji)) return toggleUpvote('picker', from === 'chip' ? undefined : from);
+    if (closed) return;
+    if (load !== 'loaded') return whenLoaded(() => toggleReaction(id, emoji, from));
     if (id !== feedbackId && !thread?.replies.some((r) => r.id === id)) return;
     const k = flightKey(id, emoji);
     if (inflight.has(k)) return;
@@ -910,6 +877,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     reactSent.set(id, turn);
     const upAt = upTurn;
     inflight.set(k, { id, emoji, want });
+    changes++;
     setReacts(id, withReaction(reactsOf(id), emoji, want));
     reactNote.textContent = '';
     renderReacts();
@@ -918,12 +886,17 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       setReacts(id, withReaction(reactsOf(id), emoji, before));
       if (code === 'reaction_limit' && !closed) reactNote.textContent = THREAD_TEXT.reactionLimit;
     };
-    const req =
-      id === feedbackId
-        ? api.react(ctx, feedbackId, emoji, want, from).then((r) => (r.ok ? { ok: true as const, list: r.value.reactions, up: r.value } : r))
-        : api.reactReply(ctx, feedbackId, id, emoji, want, from).then((r) => (r.ok ? { ok: true as const, list: r.value.reactions, up: null } : r));
+    type Reacted = { ok: true; list: Reaction[]; up: { upvotes: number; upvoted: boolean } | null } | { ok: false; code?: string | undefined };
+    const req = withId(
+      (fid): Promise<Reacted> =>
+        id === feedbackId
+          ? api.react(ctx, fid, emoji, want, from).then((r): Reacted => (r.ok ? { ok: true, list: r.value.reactions, up: r.value } : r))
+          : api.reactReply(ctx, fid, id, emoji, want, from).then((r): Reacted => (r.ok ? { ok: true, list: r.value.reactions, up: null } : r)),
+      noId as Reacted,
+    );
     void req
       .then((r) => {
+        changes++;
         if (!r.ok) return rollback(r.code);
         inflight.delete(k);
         const newer = (reactApplied.get(id) ?? 0) > turn;
@@ -952,23 +925,25 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   }
 
   /**
-   * The upvote on or off (the box, or 👍 picked on the feedback): the count at once, then the
-   * server's; rolled back when it refuses. One at a time.
+   * The upvote on or off (the box, the only way to upvote; a 👍 reaction never touches it): the
+   * count at once, then the server's; rolled back when it refuses. One at a time.
    */
-  function toggleUpvote(via: 'box' | 'picker', from?: ReactionFrom): void {
-    if (upBusy || closed || load !== 'loaded') return;
+  function toggleUpvote(): void {
+    if (upBusy || closed) return;
+    if (load !== 'loaded') return whenLoaded(toggleUpvote);
     const before = { upvotes, upvoted };
     const want = !upvoted;
     upvotes = n0(upvotes + (want ? 1 : -1));
     upvoted = want;
     upBusy = true;
     upTurn++;
+    changes++;
     renderReacts();
-    void api
-      .upvote(ctx, feedbackId, want, via === 'picker' ? from : undefined)
+    void withId<Result<UpvoteState>>((fid) => api.upvote(ctx, fid, want), noId)
       .then((r) => {
         upBusy = false;
         upTurn++;
+        changes++;
         if (!r.ok) {
           upvotes = before.upvotes;
           upvoted = before.upvoted;
@@ -980,7 +955,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
           thread.upvotes = upvotes;
           thread.upvoted = upvoted;
         }
-        emit(want ? 'pinUpvoted' : 'pinUnupvoted', { from: via });
+        emit(want ? 'pinUpvoted' : 'pinUnupvoted', { from: 'box' });
         call(o.onMutated);
         emitChange();
       })
@@ -1006,10 +981,18 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     noteEl.textContent = '';
     renderErr();
     renderSend();
+    // Sent before the thread came: once it's in (a failed load is tried again first, quietly).
+    if (load !== 'loaded' && !(await ensure())) {
+      sending = false;
+      if (!closed) renderSend();
+      return;
+    }
     let ok: boolean;
     let refused = false;
+    changes++;
     try {
-      const r = await api.reply(ctx, feedbackId, reply, blobs.length ? blobs : undefined);
+      const fid = o.serverId ? await apiId() : feedbackId;
+      const r = fid === null ? noId : await api.reply(ctx, fid, reply, blobs.length ? blobs : undefined);
       ok = r.ok;
       if (r.ok && thread) {
         const { imagesRefused, ...row } = r.value;
@@ -1023,6 +1006,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       ok = false;
     }
     sending = false;
+    changes++;
     if (ok) {
       emit('pinReplySent');
       emitChange();
@@ -1099,18 +1083,22 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     if (!m || !t) return;
     if (t === m.text) return endMode(id);
     busy = true;
+    changes++;
     renderMsgs();
     let r: { ok: true; value: { text: string; editedAt: string | null } } | { ok: false; status: number; code?: string };
     try {
-      if (id === feedbackId) {
-        const a = await api.editFeedback(ctx, feedbackId, t);
+      const fid = o.serverId ? await apiId() : feedbackId;
+      if (fid === null) r = noId;
+      else if (id === feedbackId) {
+        const a = await api.editFeedback(ctx, fid, t);
         r = a.ok ? { ok: true, value: { text: a.value.comment, editedAt: a.value.editedAt } } : a;
       } else {
-        r = await api.editReply(ctx, feedbackId, id, t);
+        r = await api.editReply(ctx, fid, id, t);
       }
     } catch {
       r = { ok: false, status: 0 };
     }
+    changes++;
     if (r.ok) {
       const editedAt = r.value.editedAt ?? new Date().toISOString();
       const row = thread?.replies.find((x) => x.id === id);
@@ -1136,14 +1124,31 @@ export function openThread(o: ThreadOptions): ThreadHandle {
 
   async function remove(id: string): Promise<void> {
     if (busy || closed || mode?.id !== id || mode.kind !== 'confirm') return;
+    // A pin sent from this page whose server copy isn't in yet: the lead takes it (undone while
+    // held for Undo, else deleted once it's in), with nothing more shown here.
+    if (id === feedbackId && o.onDelete) {
+      let took: boolean;
+      try {
+        took = o.onDelete();
+      } catch {
+        took = false;
+      }
+      if (took) {
+        mode = null;
+        return;
+      }
+    }
     busy = true;
     renderMsgs();
     let r: { ok: true } | { ok: false; status: number; code?: string };
+    let fid: string | null = null;
     try {
-      r = id === feedbackId ? await api.deleteFeedback(ctx, feedbackId) : await api.deleteReply(ctx, feedbackId, id);
+      fid = o.serverId ? await apiId() : feedbackId;
+      r = fid === null ? noId : id === feedbackId ? await api.deleteFeedback(ctx, fid) : await api.deleteReply(ctx, fid, id);
     } catch {
       r = { ok: false, status: 0 };
     }
+    changes++;
     if (r.ok) {
       emit('commentDeleted');
       call(o.onMutated);
@@ -1152,7 +1157,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       // Gone for good: the thread closes (the lead drops the pin).
       busy = false;
       mode = null;
-      if (!closed) call(() => (o.onDeleted ? o.onDeleted(feedbackId) : o.onClose()));
+      if (!closed) call(() => (o.onDeleted ? o.onDeleted(fid ?? feedbackId) : o.onClose()));
       return;
     }
     if (r.ok) {
@@ -1186,8 +1191,10 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     opError = null;
     headMore.setAttribute('aria-busy', 'true');
     let r: { ok: true } | { ok: false; status: number; code?: string };
+    let fid: string | null = null;
     try {
-      r = await api.archive(ctx, feedbackId, true, 'menu');
+      fid = o.serverId ? await apiId() : feedbackId;
+      r = fid === null ? noId : await api.archive(ctx, fid, true, 'menu');
     } catch {
       r = { ok: false, status: 0 };
     }
@@ -1197,7 +1204,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       mode = null;
       emit('feedbackArchived', { from: 'menu' });
       call(o.onMutated);
-      if (o.onArchived) call(() => o.onArchived?.(feedbackId));
+      if (o.onArchived) call(() => o.onArchived?.(fid ?? feedbackId));
       else if (!closed) call(o.onClose);
       return;
     }
@@ -1210,7 +1217,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
 
   function focusBest(): void {
     if (closed) return;
-    if (load === 'loaded' && !foot.hidden && box.contains(text)) text.focus({ preventScroll: true });
+    if (!foot.hidden && box.contains(text)) text.focus({ preventScroll: true });
     else box.focus({ preventScroll: true });
   }
 
@@ -1309,7 +1316,10 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     }
   }
   renderReacts();
-  startLoad();
+  if (thread) {
+    renderBody();
+    refresh();
+  } else void startLoad();
   box.focus({ preventScroll: true });
   emit('threadOpened', { from: 'pin_mode' });
 
@@ -1349,109 +1359,3 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     },
   };
 }
-
-/**
- * The thread's CSS (add it to the shadow root's stylesheet with CHIP_CSS from chip.ts and
- * IMAGES_CSS). 360 px beside the pin at most 92vw; the brand color is var(--pv-blue) throughout.
- */
-export const THREAD_CSS = `
-.pv-th{--pv-th-bg:#f6f7fb;--pv-th-chip:#f1f2f7;--pv-th-hover:#f7f7fb;--pv-th-hover2:#ecedf3;display:flex;flex-direction:column;width:360px;max-width:92vw;max-height:calc(100vh - 80px);border:1px solid var(--pv-line);border-radius:14px}
-.pv-th.pv-sheet{width:auto;max-width:none;max-height:85vh;border-radius:24px 24px 0 0}
-.pv-th p{margin:0}
-.pv-th-top{position:relative;z-index:2;display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--pv-line);flex:none}
-.pv-th-title{font-size:13px;font-weight:600}
-.pv-th-hmw{margin-left:auto}
-.pv-th-x,.pv-th-more,.pv-th-clip{all:unset;box-sizing:border-box;width:24px;height:24px;border-radius:6px;display:grid;place-items:center;cursor:pointer;color:var(--pv-muted);flex:none}
-.pv-th-x svg{width:11px;height:11px}
-.pv-th-x:hover,.pv-th-more:hover,.pv-th-clip:hover{background:var(--pv-th-bg)}
-.pv-th-more[hidden],.pv-th-clip[hidden]{display:none}
-.pv-th-mw{position:relative;display:inline-flex}
-.pv-th-menu{position:absolute;top:calc(100% + 4px);right:0;z-index:3;background:var(--pv-surface);border:1px solid var(--pv-line);border-radius:8px;box-shadow:var(--pv-shadow);padding:4px 0;display:grid}
-.pv-th-mi{all:unset;box-sizing:border-box;min-width:166px;display:flex;align-items:center;gap:10px;padding:8px 12px;font-size:13px;line-height:17px;cursor:pointer}
-.pv-th-mi .pv-ic{display:grid;flex:none}
-.pv-th-mi:hover,.pv-th-mi:focus-visible{background:var(--pv-th-bg)}
-.pv-th-red,.pv-th-operr{color:#c4231c}
-/* Delete in the ⋯ menu is red, as drawn (.pv-layer button would otherwise give it the ink color). */
-.pv-layer .pv-th-mi.pv-th-red{color:#d92d20}
-.pv-th-scroll{overflow:auto;flex:1 1 auto;min-height:0;padding-bottom:4px}
-.pv-th-msg{position:relative;display:grid;gap:4px;padding:12px 14px 10px}
-.pv-th-msg:hover{background:var(--pv-th-hover)}
-.pv-th-bd{display:grid;gap:8px;padding-left:32px;min-width:0}
-.pv-th-line{display:flex;align-items:flex-start;gap:8px;min-width:0}
-.pv-th-line .pv-th-body{flex:1;min-width:0}
-.pv-th-lmw{flex:none;margin:-2px 0 0 auto}
-.pv-th-add.pv-th-ladd{opacity:0}
-.pv-th-msg:hover .pv-th-ladd,.pv-th-ladd:focus-visible,.pv-th-ladd[aria-expanded=true]{opacity:1;background:var(--pv-th-hover2)}
-@media (hover:none){.pv-th-lmw:not([data-chips]) .pv-th-ladd{opacity:1}}
-.pv-th-add[data-tip]:hover::after,.pv-th-add[data-tip]:focus-visible::after{content:attr(data-tip);position:absolute;top:calc(100% + 6px);right:0;z-index:4;background:#11142d;color:#fff;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:500;line-height:15px;white-space:nowrap;pointer-events:none}
-.pv-th-reacts .pv-th-add[data-tip]:hover::after,.pv-th-reacts .pv-th-add[data-tip]:focus-visible::after{left:0;right:auto}
-.pv-th-mw .pv-th-add[aria-expanded=true]::after{display:none}
-.pv-th-who{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--pv-muted)}
-.pv-th-who b{font-size:13px;font-weight:600;color:var(--pv-ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv-th-who .pv-th-mw{margin-left:auto}
-.pv-th-msg .pv-th-who .pv-th-more{opacity:0}
-.pv-th-msg:hover .pv-th-more,.pv-th-msg .pv-th-more:focus-visible,.pv-th-msg .pv-th-more[aria-expanded=true]{opacity:1}
-@media (hover:none){.pv-th-msg .pv-th-who .pv-th-more{opacity:1}}
-.pv-av{width:24px;height:24px;border-radius:50%;flex:none;display:grid;place-items:center;background:#e8eaf2;color:#7a7f9c;font-size:11px;font-weight:700}
-.pv-av svg{width:11px;height:13px}
-.pv-av-me,.pv-av-team{background:var(--pv-blue);color:var(--pv-on,#fff)}
-.pv-av-id{background:#fde2c8;color:#040838;font-size:12px;font-weight:600;overflow:hidden}
-.pv-th-tag{background:var(--pv-tile);color:var(--pv-link);border-radius:10px;padding:3px 8px;font-size:12px;font-weight:500}
-.pv-th-body{font-size:14px;line-height:1.3;white-space:pre-wrap;overflow-wrap:anywhere}
-.pv-th-edited{color:var(--pv-muted);font-size:12px}
-.pv-th-imgs{display:flex;gap:6px}
-.pv-th-img{display:block;width:48px;height:48px;border-radius:8px;overflow:hidden;background:var(--pv-tile)}
-.pv-th-img img{display:block;width:100%;height:100%;object-fit:cover}
-.pv-th-reacts{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.pv-th-reacts[hidden]{display:none}
-.pv-th-re,.pv-th-add{all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 8px;border-radius:12px;border:1px solid transparent;background:var(--pv-th-chip);color:var(--pv-ink);font-size:12px;font-weight:500;cursor:pointer}
-.pv-th-re[hidden]{display:none}
-.pv-th-re[aria-pressed=true]{background:var(--pv-tile);border-color:var(--pv-blue);color:var(--pv-link)}
-.pv-th-re[aria-busy=true]{opacity:.8}
-.pv-th-add{position:relative;justify-content:center;width:28px;height:24px;padding:0;background:transparent;color:var(--pv-muted)}
-.pv-th-add svg{width:16px;height:16px}
-.pv-th-add:hover{background:var(--pv-th-hover2)}
-.pv-th-em{font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;font-size:13px;line-height:1}
-.pv-th-msg.pv-th-hasup{grid-template-columns:minmax(0,1fr) auto;column-gap:12px}
-.pv-th-hasup>.pv-th-who,.pv-th-hasup>.pv-th-bd{grid-column:1}
-.pv-th-hasup>.pv-up{grid-column:2;grid-row:1 / span 2;align-self:start}
-.pv-th-rnote{padding:0 14px 8px;font-size:12px;color:var(--pv-muted)}
-.pv-th-rnote:empty{display:none}
-.pv-th-replies{list-style:none;margin:0;padding:0}
-.pv-th-replies[hidden]{display:none}
-.pv-th-editw{display:grid;gap:6px}
-.pv-th-etext{all:unset;box-sizing:border-box;width:100%;padding:6px 10px;border:1px solid var(--pv-line);border-radius:10px;font-size:14px;line-height:22px;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:currentColor}
-.pv-th-confirm{display:grid;gap:8px;padding:10px;border-radius:10px;background:var(--pv-th-bg);font-size:13px}
-.pv-th-btns{display:flex;justify-content:flex-end;gap:8px}
-.pv-th-btn{all:unset;box-sizing:border-box;height:28px;padding:0 12px;border-radius:14px;border:1px solid var(--pv-line);background:var(--pv-surface);font-size:13px;font-weight:600;cursor:pointer}
-.pv-th-btn[disabled]{opacity:.5;cursor:default}
-.pv-th-primary{background:var(--pv-blue);border-color:transparent;color:var(--pv-on,#fff)}
-.pv-th-del{background:#c4231c;border-color:transparent;color:#fff}
-.pv-th-operr{font-size:12px}
-.pv-th-foot{flex:none;padding:6px 10px 10px}
-.pv-th-foot[hidden]{display:none}
-.pv-th-foot .pv-img-row{padding:2px 4px 6px}
-.pv-th-field{display:flex;align-items:flex-end;gap:6px;background:var(--pv-th-bg);border-radius:18px;padding:6px 6px 6px 14px}
-.pv-th-text{all:unset;box-sizing:border-box;flex:1;min-width:0;height:22px;margin:3px 0;padding:0;overflow:hidden;font-size:14px;line-height:22px;color:var(--pv-ink);white-space:pre-wrap;word-break:break-word;caret-color:currentColor}
-.pv-th-text::placeholder{color:#9a9fb5}
-.pv-th-clip{width:28px;height:28px;border-radius:14px}
-.pv-th-send{width:28px;height:28px}
-.pv-th-send[disabled]{background:#c9ccd8;opacity:1}
-.pv-th-send svg{width:11px;height:13px}
-.pv-th-note{font-size:12px;color:var(--pv-muted);padding:4px 4px 0}
-.pv-th-note:empty,.pv-th-err:empty{display:none}
-.pv-th-retry,.pv-th-again{all:unset;cursor:pointer;font-size:13px;font-weight:600}
-.pv-th-retry{color:#c4231c;margin-top:8px;min-height:24px}
-.pv-th-fail{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px 0;color:var(--pv-muted);font-size:13px}
-.pv-th-again{color:var(--pv-link)}
-.pv-th-status{display:flex;align-items:center;gap:8px;padding:12px 14px 0;color:var(--pv-muted);font-size:13px}
-.pv-th-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--pv-line);border-top-color:var(--pv-blue);animation:pv-spin .8s linear infinite}
-.pv-th button:focus-visible,.pv-th a:focus-visible,.pv-th:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
-.pv-th:focus-visible{outline-offset:-3px}
-/* Touch (the phone sheet, a coarse pointer): every control is 32 px at least. */
-.pv-th.pv-sheet .pv-th-re,.pv-th.pv-sheet .pv-th-add{min-width:32px;height:32px;border-radius:16px;justify-content:center}.pv-th.pv-sheet .pv-th-x,.pv-th.pv-sheet .pv-th-more,.pv-th.pv-sheet .pv-th-clip,.pv-th.pv-sheet .pv-th-send{width:32px;height:32px}
-@media (pointer:coarse){.pv-th .pv-th-re,.pv-th .pv-th-add{min-width:32px;height:32px;border-radius:16px;justify-content:center}.pv-th .pv-th-x,.pv-th .pv-th-more,.pv-th .pv-th-clip,.pv-th .pv-th-send{width:32px;height:32px}}
-@media (prefers-color-scheme:dark){.pv-layer .pv-th-mi.pv-th-red{color:#ff8a80}.pv-th{--pv-th-bg:var(--pv-soft);--pv-th-chip:var(--pv-soft);--pv-th-hover:rgba(255,255,255,.04);--pv-th-hover2:var(--pv-soft)}.pv-th-red,.pv-th-operr,.pv-th-retry{color:#ff8a80}.pv-th-send[disabled]{background:var(--pv-line)}}
-@media (prefers-reduced-motion:reduce){.pv-th{animation:none}.pv-th-spin{animation-duration:3s}}
-@keyframes pv-spin{to{transform:rotate(360deg)}}
-`;

@@ -30,7 +30,7 @@ import type { FlushContext, PintivEvent, PintivEventProperties } from '../shared
 import { hintKey, OUTBOX_DB, OUTBOX_HINT } from '../shared/outbox-keys.ts';
 import { MAX_IMAGES } from './api.ts';
 import { guard } from './diagnostics.ts';
-import { refusedStatus, retryable, sendSubmission, type SendResult } from './submit.ts';
+import { refusedStatus, retryable, sendAnswer, sendSubmission, type SendResult } from './submit.ts';
 import { quietly } from './usage.ts';
 
 /** localStorage: `{ "<key>": until }`, the items (and the flusher) a tab is sending now. */
@@ -53,6 +53,13 @@ export const MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 export const FLUSH_GAP_MS = 30_000;
 export const FLUSH_GAP_MAX_MS = 30 * 60_000;
 const STORE = 'items';
+/**
+ * The key prefix of an answer to "Is this fixed for you?" (ui/fix-ask.ts): kept, capped and sent
+ * later like a report, but never a report itself (not in My feedback's "Waiting to send", nor in
+ * the saved-report counts or the sent pill).
+ */
+export const ANSWER_KEY = 'answer-';
+const isAnswer = (key: string): boolean => key.startsWith(ANSWER_KEY);
 const FLUSHER = '*flush';
 
 export interface OutboxScope {
@@ -93,6 +100,11 @@ export interface OutboxItem extends OutboxScope {
    * report saved offline (the cloud-off mark, My feedback's "Waiting to send"). Missing: not saved.
    */
   savedAt?: number;
+  /**
+   * An answer to "Is this fixed for you?" (its key starts ANSWER_KEY): the ask's ID. `meta` is then the
+   * answer (`{ answer, text? }`) and `blob` the attached screen, sent to the ask's answer route.
+   */
+  ask?: string;
 }
 
 /** Why an item was deleted unsent (`savedReportExpired`'s `reason`). */
@@ -403,6 +415,8 @@ export interface OutboxOptions {
   storage: KV | null;
   now?: () => number;
   send?: Send;
+  /** Sends an answer to "Is this fixed for you?" (sendAnswer's default when absent). For tests. */
+  answer?: typeof sendAnswer;
   /** Waits between a send's tries (sendSubmission's default when absent). For tests. */
   backoff?: (attempt: number) => number;
 }
@@ -412,6 +426,7 @@ export class Outbox {
   private readonly storage: KV | null;
   private readonly now: () => number;
   private readonly sendFn: Send;
+  private readonly answerFn: typeof sendAnswer;
   private readonly backoff: ((attempt: number) => number) | undefined;
   /** Leases this page holds, with the time each was written until (to tell a lost one). */
   private readonly held = new Map<string, number>();
@@ -442,6 +457,7 @@ export class Outbox {
     this.storage = o.storage;
     this.now = o.now ?? Date.now;
     this.sendFn = o.send ?? sendSubmission;
+    this.answerFn = o.answer ?? sendAnswer;
     this.backoff = o.backoff;
   }
 
@@ -476,7 +492,7 @@ export class Outbox {
 
   /** An item deleted unsent: one savedReportExpired, and the pages hear of it. */
   private expiredOne(key: string, reason: ExpiryReason, r?: Pick<SendResult, 'status' | 'code'>): void {
-    this.emit('savedReportExpired', { reason });
+    if (!isAnswer(key)) this.emit('savedReportExpired', { reason });
     this.tell({ kind: 'dropped', key, why: reason, ...(r ? { status: r.status, code: r.code } : {}) });
   }
 
@@ -567,7 +583,7 @@ export class Outbox {
       this.savedHere.set(saved.key, saved.savedAt ?? 0);
       // Bounded: the oldest marks go first (the outbox itself keeps MAX_ITEMS).
       for (const k of this.savedHere.keys()) if (this.savedHere.size > MAX_ITEMS * 2) this.savedHere.delete(k);
-      this.emit('reportSavedOffline');
+      if (!isAnswer(item.key)) this.emit('reportSavedOffline');
       this.tell({ kind: 'saved', key: item.key });
       return saved;
     }, null);
@@ -583,7 +599,7 @@ export class Outbox {
     try {
       const now = this.now();
       return (await this.list())
-        .filter((i) => this.owned(i, scope, currentWho) && !expired(i, now) && !heldNow(i, now) && !this.sending.has(i.key) && !this.held.has(i.key))
+        .filter((i) => !isAnswer(i.key) && this.owned(i, scope, currentWho) && !expired(i, now) && !heldNow(i, now) && !this.sending.has(i.key) && !this.held.has(i.key))
         .reverse();
     } catch {
       return [];
@@ -667,11 +683,13 @@ export class Outbox {
       const stop = (): boolean => this.stale(item.key, epoch);
       // The images only when it has some: an item kept before images were supported sends as it always did.
       const images = imagesOf(item);
-      const r = await this.sendFn(item.apiBase, headers, item.meta, item.blob, item.key, this.backoff, stop, ...(images.length ? [images] : []));
+      const r = isAnswer(item.key)
+        ? await this.answerFn(item.apiBase, headers, item.ask ?? '', item.meta, item.blob, this.backoff, stop)
+        : await this.sendFn(item.apiBase, headers, item.meta, item.blob, item.key, this.backoff, stop, ...(images.length ? [images] : []));
       if (r.ok || alreadySent(r)) {
         await this.drop(item.key);
-        // A report saved offline that went: how long it waited (whole seconds).
-        const was = this.savedAtOf(item);
+        // A report saved offline that went: how long it waited (whole seconds). Never an answer.
+        const was = isAnswer(item.key) ? null : this.savedAtOf(item);
         // A reset() during the send: the site still hears of it, pintiv's counts don't (the previous person's).
         const sentAfter = (): void => this.emit('savedReportSent', { waitSeconds: Math.max(0, Math.round((this.now() - (was ?? 0)) / 1000)) });
         if (was !== null && stop()) quietly(sentAfter);
@@ -776,7 +794,8 @@ export class Outbox {
         const r = await this.deliver(live, headers, epoch, true);
         if (r.cancelled) break;
         if (!r.leased) continue;
-        if (r.ok) sent++;
+        // An answer isn't saved feedback: the sent pill and outboxSent count reports only.
+        if (r.ok && !isAnswer(live.key)) sent++;
         else if (offlineResult(r)) {
           // No connection (no answer, 408, 429, 5xx): not this item's fault, so not counted
           // against it; the rest wait for the next trigger.

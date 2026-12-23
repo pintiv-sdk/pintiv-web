@@ -20,8 +20,25 @@ export const SEND_AFTER_MS = 5000;
 /** pintiv's frames per report, at most (the API's limit). */
 export const MAX_FRAMES = 20;
 
-/** The script tag's files (beside each other), and the npm package's name for its frames. */
-const SCRIPT_FILES = ['pintiv.js', 'pintiv-ui.js', 'pintiv-picker.js'];
+/**
+ * The script tag's files (beside each other): the UI's own, the emoji picker's, Where people get
+ * stuck's (it catches its own errors and reports none, but its frames count as pintiv's) and the
+ * UI's split
+ * chunks (split.ts), and the npm package's name for its frames.
+ * pintiv's API takes exactly these.
+ */
+export const SCRIPT_FILES: readonly string[] = [
+  'pintiv.js',
+  'pintiv-ui.js',
+  'pintiv-picker.js',
+  'pintiv-stuck.js',
+  'pintiv-my-feedback.js',
+  'pintiv-samples.js',
+  'pintiv-filters.js',
+  'pintiv-drawing.js',
+  'pintiv-thread.js',
+  'pintiv-images.js',
+];
 const NPM_FILE = '@pintiv/web';
 
 let onFail: ((where: DiagnosticsPart, err: unknown) => void) | undefined;
