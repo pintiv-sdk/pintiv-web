@@ -52,9 +52,9 @@ export const UI_CSS = `
 .pv-pin{position:absolute;width:32px;height:32px;margin:-32px 0 0 -16px;pointer-events:none}
 .pv-pin svg{position:absolute;left:-4px;top:-4px;width:40px;height:44px;filter:drop-shadow(0 2px 1.5px rgba(4,8,56,.3))}
 .pv-pin path{fill:var(--pv-blue)}
-.pv-pin svg:first-child path{fill:#fff}
+.pv-pin svg:first-child path{fill:var(--pv-pe,#fff);stroke:var(--pv-pe,#fff)}
 .pv-box{position:absolute;border:2px solid var(--pv-blue);background:rgba(var(--pv-rgb,37,4,253),.08);border-radius:4px;pointer-events:none}
-.pv-outline{position:absolute;border:2px dashed var(--pv-blue);border-radius:8px;pointer-events:none;box-shadow:0 0 0 3px rgba(255,255,255,.7)}
+.pv-outline{position:absolute;border:2px dashed var(--pv-blue);border-radius:8px;pointer-events:none;box-shadow:0 0 0 2px var(--pv-pe,#fff),inset 0 0 0 2px var(--pv-pe,#fff)}
 .pv-follow{position:absolute;background:#040838;color:#fff;border-radius:999px;padding:5px 10px;font-size:12px;font-weight:500;white-space:nowrap;pointer-events:none;z-index:2}
 .pv-follow[hidden]{display:none}
 .pv-cursor{position:absolute;width:24px;height:24px;margin:-12px 0 0 -12px;border:2px solid var(--pv-blue);border-radius:50%;pointer-events:none;background:rgba(var(--pv-rgb,37,4,253),.12)}

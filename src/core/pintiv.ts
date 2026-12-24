@@ -2,10 +2,11 @@
 // button, the shortcut and the page-error buffers. The UI, capture and upload load on first open.
 //
 // The config: sessionStorage keeps a copy for the first paint (the button and the page-error
-// buffers), for cacheSeconds. What an open uses is asked for again on every open, so a change made
-// in the dashboard shows the next time feedback opens; and again when the tab comes back after a
-// while (FRESH_ON_RETURN_MS).
-import type { AskLink, CoreContext, DiagnosticsPart, Entry, Launch, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
+// buffers), for cacheSeconds. It's asked for again on every open, when the tab comes back after a
+// while (FRESH_ON_RETURN_MS), and, with the change signal on (src/live/, its own chunk), when the
+// dashboard changes it and on every return to the tab (with If-None-Match: a 304 keeps the copy).
+// A fresh one applies at once: the button, and what's open.
+import type { CoreContext, DiagnosticsPart, Entry, Launch, LiveLink, LiveModule, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
 import { launchFor, rectOf } from './launch.ts';
 import { featureOn, parseConfig } from './config.ts';
 import { buildKind, installId, renewInstallId, resolveApiBase, tokenSaysTester } from './net.ts';
@@ -26,8 +27,7 @@ const FEEDBACK_ATTR = 'data-pintiv-feedback';
 const CONFIG_CACHE = 'pintiv.config';
 /** pintiv's element, inline and !important: the site's CSS can't hide or move pintiv's layer. */
 const HOST_CSS =
-  'all:initial!important;display:block!important;position:fixed!important;top:0!important;left:0!important;' +
-  'width:0!important;height:0!important;overflow:visible!important;z-index:2147483647!important;';
+  'all:initial;display:block;position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;'.replace(/;/g, '!important;');
 /** How long an open waits for its fresh config before it opens with the one it has. */
 export const OPEN_WAIT_MS = 600;
 /** A tab that comes back (visibilitychange to visible) asks again when its config is older than this. */
@@ -35,8 +35,8 @@ export const FRESH_ON_RETURN_MS = 60_000;
 /**
  * The bounds on config requests from one page, half the API's per-install limit
  * (`config_install`, 120 an hour; `config_ip`, 1,200 an hour): none within MIN_FETCH_GAP_MS of the
- * last (or the config's cacheSeconds, when that's shorter), and at most MAX_FETCHES_PER_HOUR in
- * any hour. An open past them uses the config it has. They're per page: several tabs or page
+ * last (or the config's cacheSeconds, when that's shorter; the change signal's refetch skips this
+ * gap), and at most MAX_FETCHES_PER_HOUR in any hour. An open past them uses the config it has. They're per page: several tabs or page
  * loads of one install share the API's limit, and past it (429) the config in use is kept.
  */
 export const MIN_FETCH_GAP_MS = 5_000;
@@ -110,12 +110,14 @@ const dropStuck = (): void => {
  * `loadStuck`: Where people get stuck's chunk (src/stuck/), loaded only once a config says
  * `stuckSignals: true` and the site allows usage analytics.
  */
-export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => Promise<StuckModule>): PintivApi {
+export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => Promise<StuckModule>, loadLive?: () => Promise<LiveModule>): PintivApi {
   let settings: Settings | null = null;
   let apiBase = '';
   let config: SdkConfig | null = null;
   /** When `config` was fetched (a cached copy: when it was first fetched). */
   let configAt = 0;
+  /** The answer to this page's newest config request, for the change signal (null: none sent, or no answer). */
+  let lastRes: Response | null = null;
   let configLoading: Promise<SdkConfig | null> | null = null;
   /** When this page's config requests went out, the last hour's (bounded by MAX_FETCHES_PER_HOUR). */
   let fetchTimes: number[] = [];
@@ -204,7 +206,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
    * For the UI chunk's counts: the config request's headers (no identity token), and when they may
    * go. Where people get stuck's chunk gets it too, with the config, the screen and the version.
    */
-  const usage: AskLink = {
+  const usage: LiveLink = {
     base: () => apiBase,
     headers: baseHeaders,
     on: () => !!(settings?.usageAnalytics && enabled && !originRefused && config?.enabled),
@@ -217,6 +219,11 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     // "Is this fixed for you?" (applyConfig): the site's masks, and the headers with the identity token.
     mask: () => settings?.mask,
     auth: headers,
+    // The change signal (src/live/): whether it may wait (the site's isEnabled, the domain allowed,
+    // pintiv working), and a refetch past the gap with its own headers (If-None-Match).
+    may: () => enabled && !originRefused && !failed,
+    res: () => lastRes,
+    refetch: (h) => fetchConfig(true, null, h),
   };
 
   function ensureHost(): ShadowRoot | null {
@@ -234,7 +241,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
   /** Shown while pintiv is on here; in its "on" look while feedback is open. */
   function refreshButton(): void {
     safe(() => {
-      const visible = !!config?.enabled && enabled && !originRefused && !failed;
+      // Open stays shown while a config that turned feedback off waits for the person to finish typing (the UI closes then).
+      const visible = (config?.enabled || isOpen) && enabled && !originRefused && !failed;
       if ((!visible && !button) || buttonFailed) return;
       const r = ensureHost();
       if (!r || !settings) return;
@@ -303,9 +311,13 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
    * Where people get stuck: its chunk loads (and starts, or lifts a pause) only while the config
    * says so and the usage link is on (usageAnalytics, isEnabled, feedback on, the domain allowed);
    * it follows later configs itself. A config that doesn't say so deletes what wasn't sent, loaded or not.
+   * The change signal's chunk loads once a config has `configChanges` (and starts, or follows the
+   * config, with each one applied): it decides itself, and stops when the config in use doesn't say
+   * `enabled: true`.
    */
-  function armStuck(): void {
+  function armChunks(): void {
     if (!config) return;
+    if (config.configChanges) loadLive?.().then((m) => m.start(usage), () => undefined);
     if (!config.stuckSignals) dropStuck();
     else if (usage.on()) loadStuck?.().then((m) => m.start(usage), () => undefined);
   }
@@ -324,10 +336,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     config = next;
     configAt = at;
     armErrors();
-    armStuck();
+    armChunks();
     // "Is this fixed for you?": the UI chunk's ask() decides when its card may show (src/ui/fix-ask.ts).
     if (next.fixAsk && next.enabled && enabled) void theUi().then((u) => run('open', () => u.ask?.(usage)), () => undefined);
-    if (!next.enabled && isOpen) ui?.close();
+    // What's open (and the button, once the UI styles it) takes it now; feedback turned off closes
+    // once the person isn't typing (src/ui/index.ts).
+    run('config', () => ui?.configChanged?.(next));
     refreshButton();
   }
 
@@ -353,22 +367,24 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     fetchTimes = fetchTimes.filter((t) => now - t < 3_600_000 && t <= now).slice(-MAX_FETCHES_PER_HOUR);
   }
 
-  /** Whether one more config request stays within this page's bounds (see MIN_FETCH_GAP_MS). */
-  function mayFetch(now: number): boolean {
+  /** Whether one more config request stays within this page's bounds (see MIN_FETCH_GAP_MS); `now_` skips the gap. */
+  function mayFetch(now: number, now_?: unknown): boolean {
     trimFetchTimes(now);
     const last = fetchTimes[fetchTimes.length - 1];
     const gap = Math.min(MIN_FETCH_GAP_MS, (config?.cacheSeconds ?? 0) * 1000);
     // A config asked for with another token (identify() since) is asked for again at once.
-    if (last !== undefined && now - last < gap && (config?.updatesFor ?? null) === identity) return false;
+    if (!now_ && last !== undefined && now - last < gap && (config?.updatesFor ?? null) === identity) return false;
     return fetchTimes.length < MAX_FETCHES_PER_HOUR;
   }
 
   /**
    * The config: on page load (`fresh` false) the first-paint copy when it's within cacheSeconds,
-   * else the API's. With `fresh` (an open, a tab coming back) always the API's, within the bounds
-   * above; past them, the config in use. One request at a time: concurrent calls share it.
+   * else the API's. With `fresh` (an open, a tab coming back, `now_`: the change signal) always the
+   * API's, within the bounds above; past them, the config in use. One request at a time: concurrent
+   * calls share it. `now_`'s headers (the change signal's If-None-Match) are added; any answer but a
+   * 200 (a 304 too) keeps the config in use.
    */
-  function fetchConfig(fresh = false, placement: string | null = null): Promise<SdkConfig | null> {
+  function fetchConfig(fresh = false, placement: string | null = null, now_?: Record<string, string>): Promise<SdkConfig | null> {
     if (configLoading) return configLoading;
     if (!fresh) {
       const cached = readCache();
@@ -379,7 +395,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     }
     const now = Date.now();
     // A page with no config yet always asks (it waits for it).
-    if (config && !mayFetch(now)) return Promise.resolve(config);
+    if (config && !mayFetch(now, now_)) return Promise.resolve(config);
     trimFetchTimes(now);
     fetchTimes.push(now);
     // Every supported browser has AbortController (README: the build's targets); were a page to break it,
@@ -389,14 +405,15 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     // With the identity token, the answer may say the person's update emails are covered
     // (`updates`): kept in memory with the token it was asked with (the UI uses it only for that
     // token's person), never in sessionStorage; a reset() meanwhile drops it.
-    const who = identity;
+    let who: string | null | undefined = identity;
     const gen = generation;
+    const h = { ...headers(), ...now_ };
     // In a promise, so a fetch the page replaced that throws at once is a failed request like any other.
     configLoading = new Promise<Response>((resolve) =>
       resolve(
         fetch(`${apiBase}/v1/sdk/config`, {
           // A named button's open names it (and the screen, setScreen's), for the dashboard's list.
-          headers: placement ? { ...headers(), 'X-Pintiv-Placement': placement, ...(screen ? { 'X-Pintiv-Screen': encodeURIComponent(screen) } : {}) } : headers(),
+          headers: placement ? { ...h, 'X-Pintiv-Placement': placement, ...(screen ? { 'X-Pintiv-Screen': encodeURIComponent(screen) } : {}) } : h,
           credentials: 'omit',
           cache: 'no-store',
           signal: ctrl.signal,
@@ -404,6 +421,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
       ),
     )
       .then(async (res) => {
+        lastRes = res;
         if (res.status === 403) {
           // The spec's Error: { error: { code, message } }.
           const body = (await res.json().catch(() => null)) as { error?: { code?: unknown } } | null;
@@ -415,7 +433,9 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         const parsed = parseConfig(json);
         // The config isn't the user's (but `updates`): a reset meanwhile drops only that.
         if (parsed) {
-          if (gen === generation) [parsed.updates, parsed.fixAsk] = [(json as SdkConfig).updates, (json as SdkConfig).fixAsk];
+          // Asked for before a reset(): not this person's answer (and its ETag isn't theirs: updatesFor undefined, src/live/).
+          // (gen - generation: any other generation; the page-load budget)
+          if (gen - generation) parsed.updates = parsed.fixAsk = who = undefined;
           parsed.updatesFor = who;
           safe(() =>
             sessionStorage.setItem(
@@ -437,7 +457,10 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     return configLoading;
   }
 
-  /** A tab that comes back asks for a config older than FRESH_ON_RETURN_MS (a site left open while its settings change). */
+  /**
+   * A tab that comes back asks for a config older than FRESH_ON_RETURN_MS (a site left open while its
+   * settings change). With the change signal on, its chunk asks too, at once (src/live/).
+   */
   function onVisible(): void {
     run('config', () => {
       if (document.visibilityState !== 'visible' || !settings || !config || originRefused) return;
@@ -735,8 +758,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
       run('button', () => {
         if (!enabled && isOpen) ui?.close();
         refreshButton();
-        // isEnabled back on: Where people get stuck may start now.
-        armStuck();
+        // isEnabled back on: Where people get stuck may start now, and the change signal wait (or stop).
+        armChunks();
       });
     },
   };

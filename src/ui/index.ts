@@ -18,7 +18,7 @@
 // draws (pins, the drop, the open comment box, the drawing, the cards) follows the page. The
 // viewport is captured as the pin is dropped (the viewport version and the box's thumbnail), and
 // the full page is rendered after Send with the drop mapped at the scroll it was made at.
-import type { AskLink, CoreContext, DiagnosticsPart, EntryOption, FlushContext, PintivSentReport, ScreenshotHiding, ViewRect } from '../shared/types.ts';
+import type { AskLink, CoreContext, DiagnosticsPart, EntryOption, FlushContext, PintivSentReport, ScreenshotHiding, SdkConfig, ViewRect } from '../shared/types.ts';
 import { pagePath, reportTitle, sentThumbnail, tellSent } from './sent.ts';
 import { askForget, askPutOff, startAsk } from './fix-ask.ts';
 import { localHost, PLACEMENT_WARNING, planOpen, type OpenPlan } from './buttons.ts';
@@ -86,6 +86,7 @@ import { PinPreview } from './preview.ts';
 import { isSampleId, placeNear, SAMPLE_FIRE_MS, SAMPLE_REPLY_MS, sampleOf, samplePins, SAMPLES_CSS, SAMPLES_TEXT, samplesLabel, sandboxOf, type YoursHandle } from './samples.ts';
 import { loadSamples, samplesLoaded, type SamplesChunk } from './samples-split.ts';
 import { counts as placementCounts } from './placement.ts';
+import { centerPlan, screenOrder, ScrollGestures, type Axis, type ScrollBox } from './pin-scroll.ts';
 import { fail, guard, setFail, settle } from './diagnostics.ts';
 
 /** The thread chunk's openThread (split/thread.ts), handed over once it's loaded. */
@@ -99,6 +100,10 @@ const SWALLOW_MS = 700;
 /** The open comment box's pin, as the pins layer knows it (for the edge markers). */
 export const DRAFT_ID = 'draft:composer';
 /** Pointer events on the page that pin mode keeps from it (the stage lets pointers through). */
+/** Keys that scroll up and down (on the page, or from pin mode's stage). */
+const SCROLL_KEYS: ReadonlySet<string> = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
+/** The most ancestors read for the boxes that scroll around a pin. */
+const MAX_BOX_LEVELS = 24;
 const PAGE_BLOCKED = ['pointerup', 'mousedown', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu', 'touchstart', 'touchend', 'selectstart', 'dragstart'] as const;
 /** What pin mode adds to the page while it's on (a sheet the document adopts, removed at the end). */
 export const PAGE_CSS = '*,*::before,*::after{cursor:crosshair!important}iframe,frame,embed,object{pointer-events:none!important}';
@@ -110,6 +115,28 @@ export const SENT_NOTE_MS = UNDO_MS;
 const HOLD_MARGIN_MS = 1000;
 /** A send another tab or page is sending: how often this page looks whether it went. */
 export const OTHER_POLL_MS = 2000;
+/** While a feature the config turned off waits for the person to finish typing, how often it looks again. */
+export const OFF_CHECK_MS = 1000;
+/** The "↓ N below" marker's own distance from the bottom (its stylesheet's), in px. */
+const MARKER_BOTTOM = 16;
+
+/**
+ * The "↓ N below" marker's distance from the window's bottom (px; null: its stylesheet's), given
+ * its middle `at` and half width, where it would sit (`bottom`) and the toasts and pills at the
+ * bottom (`notes`, viewport rects): any of them across its width in the window's lower half puts
+ * it 8 px above the highest one, never on top of it or under it.
+ */
+export function markerBottom(at: number, half: number, bottom: number | null, notes: { left: number; right: number; top: number; bottom: number; width: number; height: number }[], windowH: number): number | null {
+  const mine = bottom ?? MARKER_BOTTOM;
+  let out = bottom;
+  for (const r of notes) {
+    if (!(r.width > 0 && r.height > 0) || at + half <= r.left || at - half >= r.right) continue;
+    // Only the notes at the bottom (a toast in the upper half is no bottom note).
+    if (r.bottom < windowH / 2) continue;
+    out = Math.max(mine, out ?? 0, windowH - r.top + 8);
+  }
+  return out;
+}
 /** A full-page render nobody has used for this long is let go (its canvas is large). */
 export const FULL_IDLE_MS = 30_000;
 /** The most a full-page render waits for a painted frame (a hidden tab may never paint). */
@@ -191,6 +218,43 @@ onSplitCss((css) => {
 /** Branding's sheet (brandCss()), and the CSS it holds. */
 let brandSheet: CSSStyleSheet | null = null;
 let brandSheetCss = '';
+/** The shadow root the sheets were adopted in (the button's too): a fresh config restyles it, open or not. */
+let brandRoot: ShadowRoot | null = null;
+
+/**
+ * Branding, from `config`: the UI's sheet for its theme, then the accent's sheet (pintiv's layer
+ * and its button), replacing an earlier config's. Everything pintiv shows reads its colors from
+ * them, so a fresh config's restyles what's on screen at once (pins, pin mode, threads, the button).
+ */
+function applyBranding(root: ShadowRoot, config: SdkConfig): void {
+  const branding = brandingOf(config.branding);
+  const ui = (uiSheets[branding.theme] ??= sheet(forceTheme(ALL_CSS(), branding.theme)));
+  const css = brandCss(branding);
+  if (brandSheet && css !== brandSheetCss) brandSheet.replaceSync(css);
+  brandSheet ??= sheet(css);
+  brandSheetCss = css;
+  brandRoot = root;
+  const had = root.adoptedStyleSheets;
+  const stale = Object.values(uiSheets).some((s) => s !== ui && had.includes(s));
+  if (stale || had.indexOf(ui) < 0 || had.indexOf(brandSheet) < had.indexOf(ui)) {
+    const mine = new Set<CSSStyleSheet>([...Object.values(uiSheets), brandSheet]);
+    root.adoptedStyleSheets = [...had.filter((s) => !mine.has(s)), ui, brandSheet];
+  }
+}
+
+/**
+ * A config was applied (src/core/pintiv.ts): pintiv's button (once an open styled it) and what's
+ * open take it now. Never throws.
+ */
+export function configChanged(config: SdkConfig): void {
+  try {
+    const c = uiConfig(config);
+    if (brandRoot) applyBranding(brandRoot, c);
+    session?.configChanged(c);
+  } catch (err) {
+    fail('sheet', err);
+  }
+}
 let session: Session | null = null;
 
 // pintiv's own errors (src/ui/diagnostics.ts): the core calls report() after one.
@@ -511,6 +575,10 @@ class Session {
   private composerCleanup: (() => void) | null = null;
   /** The open field's Updates switch looks again at who is covered (identify() changed the person). */
   private composerIdentity: (() => void) | null = null;
+  /** The open field holds something (a comment, images, images being prepared). */
+  private composerBusy: (() => boolean) | null = null;
+  /** A feature the config turned off, waiting for the person to finish typing (turnedOff). */
+  private offTimer = 0;
   private cursor: Point | null = null;
   private cursorEl: HTMLElement | null = null;
   /**
@@ -580,6 +648,8 @@ class Session {
   // The held send, its toast, and the field's Draw switch.
   private held: Held | null = null;
   private sentToast: Toast | null = null;
+  /** Watches the toasts and pills at the bottom come and go, for the "↓ N below" marker. */
+  private notesWatch: MutationObserver | null = null;
   /** The toast after Archive, with Undo (one at a time: a newer archive replaces it). */
   private archToast: ArchivedToast | null = null;
   /** Moving your own pin (pin-move.ts): the "Pin moved" toast with Undo, the tip, a drag under way, the keys' move. */
@@ -616,6 +686,18 @@ class Session {
   private quietFocus = false;
   /** The pinHere()/pointOut() prompt is up (the follow label stays hidden). */
   private prompting = false;
+  /** The hint's prompt: hidden (false) while a finger is down or the page scrolls, back (true) once it has settled. */
+  private promptBack: ((show: boolean) => void) | null = null;
+  /** Ends the hint's prompt for good (a pin dropped, a key, a mouse press). */
+  private promptHide: (() => void) | null = null;
+  /** The scrolls under pin mode (pin-scroll.ts): the hint, the stepper's own scrolls, pinModeScrolled. */
+  private gestures: ScrollGestures | null = null;
+  /**
+   * The stepper's order while stepping (screen order when the first step was taken): kept while it
+   * steps, so the stepper's own scrolls (a carousel, a list inside the page) can't reorder it; read
+   * again once the person scrolls, or a thread opens or closes another way.
+   */
+  private stepOrder: string[] | null = null;
   /** What this open does (ui/buttons.ts): pin mode, at once or plain, or the chooser first. */
   private plan: OpenPlan = { kind: 'pin' };
   /** Bumped by each pin opened or jumped to, so a slower jump can't reopen an older pin. */
@@ -702,20 +784,8 @@ class Session {
 
   start(): void {
     const { root } = this.ctx;
-    // Branding, from this open's config: the UI's sheet for its theme, then the accent's sheet
-    // (pintiv's layer and its button), replacing an earlier open's.
-    const branding = brandingOf(this.ctx.config.branding);
-    const ui = (uiSheets[branding.theme] ??= sheet(forceTheme(ALL_CSS(), branding.theme)));
-    const css = brandCss(branding);
-    if (brandSheet && css !== brandSheetCss) brandSheet.replaceSync(css);
-    brandSheet ??= sheet(css);
-    brandSheetCss = css;
-    const had = root.adoptedStyleSheets;
-    const stale = Object.values(uiSheets).some((s) => s !== ui && had.includes(s));
-    if (stale || had.indexOf(ui) < 0 || had.indexOf(brandSheet) < had.indexOf(ui)) {
-      const mine = new Set<CSSStyleSheet>([...Object.values(uiSheets), brandSheet]);
-      root.adoptedStyleSheets = [...had.filter((s) => !mine.has(s)), ui, brandSheet];
-    }
+    // Branding, from this open's config.
+    applyBranding(root, this.ctx.config);
     root.append(this.layer);
     // The chooser and My feedback sit above the button, on its corner's side.
     this.place(this.ctx.options.position);
@@ -786,8 +856,11 @@ class Session {
     this.gesture?.();
     this.gesture = null;
     this.pinsLoad?.abort();
-    clearTimeout(this.noteTimer);
+    safe(() => this.closeSentToast());
+    safe(() => this.notesWatch?.disconnect());
+    this.notesWatch = null;
     clearTimeout(this.recheckTimer);
+    clearTimeout(this.offTimer);
     safe(() => this.preview.destroy());
     // Sends under way go on in the background (kept in the outbox until the server has them); the
     // full-page render is freed once they're done with it.
@@ -901,6 +974,50 @@ class Session {
   private turnOff(via: 'esc' | 'done'): void {
     this.ctx.emit('commentsToggled', { state: 'off', via });
     this.end();
+  }
+
+  /**
+   * A fresh config while open: it's the session's from now on (statuses, display, what's read when
+   * used). Pin mode's tint and border follow at once, the pins restyle (Branding is restyled by its
+   * sheet); feedback turned off ends the session, and pins turned off leave only your own pins,
+   * once nobody is typing (looked at again every OFF_CHECK_MS meanwhile).
+   */
+  configChanged(config: SdkConfig): void {
+    if (this.ended) return;
+    (this.ctx as { config: SdkConfig }).config = config;
+    const stage = this.stage;
+    const tint = stage?.querySelector<HTMLElement>('.pv-tint');
+    if (tint) tint.style.background = tintColor(config.display.tint);
+    const border = stage?.querySelector('.pv-border');
+    if (stage && !config.display.border) border?.remove();
+    else if (stage && !border) tint?.after(h('div', { class: 'pv-border' }));
+    this.restyle();
+    this.turnedOff();
+  }
+
+  /**
+   * Whether someone is at work here: a comment or images in the field, a send held (its Undo), a
+   * drawing (the tools open, or marks not sent yet), a reply, a send or an edit in a thread. Sends
+   * already on their way don't count: they go on after the session ends, as with Done.
+   */
+  typing(): boolean {
+    return !!(this.composerBusy?.() || this.held || this.drawing || this.drawModel.marks.length || this.thread?.busy?.());
+  }
+
+  /** Feedback or pins the config in use turned off: done now, or once nobody is typing. */
+  private turnedOff(): void {
+    clearTimeout(this.offTimer);
+    const off = !this.ctx.config.enabled;
+    if (!off && !(this.pinsOn && !this.on('pins'))) return;
+    if (this.typing()) {
+      this.offTimer = window.setTimeout(guard('config', () => this.turnedOff()), OFF_CHECK_MS);
+      return;
+    }
+    if (off) this.end();
+    else {
+      this.pinsOff();
+      this.go(this.loadPins());
+    }
   }
 
   private on(feature: 'pins' | 'similar' | 'myFeedback' | 'drawing'): boolean {
@@ -1230,6 +1347,7 @@ class Session {
   }
 
   private closeThread(): void {
+    this.stepOrder = null;
     const had = this.thread !== null;
     const pinId = this.threadPin;
     safe(() => this.thread?.close());
@@ -1413,38 +1531,69 @@ class Session {
       // The spread: the tint and the border grow out of the button's centre.
       safe(() => spread([tint, border].filter((e): e is HTMLDivElement => e !== null), fromStage, stage.clientWidth, stage.clientHeight));
     }
+    // A scroll under pin mode (a drag, a wheel, a fling, pintiv's own steps): followed so the hint
+    // hides while it goes on and comes back once it has settled, and each scroll of the person's
+    // counts once. Before pin mode's own press handlers, which stop the press on the window.
+    this.watchScrolls();
     if (from) {
-      // The prompt points at the button; the first click or tap hides it (and drops the pin).
+      // The prompt points at the button; the first click or tap hides it (and drops the pin). A
+      // finger down or a scroll hides it for as long as they last: it comes back where the page
+      // settles, pointing at the button again while that is still on screen.
       const prompt = h('div', { class: 'pv-prompt', role: 'status', 'data-pintiv': 'prompt' }, phone ? 'Tap anywhere to leave feedback' : 'Click to drop a pin');
       this.layer.append(prompt);
-      safe(() => {
-        const at = promptPlacement(from, { w: prompt.offsetWidth, h: prompt.offsetHeight }, { w: innerWidth, h: innerHeight }, this.barH);
+      const placePrompt = (at0: ViewRect | null): boolean => {
+        const at = at0 && onScreen(at0, innerHeight, this.barH) ? promptPlacement(at0, { w: prompt.offsetWidth, h: prompt.offsetHeight }, { w: innerWidth, h: innerHeight }, this.barH) : null;
+        if (!at) return false;
         prompt.style.left = `${at.left}px`;
         prompt.style.top = `${at.top}px`;
         prompt.dataset.side = at.side;
         prompt.style.setProperty('--pv-arrow', `${at.arrow}px`);
-      });
+        return true;
+      };
+      safe(() => placePrompt(from));
       this.prompting = true;
       const hide = (): void => {
         this.prompting = false;
+        this.promptBack = null;
         prompt.remove();
       };
-      this.listen(window, 'pointerdown', hide, { capture: true, passive: true }, 'pins');
+      this.promptHide = hide;
+      // Back once the page has settled: where the button is now (when it still shows).
+      this.promptBack = (show: boolean): void => {
+        if (!this.prompting || this.ended) return;
+        if (!show) {
+          prompt.hidden = true;
+          return;
+        }
+        const now = safe(() => ctx.measureFrom());
+        const at = now ? { ...now, top: now.top - this.barH } : null;
+        prompt.hidden = safe(() => placePrompt(at)) !== true;
+      };
+      this.listen(window, 'pointerdown', (e) => {
+        // A finger may be a tap (it drops the pin) or a drag (it scrolls): hidden while it's down.
+        if ((e as PointerEvent).pointerType === 'touch' || (e as PointerEvent).pointerType === 'pen') this.promptBack?.(false);
+        else hide();
+      }, { capture: true, passive: true }, 'pins');
       this.listen(this.layer, 'keydown', hide, undefined, 'pins');
-      // It points at the button where it was: a scroll moves the button away from it. From the next
-      // frame (the scroll that moved the page below the bar is dispatched in this one).
-      requestAnimationFrame(guard('pins', () => {
-        if (!this.ended && this.prompting) this.listen(window, 'scroll', hide, { capture: true, passive: true }, 'pins');
-      }));
     }
     safe(() => this.showSamples());
     this.go(this.loadPins(), false, 'pins');
     // A press on the page is pin mode's (the capture phase, before the page's own handlers);
-    // the page never sees it. Wheel, scrollbars and touch drags are left to the page: nothing here
-    // listens to wheel or touchmove on the page.
+    // the page never sees it. Wheel, scrollbars and touch drags are left to the page: wheel and
+    // touchstart are only heard passively (watchScrolls), never cancelled.
     this.listen(window, 'pointerdown', (e) => this.onPagePointer(e as PointerEvent), { capture: true }, 'pins');
     // Leaving the page while a send is held: it goes now (kept in the outbox, as any unsent feedback is).
     this.listen(window, 'pagehide', () => safe(() => this.commitHeld()), undefined, 'upload');
+    // A toast or a pill coming or going at the bottom: the "↓ N below" marker moves clear of it
+    // (the layer's and the root's own children only: never the page's).
+    safe(() => {
+      const notes = new MutationObserver(guard('pins', () => this.placeMarkers()));
+      notes.observe(this.layer, { childList: true });
+      notes.observe(this.ctx.root, { childList: true });
+      this.notesWatch = notes;
+    });
+    // Their entrance animations move them up by a few px: measured again once they end.
+    for (const at of [this.layer, this.ctx.root]) this.listen(at, 'animationend', () => safe(() => this.placeMarkers()), undefined, 'pins');
     for (const type of PAGE_BLOCKED) {
       // touchstart and touchend can't cancel a scroll from a passive listener, and don't need to.
       const passive = type === 'touchstart' || type === 'touchend';
@@ -2201,9 +2350,25 @@ class Session {
     if (y && !y.serverId && y.pending.size) this.yoursLeft = y;
   }
 
-  /** The pins ← → steps through, in number order: never the samples. */
+  /**
+   * The pins ← → steps through, in screen order (top to bottom, where each is now, off-screen ones
+   * too): never the samples. A pin on another screen, or not loaded, isn't among them.
+   */
   private stepIds(): string[] {
-    return (this.pins?.orderedIds() ?? []).filter((id) => !isSampleId(id));
+    const kept = this.stepOrder;
+    if (kept && this.threadPin && kept.includes(this.threadPin)) return kept;
+    return screenOrder(this.pins?.placements() ?? [], isSampleId, (p) => this.anchorPoint(p.pin));
+  }
+
+  /** Where a pin's anchor is on its element now (client px), or null (no element, or none laid out). */
+  private anchorPoint(pin: Pin): Point | null {
+    const a = pin.anchor;
+    if (!a || typeof a.target !== 'string' || (a.scroll && a.scroll.container === a.target)) return null;
+    const el = resolveAnchorPath(a.target);
+    const r = el?.getBoundingClientRect();
+    if (!r || !(r.width > 0) || !(r.height > 0)) return null;
+    const frac = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.5);
+    return { x: r.left + frac(a.offset?.x) * r.width, y: r.top + frac(a.offset?.y) * r.height - this.barH };
   }
 
   /** The sample "Your feedback" box is what's open (not its pin's real thread, once it's in). */
@@ -2622,11 +2787,14 @@ class Session {
   private openPinWith(openThread: OpenThread, pin: Pin, stepped: boolean, job: SendJob | null = null): void {
     const { ctx } = this;
     this.navs++;
+    const order = stepped ? this.stepOrder : null;
     this.closeCard();
     if (this.composer) this.closeComposer();
     this.closeDrawing();
     safe(() => this.thread?.close());
     this.threadPin = pin.id;
+    // A step keeps the stepper's order; a pin opened another way starts it again from the screen.
+    this.stepOrder = order;
     this.pins?.select(pin.id);
     this.stage?.querySelector<HTMLElement>('.pv-follow')?.setAttribute('hidden', '');
     const ids = this.stepIds();
@@ -2728,22 +2896,28 @@ class Session {
     };
   }
 
-  /** ← → while a thread is open: the next or previous pin by number, scrolled to when off screen. */
+  /**
+   * ← → while a thread is open: the next or previous pin in screen order. The page scrolls so it
+   * sits near the middle of the screen, and its thread opens.
+   */
   private stepPin(dir: -1 | 1): void {
+    safe(() => this.pins?.replace());
     const ids = this.stepIds();
     if (ids.length < 2 || !this.threadPin) return;
+    this.stepOrder = ids;
     const i = ids.indexOf(this.threadPin);
-    const next = this.pinList.find((p) => p.id === ids[(i + dir + ids.length) % ids.length]);
+    const id = i < 0 ? ids[dir > 0 ? 0 : ids.length - 1] : ids[(i + dir + ids.length) % ids.length];
+    const next = this.pinList.find((p) => p.id === id);
     if (!next) return;
     this.ctx.emit('pinsStepped');
-    if (this.pins?.pinPoint(next.id)) this.openPin(next, true);
-    else this.goToPin(next, true);
+    this.goToPin(next, true);
   }
 
   /**
-   * An edge marker (or a step to an off-screen pin): the page scrolls to the pin's element and the
-   * pin's thread opens (nothing to capture again: the page is live). The open comment box's
-   * own marker scrolls back to its pin.
+   * An edge marker (the nearest pin that way) or a step: the page scrolls so the pin sits near the
+   * middle of the screen (smoothly, or at once with reduced motion) and the pin's thread opens
+   * (nothing to capture again: the page is live). The open comment box's own marker scrolls back
+   * to its pin.
    */
   private goToPin(pin: Pin, stepped = false): void {
     if (this.ended) return;
@@ -2763,15 +2937,222 @@ class Session {
       this.composer?.querySelector<HTMLElement>('.pv-text')?.focus({ preventScroll: true });
       return;
     }
-    safe(() => {
-      const a = pin.anchor;
-      const el = a ? resolveAnchorPath(a.target) : null;
-      if (el) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
-      else if (a?.scroll && a.scroll.container === 'html') scrollTo({ left: a.scroll.offset.x, top: a.scroll.offset.y, behavior: 'instant' as ScrollBehavior });
+    const nav = this.navs;
+    const was = { thread: this.thread, threadPin: this.threadPin, composer: this.composer, drawing: this.drawing };
+    this.revealPin(pin, () => {
+      // Pin mode closed, another pin was asked for meanwhile, or the person did something else
+      // while the page scrolled (closed the thread, dropped a pin, started drawing): theirs wins.
+      if (this.ended || this.navs !== nav) return;
+      if (this.thread !== was.thread || this.threadPin !== was.threadPin || this.composer !== was.composer || this.drawing !== was.drawing) return;
+      this.openPin(pin, stepped);
     });
+  }
+
+  /**
+   * Scrolls so `pin` sits near the middle of the screen (as near as the page allows), then `then`.
+   * Each scrolling box around the pin's element centers it in itself, then the page moves it to the
+   * middle. On a computer the thread opens at once and follows the pin as it moves; on a phone it
+   * opens once the scroll has settled (its sheet then keeps the pin above itself).
+   */
+  private revealPin(pin: Pin, then: () => void): void {
+    const g = this.gestures;
+    g?.cancelOwn();
+    const plan = safe(() => this.centerPlanFor(pin));
+    if (!plan || (plan.boxes.length === 0 && plan.pageTop === null)) {
+      safe(() => this.pins?.replace());
+      then();
+      return;
+    }
+    const smooth = !reducedMotion();
+    const behavior = (smooth ? 'smooth' : 'instant') as ScrollBehavior;
+    const now = !this.phone || !smooth || !g;
+    // pintiv's own scroll: not counted as the person's (pinModeScrolled).
+    g?.own(now ? undefined : then);
+    safe(() => {
+      for (const m of plan.boxes) m.el.scrollTo({ left: m.left, top: m.top, behavior });
+      if (plan.pageTop !== null) this.scrollPageTo(plan.pageTop, behavior);
+    });
+    safe(() => this.pins?.replace());
+    if (now) then();
+  }
+
+  /** How each box and the page scroll to bring `pin` to the middle of the screen (pin-scroll.ts), or null. */
+  private centerPlanFor(pin: Pin): ReturnType<typeof centerPlan<Element>> | null {
     this.pins?.replace();
+    const placed = this.pins?.placements().find((q) => q.pin.id === pin.id) ?? null;
+    // A pin kept at its screenshot's point doesn't move with the page: nothing to scroll.
+    if (placed?.kind === 'byScreen') return null;
+    const a = pin.anchor;
+    const via = placed ? (placed.kind === 'above' || placed.kind === 'below' ? placed.via : placed.kind) : null;
+    let el: Element | null = null;
+    // Inside a scrolling box: its target (with every box around it), or the box it was dropped in.
+    let own = false;
+    if (a && via !== 'byScroll') el = resolveAnchorPath(a.target);
+    if (!el && a?.scroll && a.scroll.container !== 'html') {
+      el = resolveAnchorPath(a.scroll.container);
+      own = !!el;
+    }
+    // On its element: the anchor's point there (a placement's x is kept on the screen, so a pin off
+    // to a side of a carousel would read as nearer than it is).
+    const off = a?.offset;
+    const frac = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.5);
+    const r0 = el && !own ? el.getBoundingClientRect() : null;
+    let pt = r0 && r0.width > 0 && r0.height > 0 ? { x: r0.left + frac(off?.x) * r0.width, y: r0.top + frac(off?.y) * r0.height } : placed ? { x: placed.x, y: placed.y + this.barH } : null;
+    if (!pt) {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      pt = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }
+    const root = document.scrollingElement ?? document.documentElement;
+    const main = this.scroller?.isConnected && this.scroller !== root ? this.scroller : null;
+    const boxes = el ? scrollBoxes(el, own, main) : [];
+    const page = main
+      ? { scroll: { x: main.scrollLeft, y: main.scrollTop }, max: { x: main.scrollWidth - main.clientWidth, y: main.scrollHeight - main.clientHeight } }
+      : { scroll: { x: scrollX, y: scrollY }, max: { x: root.scrollWidth - root.clientWidth, y: root.scrollHeight - (root.clientHeight || innerHeight) } };
+    return centerPlan(pt, boxes, page, { x: innerWidth / 2, y: (this.barH + innerHeight) / 2 });
+  }
+
+  /** Scrolls the page (its main panel in a shell, else the window) to `top`. */
+  private scrollPageTo(top: number, behavior: ScrollBehavior): void {
+    const root = document.scrollingElement ?? document.documentElement;
+    const s = this.scroller;
+    if (s?.isConnected && s !== root) s.scrollTo({ top, left: s.scrollLeft, behavior });
+    else window.scrollTo({ top, left: scrollX, behavior });
+  }
+
+  /**
+   * The hint (the tip above the bar, and the prompt by the button) hides while a finger is down or
+   * the person scrolls (`away`), and comes back once the page has settled. The tip comes back with
+   * its words as they are then (a faded first tip stays gone).
+   */
+  private hintAway(away: boolean): void {
     if (this.ended) return;
-    this.openPin(pin, stepped);
+    safe(() => {
+      const tip = this.tools?.tip;
+      if (tip) tip.style.visibility = away ? 'hidden' : '';
+    });
+    safe(() => this.promptBack?.(!away));
+  }
+
+  /**
+   * Follows the scrolls under pin mode (pin-scroll.ts): wheel, trackpad, fingers, keys and the
+   * scroll events of the page and of every element in it, all heard passively (never cancelled).
+   * A scroll hides the hint; once it has settled (the finger up, any fling over) the pins are
+   * placed again, the hint comes back, and a scroll of the person's counts once
+   * (`pinModeScrolled`, with its axis). pintiv's own scrolls (the stepper, the edge markers) don't count.
+   */
+  private watchScrolls(): void {
+    const g = new ScrollGestures({
+      // The person's scroll hides the hint; pintiv's own (a step) keeps the tip, which says which
+      // pin is open. A scroll the page makes by itself moves the button from the prompt: the
+      // prompt hides until it settles (the tip, at the bar, stays).
+      onStart: (user, own) => {
+        if (user) this.hintAway(true);
+        else if (!own) safe(() => this.promptBack?.(false));
+      },
+      onSettle: (axis: Axis, user: boolean) => {
+        if (this.ended) return;
+        safe(() => this.pins?.replace());
+        this.hintAway(false);
+        if (!user) return;
+        // The stepper counts what's there now.
+        this.stepOrder = null;
+        this.ctx.emit('pinModeScrolled', { axis });
+      },
+    });
+    this.gestures = g;
+    this.cleanups.push(() => {
+      g.destroy();
+      if (this.gestures === g) this.gestures = null;
+    });
+    const posOf = (t: EventTarget | null): Point | null =>
+      t === document || t === window ? { x: scrollX, y: scrollY } : t instanceof Element ? { x: t.scrollLeft, y: t.scrollTop } : null;
+    safe(() => {
+      g.note(document, { x: scrollX, y: scrollY });
+      const s = this.scroller;
+      if (s?.isConnected) g.note(s, { x: s.scrollLeft, y: s.scrollTop });
+    });
+    const opts = { capture: true, passive: true };
+    // Scroll doesn't bubble: the capture phase hears scrolling elements too (pintiv's own, in its
+    // shadow root, never reach the window).
+    this.listen(window, 'scroll', (e) => g.scroll(e.target, safe(() => posOf(e.target)) ?? null), opts, 'pins');
+    this.listen(window, 'wheel', (e) => {
+      const w = e as WheelEvent;
+      g.wheel(w.deltaX, w.deltaY);
+    }, opts, 'pins');
+    this.listen(window, 'keydown', (e) => {
+      // Keys typed in a field (the page's, or pintiv's) don't scroll.
+      const t = e.composedPath()[0];
+      if (t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement || t instanceof HTMLSelectElement || (t instanceof HTMLElement && t.isContentEditable)) return;
+      const k = (e as KeyboardEvent).key;
+      const axis = k === 'ArrowLeft' || k === 'ArrowRight' ? 'x' : SCROLL_KEYS.has(k) ? 'y' : null;
+      if (axis) g.key(axis);
+    }, opts, 'pins');
+    // Fingers by their touches (a touch the browser takes for a scroll ends its pointer events at
+    // once, while the finger stays down; touchmove isn't needed, the scrolls themselves say which
+    // way); the mouse by its pointer (a press on a scrollbar).
+    const touches = (e: Event, fn: (t: Touch) => void): void => {
+      const list = (e as TouchEvent).changedTouches;
+      for (let i = 0; list && i < list.length && i < 10; i++) {
+        const t = list[i];
+        if (t) fn(t);
+      }
+    };
+    const fingers = (e: Event): number[] => {
+      const list = (e as TouchEvent).touches;
+      const ids: number[] = [];
+      for (let i = 0; list && i < list.length && i < 10; i++) {
+        const t = list[i];
+        if (t) ids.push(t.identifier);
+      }
+      return ids;
+    };
+    // A touch's end goes to the element it began on: one the page removes meanwhile (a list that
+    // recycles its rows) is out of the window's reach, so its end is heard there too, once.
+    const ends = new Map<EventTarget, () => void>();
+    const hearEnd = (t: EventTarget | null): void => {
+      if (!t || t === window || t === document || ends.has(t) || ends.size >= 10) return;
+      const end = guard('pins', (e: Event): void => {
+        off();
+        if (!e.composedPath().includes(window)) lifted(e);
+      });
+      const off = (): void => {
+        t.removeEventListener('touchend', end, true);
+        t.removeEventListener('touchcancel', end, true);
+        ends.delete(t);
+      };
+      t.addEventListener('touchend', end, { capture: true, passive: true });
+      t.addEventListener('touchcancel', end, { capture: true, passive: true });
+      ends.set(t, off);
+    };
+    this.cleanups.push(() => {
+      for (const off of [...ends.values()]) off();
+    });
+    this.listen(window, 'touchstart', (e) => {
+      touches(e, (t) => g.down(t.identifier, 'touch', t.clientX, t.clientY));
+      g.sync(fingers(e));
+      safe(() => hearEnd(e.composedPath()[0] ?? null));
+      // The hint hides while a finger is down (a tap or a drag: it's not known yet).
+      this.hintAway(true);
+    }, opts, 'pins');
+    const lifted = (e: Event): void => {
+      touches(e, (t) => g.up(t.identifier, 'touch'));
+      g.sync(fingers(e));
+      // A finger that didn't scroll (a tap drops the pin first, and ends the hint): it comes back.
+      if (!g.fingerDown && !g.scrolling) setTimeout(guard('pins', () => !g.scrolling && !g.fingerDown && this.hintAway(false)), 0);
+    };
+    this.listen(window, 'touchend', lifted, opts, 'pins');
+    this.listen(window, 'touchcancel', lifted, opts, 'pins');
+    this.listen(window, 'pointerdown', (e) => {
+      const p = e as PointerEvent;
+      if (p.pointerType === 'mouse') g.down(p.pointerId, 'mouse', p.clientX, p.clientY);
+    }, opts, 'pins');
+    const mouseUp = (e: Event): void => {
+      const p = e as PointerEvent;
+      if (p.pointerType === 'mouse') g.up(p.pointerId, 'mouse');
+    };
+    this.listen(window, 'pointerup', mouseUp, opts, 'pins');
+    this.listen(window, 'pointercancel', mouseUp, opts, 'pins');
   }
 
   /**
@@ -2946,22 +3327,36 @@ class Session {
     const box = this.stage?.querySelector<HTMLElement>('[data-pintiv=pins]');
     const bar = this.tools?.rect();
     if (!box || !bar) return;
+    // Its width (about 120 px; measured once it shows).
+    const half = Math.max(120, box.querySelector<HTMLElement>('.pv-mk-b')?.offsetWidth ?? 0) / 2;
+    let at = innerWidth / 2;
+    // Its distance from the bottom: null keeps the stylesheet's (16 px).
+    let bottom: number | null = null;
     if (this.phone) {
       // Right above the bar (the tip moves up above it while it shows: TOOLS_CSS).
-      box.style.setProperty('--pv-mk-bottom', `${Math.round(innerHeight - bar.top + 12)}px`);
-      return;
+      bottom = innerHeight - bar.top + 12;
+    } else {
+      const left = this.ctx.options.position?.corner === 'bottom-left';
+      // The design's place at 1440 px: its middle 304 px from the bar's edge, kept on the page.
+      const x = left ? Math.min(innerWidth - 64, bar.right + 304) : Math.max(64, bar.left - 304);
+      const under = left ? innerWidth / 2 > bar.left - 80 : innerWidth / 2 < bar.right + 80;
+      at = under || (left ? x > innerWidth / 2 : x < innerWidth / 2) ? x : innerWidth / 2;
+      box.style.setProperty('--pv-mk-left', at === innerWidth / 2 ? '50%' : `${Math.round(at)}px`);
+      // A narrow window with no room beside the bar: the marker (about 120 px wide) goes above it instead.
+      const overlaps = at + half + 8 > bar.left && at - half - 8 < bar.right;
+      if (overlaps) bottom = innerHeight - bar.top + 12;
     }
-    const left = this.ctx.options.position?.corner === 'bottom-left';
-    // The design's place at 1440 px: its middle 304 px from the bar's edge, kept on the page.
-    const x = left ? Math.min(innerWidth - 64, bar.right + 304) : Math.max(64, bar.left - 304);
-    const under = left ? innerWidth / 2 > bar.left - 80 : innerWidth / 2 < bar.right + 80;
-    const at = under || (left ? x > innerWidth / 2 : x < innerWidth / 2) ? x : innerWidth / 2;
-    box.style.setProperty('--pv-mk-left', at === innerWidth / 2 ? '50%' : `${Math.round(at)}px`);
-    // A narrow window with no room beside the bar: the marker (about 120 px wide) goes above it instead.
-    const half = Math.max(60, box.querySelector<HTMLElement>('.pv-mk-b')?.offsetWidth ?? 0) / 2;
-    const overlaps = at + half + 8 > bar.left && at - half - 8 < bar.right;
-    if (overlaps) box.style.setProperty('--pv-mk-bottom', `${Math.round(innerHeight - bar.top + 12)}px`);
-    else box.style.removeProperty('--pv-mk-bottom');
+    // A toast or the saved pill below it: the marker sits 8 px above, never on top.
+    bottom = markerBottom(at, half, bottom, this.bottomNotes().map((el) => el.getBoundingClientRect()), innerHeight);
+    if (bottom === null) box.style.removeProperty('--pv-mk-bottom');
+    else box.style.setProperty('--pv-mk-bottom', `${Math.round(bottom)}px`);
+  }
+
+  /** The toasts and pills at the bottom that the "↓ N below" marker keeps clear of. */
+  private bottomNotes(): HTMLElement[] {
+    const pill = this.ctx.root.querySelector<HTMLElement>('.pv-opill');
+    return [this.sentToast?.el, this.#moveToast?.el, this.#splitNote?.el, this.archToast?.el, pill]
+      .filter((e): e is HTMLElement => !!e?.isConnected && !e.hidden);
   }
 
   /**
@@ -3111,12 +3506,14 @@ class Session {
   private drop(p: Point, box: [Point, Point] | null, outlined = true): void {
     const stage = this.stage;
     if (!stage) return;
-    // The first click: the tip fades.
+    // The first click: the tip fades, and the hint goes for good.
     this.fadeTip();
+    safe(() => this.promptHide?.());
     // A sample's box (or your feedback's) gives way to the new pin's field, however it was dropped.
     if (isSampleId(this.threadPin) || this.#yoursBoxOpen()) this.closeThread();
-    // A new pin while a send is held: the held one goes now.
+    // A new pin while a send is held: the held one goes now; its toast makes way for the new comment.
     safe(() => this.commitHeld());
+    safe(() => this.closeSentToast());
     const pin = droppedPin();
     pin.style.left = `${p.x}px`;
     pin.style.top = `${p.y - this.barH}px`;
@@ -3329,6 +3726,7 @@ class Session {
       : null;
     renderUpdates();
     this.composerIdentity = recover;
+    const dirty = (this.composerBusy = () => !!(text.value.trim() || tray?.count() || preparing()));
     f.switches.append(...[shotChip.el, tray ? imagesChip.el : null, drawChip?.el ?? null, updatesChip?.el ?? null].filter((e): e is HTMLButtonElement => e !== null));
     // "↵ to send" at the row's end (computers: a phone's keyboard has its own Send).
     if (!phone) f.switches.append(f.enterHint);
@@ -3538,9 +3936,14 @@ class Session {
     const unwire = tray ? safe(() => wireDropAndPaste(box_, tray)) : null;
     // On a phone the page stays undimmed behind the dock, and a tap outside the field while the
     // keyboard is up only puts the keyboard away (the dock drops to the bottom, a tap on the field
-    // brings it back); a tap outside with the keyboard away closes the box. A drag on it scrolls the
-    // page under. The tap that dropped the pin had its click taken before the box opened.
+    // brings it back); a tap outside with the keyboard away closes the box. A drag on it doesn't
+    // scroll: the pin stays on what it points at while it waits (swipe the field down or send it
+    // first). The tap that dropped the pin had its click taken before the box opened.
     const scrim = phone ? h('div', { class: 'pv-scrim', 'data-pintiv': 'composer-scrim' }) : null;
+    if (scrim) {
+      scrim.style.touchAction = 'none';
+      scrim.style.overscrollBehavior = 'none';
+    }
     // Whether the field had the focus as the tap began (a press outside it may take the focus first).
     let typing = false;
     const focusedText = (): boolean => (box_.getRootNode() as Document | ShadowRoot).activeElement === text;
@@ -3564,6 +3967,7 @@ class Session {
       untrap();
       closePop();
       if (this.composerIdentity === recover) this.composerIdentity = null;
+      if (this.composerBusy === dirty) this.composerBusy = null;
       dock?.destroy();
       dock = null;
       spacer?.remove();
@@ -3874,8 +4278,8 @@ class Session {
     clearTimeout(held.timer);
     // The toast closing with the focus on it (Undo, ✕): the focus goes to the sent pin, not the page.
     const hadFocus = !this.ended && this.toastHasFocus();
-    this.sentToast?.close();
-    this.sentToast = null;
+    // The toast goes with the hold: the upload runs out of sight (nothing changes when pintiv answers).
+    this.closeSentToast();
     const { ctx } = this;
     const s = held.snap;
     // The thumbnails' object URLs: the blobs go on in the send.
@@ -3959,6 +4363,7 @@ class Session {
       this.sentNote = null;
     }
     this.sentToast = null;
+    clearTimeout(this.noteTimer);
     // Nothing is sent: its job takes it out of the outbox and lets its lease go.
     held.decide(false);
     this.jobs = this.jobs.filter((j) => j !== held.job);
@@ -3999,17 +4404,18 @@ class Session {
   }
 
   /**
-   * The dark toast says "Sent" with Undo and ✕ while the send is held, above the tools (where the
-   * tip was). Done stays the pintiv button's.
+   * The dark toast says "Sent" with Undo while the send is held, above the tools (where the tip
+   * was): online drawn as the design (no ✕); offline, the saved line with Undo and ✕. The upload and
+   * its retries then run out of sight. Done stays the pintiv button's.
    */
   private showSent(named: string | null = null): void {
-    clearTimeout(this.noteTimer);
-    this.sentToast?.close();
+    this.closeSentToast();
     const offline = browserOffline();
     this.sentToast = safe(() =>
       sentToast({
         layer: this.layer,
         online: !offline,
+        ...(offline ? {} : { flow: true }),
         onUndo: () => this.undo(),
         // ✕: Undo is gone, so the held send goes now; focus back on that pin.
         onDismiss: () => {
@@ -4030,12 +4436,18 @@ class Session {
     // The tip gives way to the toast (it sits where the toast does).
     safe(() => this.fadeTip(true));
     this.pins?.schedule();
-    this.noteTimer = window.setTimeout(guard('sheet', () => {
-      this.sentToast?.close();
-      this.sentToast = null;
+    this.noteTimer = window.setTimeout(guard('sheet', () => this.closeSentToast()), SENT_NOTE_MS);
+  }
+
+  /** The send toast goes (Undo, its time, a new pin, the end), whoever's it was. */
+  private closeSentToast(): void {
+    clearTimeout(this.noteTimer);
+    this.sentToast?.close();
+    this.sentToast = null;
+    if (this.sentNote) {
       this.sentNote = null;
       this.pins?.schedule();
-    }), SENT_NOTE_MS);
+    }
   }
 
   /** The first tip goes after the first click (at once with `now`: the Sent toast takes its place). */
@@ -4197,7 +4609,7 @@ class Session {
       const viewMeta = this.metaFor(s, viewShot, drawn);
       const viewBlob = viewShot ? jpeg : null;
       // The images go with every version of the send (the same parts, in order, on a retry).
-      const built: OutboxItem = { ...scope, key: job.key, created: job.at, meta: viewMeta, blob: viewBlob, ...(imgs.length ? { images: imgs } : {}), size: itemSize(viewMeta, viewBlob, imgs), attempts: 0, heldUntil };
+      const built: OutboxItem = { ...scope, key: job.key, created: job.at, meta: viewMeta, blob: viewBlob, ...(imgs.length ? { images: imgs } : {}), size: itemSize(viewMeta, viewBlob, imgs), attempts: 0, heldUntil, ...(job.offlineAtSend ? {} : { quiet: true }) };
       if (ob.stale(job.key, job.epoch)) stale = true;
       else if (!undone) {
         await ob.keep(built, job.epoch);
@@ -4344,7 +4756,8 @@ class Session {
     } else if (item && offlineResult(r)) {
       // No connection (no answer, or 408/429/5xx once the retries are spent): saved, and
       // sent by the outbox once the browser is back online. Never the warning or Retry.
-      const saved = await ob.markSaved(item, job.epoch);
+      // Told "Sent" (online at Send): its later send is quiet too.
+      const saved = await ob.markSaved(item, job.epoch, !job.offlineAtSend);
       if (!saved) {
         // reset() meanwhile, or it's gone (another page sent it, or it was discarded).
         if (ob.stale(item.key, job.epoch)) this.cancelled(job);
@@ -4352,19 +4765,14 @@ class Session {
         return;
       }
       job.item = saved;
-      // Online at Send: it keeps looking sent, and it's tried again quietly. Offline at Send: saved, as before.
+      // Online at Send: it keeps looking sent, and it's tried again quietly, with nothing on screen
+      // (no Saved pill: the person was told "Sent"). Offline at Send: saved, as before (the Send
+      // toast said so already).
       if (job.offlineAtSend) job.state = 'saved';
       else {
         job.state = 'sending';
         job.quiet = true;
         this.quietRetry(job);
-      }
-      // The Saved pill: "Saved on your device. We'll send it when you're back online." (the Send toast said so already
-      // when offline then).
-      // (Once: not again on each quiet try.)
-      if (!job.offlineAtSend && !job.deleted && (job.quietTries ?? 0) <= 1) {
-        safe(() => showPill('saved', 0, ctx.root));
-        this.announce(OFFLINE_TEXT.saved);
       }
     } else {
       job.state = 'failed';
@@ -4504,7 +4912,7 @@ class Session {
       if (kept) {
         // Still kept and nobody's sending it: the other one couldn't (no connection, so
         // it waits as saved, for the outbox to send when the browser is back online).
-        const saved = await ob.markSaved(kept, job.epoch);
+        const saved = await ob.markSaved(kept, job.epoch, !job.offlineAtSend);
         if (saved && !job.offlineAtSend) {
           // Online at Send: it keeps looking sent, tried again quietly.
           job.item = saved;
@@ -4677,6 +5085,41 @@ export function nameForPeople(el: Element): string | null {
 }
 
 /** A scroller's scroll now (null or gone: the window's). */
+/**
+ * The boxes that scroll around `el` (innermost first), up to the page's scroller: `main` (a shell's
+ * main panel) or the document, never among them. `self`: `el` is a box the pin moves with (the pin
+ * was dropped on it by its scroll), so it's the first. Across shadow roots, by their hosts.
+ */
+export function scrollBoxes(el: Element, self: boolean, main: Element | null): ScrollBox<Element>[] {
+  const out: ScrollBox<Element>[] = [];
+  const doc = el.ownerDocument;
+  const win = doc.defaultView;
+  let p: Element | null = self ? el : el.parentElement ?? hostOf(el);
+  for (let i = 0; p && p !== doc.body && p !== doc.documentElement && p !== main && i < MAX_BOX_LEVELS; i++, p = p.parentElement ?? hostOf(p)) {
+    const cs = win?.getComputedStyle(p);
+    if (!cs) continue;
+    const mx = /auto|scroll|overlay/.test(cs.overflowX) ? p.scrollWidth - p.clientWidth : 0;
+    const my = /auto|scroll|overlay/.test(cs.overflowY) ? p.scrollHeight - p.clientHeight : 0;
+    if (mx <= 0 && my <= 0) continue;
+    const r = p.getBoundingClientRect();
+    // Right to left, scrollLeft runs from -max to 0.
+    const rtl = cs.direction === 'rtl';
+    out.push({
+      el: p,
+      rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+      scroll: { x: p.scrollLeft, y: p.scrollTop },
+      max: { x: rtl ? 0 : Math.max(0, mx), y: Math.max(0, my) },
+      min: { x: rtl ? -Math.max(0, mx) : 0, y: 0 },
+    });
+  }
+  return out;
+}
+
+function hostOf(el: Element): Element | null {
+  const root = el.getRootNode();
+  return typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot ? root.host : null;
+}
+
 function scrollOf(el: Element | null): Point {
   if (el && el.isConnected) return { x: el.scrollLeft, y: el.scrollTop };
   return { x: scrollX, y: scrollY };

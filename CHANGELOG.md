@@ -3,6 +3,56 @@
 All notable changes to the pintiv web SDK (`@pintiv/web` on npm). Versions follow
 [Semantic Versioning](https://semver.org); before 1.0.0, a minor version may change the public API.
 
+## [0.7.0] - 2026-12-24
+
+### Added
+
+- Changes made in the dashboard show on pages already open within seconds, with nothing to reload
+  or reopen. While the page is visible, one tab of the site keeps one request open to pintiv's API
+  (`GET /v1/sdk/config/changes`), answered when something changes or after about 25 seconds, and
+  tells the site's other tabs (a Web Lock and a `BroadcastChannel`); each visible tab then asks for
+  its settings again with `If-None-Match` (a `304` keeps them), as it does when the tab comes back. A
+  hidden tab sends nothing. The code is its own file, `pintiv-live.js` (about 2 KB gzipped, beside
+  `pintiv.js`; a chunk of the npm package), loaded only when pintiv's API offers it. With the API's
+  switch off, or in a browser without Web Locks or `BroadcastChannel`, changes show when the tab comes back or feedback
+  opens. The README says when the request is open and what a Content Security Policy needs.
+- Scrolling in pin mode: "↑ n above" and "↓ n below" count what's scrolled away as the page (or a
+  list or carousel in it) scrolls, and the "Tap anywhere to leave feedback" hint hides while a
+  finger is down and comes back once the scroll has settled. A drag never drops a pin.
+- ← → in an open thread step through the pins in screen order (top to bottom), and each step, like
+  "↑ n above" and "↓ n below", scrolls that pin to the middle of the screen (smoothly, or at once
+  with reduced motion) and opens its thread.
+- New event: `pinModeScrolled` (`axis`: `x` or `y`), once per scroll of the page under pin mode,
+  when it has settled; never for pintiv's own scrolls.
+
+### Changed
+
+- New settings apply at once, wherever they arrive from: the pintiv button, pin mode (its tint and
+  border), the pins and an open thread take new Branding colors, statuses and display where they
+  are. Feedback or pins turned off in the dashboard wait until nobody is typing (a comment, images,
+  a reply, an edit or a send under way), then feedback closes or only your own pins stay.
+- On a phone, while a new pin's comment field is open, a drag on the page no longer scrolls it: the
+  pin stays on what it points at.
+- The online send toast is drawn as the approved design: "Sent" with Undo, no ✕. The upload and its
+  retries run out of sight: when the server can't take it now (`408`, `429`, `5xx`, a timeout), the
+  feedback is kept and retried quietly, with no "Saved…" pill, now or when it goes. Offline at Send
+  and a refused send are as before.
+- The "↓ N below" marker keeps 8 px above a toast or the saved pill, never on top of it.
+- The pintiv button's disc has a 2 px ring in the color of its mark (white with pintiv's blue).
+- Sizes: what loads with the page is a little smaller (`pintiv.js` 10,141 B gzipped, from 10,168 B);
+  the feedback UI is about 4.4 KB gzipped larger.
+
+### Fixed
+
+- Pins and the pintiv button stay visible with any accent color. On an accent too light for white
+  to show on it (under 3:1 contrast with white), everything pintiv drew in white on a pin is
+  pintiv's dark navy instead: the dropped pin's backing and hole, your own pins' ring and mark, the
+  number on a filled pin, the "↑ n above" and "↓ n below" markers' text and ring, the fill of
+  others' pins, and the pintiv button's mark and ring, from the page's first paint. On any other
+  accent, the pins look as before. The pinned element's outline, with any accent, is the accent's
+  dashes between two 2 px rings in that edge color (white, or the navy on a light accent), where it
+  had a soft white glow outside, so even a white accent shows on a white page.
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

@@ -53,8 +53,8 @@ export interface SdkConfig {
   branding?: unknown;
   /**
    * The answer's `branding.buttonColors` as the button's custom properties: `--pv-a` and
-   * `--pv-ao` (the fill and the icon on it) for the light scheme, `--pv-ad` and `--pv-aod` for the
-   * dark one (core/button.ts swaps them in under `prefers-color-scheme: dark`). Set on pintiv's
+   * `--pv-ao` (the fill, and the mark and ring on it) for the light scheme, `--pv-ad` and
+   * `--pv-aod` for the dark one (core/button.ts swaps them in under `prefers-color-scheme: dark`). Set on pintiv's
    * element at the page load (core/pintiv.ts), so the button has them from its first paint. Empty
    * for a scheme without both colors: pintiv's blue there.
    */
@@ -111,6 +111,16 @@ export interface SdkConfig {
    * sessionStorage), and dropped by reset().
    */
   fixAsk?: unknown;
+  /**
+   * The answer's `configVersion` as sent (opaque, compared for equality only): the change signal
+   * (src/live/) waits with it as `since`. Absent from an older server: no waiting.
+   */
+  configVersion?: unknown;
+  /**
+   * The answer's `configChanges` as sent: only `{ enabled: true }` lets the change signal wait
+   * (src/live/); absent (an older server) or anything else, the refetches alone bring changes.
+   */
+  configChanges?: unknown;
 }
 
 /** The events, counts only (no text, page or user data), as the mobile SDKs name them. */
@@ -144,6 +154,9 @@ export type PintivEvent =
   // Pin mode's tools at the bottom (the web): a tool picked in the bar, the color changed.
   | 'pinModeToolPicked'
   | 'pinModeColorChanged'
+  // The page scrolled under pin mode (a drag, a wheel or trackpad, keys), once per scroll once it
+  // has settled, with its `axis`, never pintiv's own scrolls (the stepper, the edge markers).
+  | 'pinModeScrolled'
   | 'similarShown'
   | 'similarUpvoted'
   | 'myFeedbackOpened'
@@ -217,7 +230,7 @@ export type PintivEvent =
  * `emojiPickerOpened` {on}, `emojiSearched` {count} (the results shown, never the search text);
  * Updates: `updatesPopoverShown` (none), `updatesToggled` {on, via} (never the email or a name);
  * Archive: `feedbackArchived` and `feedbackRestored` {from} (never the feedback or its ID);
- * pin mode's tools: `pinModeToolPicked` {tool}, `pinModeColorChanged` {kind}, and `pinsScopeChanged`
+ * pin mode's tools: `pinModeToolPicked` {tool}, `pinModeColorChanged` {kind}, `pinModeScrolled` {axis}, and `pinsScopeChanged`
  * and `pinsFiltersApplied` carry `from` (`bar`: the tools at the bottom; `top_right`: a phone's filter);
  * the sandbox samples: `sandboxSamplesShown` and `sandboxSampleReplyShown` (none), `sandboxSampleOpened` {sample};
  * moving your own pin: `pinMoved` {when, by} (never the feedback, its ID or where the pin went).
@@ -243,6 +256,8 @@ export interface PintivEventProperties {
   tool?: 'comment' | 'arrow' | 'box' | 'pen' | 'highlight' | 'hide';
   /** `pinModeColorChanged`: one of the color menu's defaults, or a custom color; never the color itself. */
   kind?: 'default' | 'custom';
+  /** `pinModeScrolled`: the way the page mostly scrolled, across (`x`) or up and down (`y`). */
+  axis?: 'x' | 'y';
   /** reporterAskAnswered: Yes, it's fixed (`fixed`) or Still happening sent (`still_happening`). */
   answer?: 'fixed' | 'still_happening';
   /** `commentSent`: the comment's length, as a bucket (charsBucket() in shared/buckets.ts); never the text. */
@@ -521,6 +536,32 @@ export interface AskLink extends StuckLink {
   auth(): Record<string, string>;
 }
 
+/**
+ * What the page-load part hands the change signal's chunk (src/live/): the usage link (its
+ * `headers()` are the config request's, without the identity token; its `cfg()` the config in use),
+ * and three of its own.
+ */
+export interface LiveLink extends AskLink {
+  /** Whether it may wait: the site's `isEnabled`, the domain allowed, pintiv not failed. */
+  may(): boolean;
+  /**
+   * The answer to the page's newest config request (null: none yet), as it came: after a 200, its
+   * ETag is the config's. Another request that got no answer (no network, a time-out) leaves it.
+   */
+  res(): Response | null;
+  /**
+   * Asks for the config now (past the gap between requests, within the hourly bound) with `h` added
+   * to the headers (If-None-Match), and applies a 200. Whether an answer came: res() is a new one.
+   * Never rejects.
+   */
+  refetch(h: Record<string, string>): Promise<unknown>;
+}
+
+/** The change signal's chunk's entry point: called with every config fetched (and on isEnabled). */
+export interface LiveModule {
+  start(link: LiveLink): void;
+}
+
 /** The Where people get stuck chunk's entry point. */
 export interface StuckModule {
   start(link: StuckLink): void;
@@ -592,4 +633,10 @@ export interface UiModule {
   clean?(properties: PintivEventProperties | undefined): PintivEventProperties | undefined;
   /** Queues the events waiting in `link.early` for pintiv's anonymous counts (src/ui/usage.ts). Never throws. */
   track?(link: UsageLink): void;
+  /**
+   * A config was applied (any fetch, the change signal's too): pintiv's button and what's open take
+   * its Branding, display and statuses now; feedback or pins turned off wait until the person
+   * isn't typing. Never throws.
+   */
+  configChanged?(config: SdkConfig): void;
 }

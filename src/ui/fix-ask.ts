@@ -1,9 +1,9 @@
-// "Is this fixed for you?" on the web (VF2-4): when the config serves an ask (`fixAsk`: a fix to one of
+// "Is this fixed for you?" on the web: when the config serves an ask (`fixAsk`: a fix to one of
 // this person's own reports shipped, and they run that version), a card above the pintiv button asks
 // once: "Yes, it's fixed", "Still happening" or "Not now" (its ✕, Esc and a tap outside count as Not
-// now). Still happening turns the card into a short reply (VF2-2): optional text, and "Attach this
+// now). Still happening turns the card into a short reply: optional text, and "Attach this
 // screen" (on by default: the viewport, masked as every screenshot is, Hide in screenshots included).
-// Yes shows a thanks toast for 3 seconds (VF2-3).
+// Yes shows a thanks toast for 3 seconds.
 //
 // When: the card waits for the next moment it may show (checked every second, this page only):
 // never in the first `rules.minSessionSeconds` (5) seconds of the page, never while feedback is open
@@ -30,7 +30,7 @@ import { ANSWER_KEY, itemSize, offlineResult, outbox, whoOf, type OutboxItem } f
 import { IMAGE_CODES } from './submit.ts';
 import { tokenSub } from './updates.ts';
 
-/** The card's words (VF2, word for word; the web card names the version the fix shipped in, as VF2-1 does). */
+/** The card's words (word for word; the web card names the version the fix shipped in, as the ask does). */
 export const ASK_TEXT = {
   title: 'Your feedback',
   stillTitle: 'Still happening',
@@ -53,7 +53,7 @@ export const TOAST_MS = 3000;
 export const POLL_MS = 1000;
 /** The reply's text, at most (the API's). */
 export const MAX_TEXT = 1000;
-/** The card's width (VF2-4), and its margin from the window's edges. */
+/** The card's width (the web card's design), and its margin from the window's edges. */
 const WIDTH = 360;
 const EDGE = 16;
 
@@ -161,7 +161,7 @@ export function askOf(v: unknown): FixAsk | null {
     reportId: a.reportId.toLowerCase(),
     comment: typeof a.comment === 'string' ? a.comment.slice(0, 140) : '',
     version,
-    // Never less than the 5 seconds VF2 sets, nor more than a minute.
+    // Never less than the 5 seconds the design sets, nor more than a minute.
     waitMs: Math.min(60, Math.max(5, secs)) * 1000,
     reportedAt: nullable(a, 'reportedAt', dateOf),
     reportedVersion: nullable(a, 'reportedVersion', textOf(64)),
@@ -232,7 +232,7 @@ export function placeCard(
 }
 
 /**
- * The report line under the comment (VF2-1, word for word): "You sent this Dec 14", then the version and
+ * The report line under the comment (the ask's design, word for word): "You sent this Dec 14", then the version and
  * the screen when there are ones, " · " between ("You sent this Dec 14 · 3.2.1 · Checkout"). With no date,
  * the version and the screen alone; '' with none of them.
  */
@@ -242,7 +242,7 @@ export function reportLine(at: string | null | undefined, version: string | null
 }
 
 /**
- * The thumbnail's slot, as VF2-1 draws it: 48 × 64. The picture shows whole in it, at the size given
+ * The thumbnail's slot, as the ask's design draws it: 48 × 64. The picture shows whole in it, at the size given
  * scaled to fit (its aspect ratio kept, never enlarged past the size given), centred.
  */
 export const SHOT = { width: 48, height: 64 } as const;
@@ -374,7 +374,7 @@ export async function keepAndSend(link: AskLink, ask: FixAsk, meta: Record<strin
 
 const FONT = 'system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif';
 
-/** VF2-4's card and VF2-3's toast: their own sheet (no session's), light and dark. */
+/** The card and the thanks toast: their own sheet (no session's), light and dark. */
 export const ASK_CSS = `
 .pv-ask,.pv-ask-toast{--pv-blue:#2504fd;--pv-on:#fff;--pv-ink:#040838;--pv-muted:#5a6079;--pv-surface:#fff;--pv-line:#e3e5ee;--pv-quote:#f6f7fb;--pv-ph:#e9ecf5;font:400 14px/1.4 ${FONT};letter-spacing:normal;text-align:left;-webkit-font-smoothing:antialiased}
 .pv-ask{position:fixed;z-index:2147483647;box-sizing:border-box;display:flex;flex-direction:column;gap:14px;overflow:auto;padding:16px 18px 18px;border-radius:20px;background:var(--pv-surface);color:var(--pv-ink);border:1px solid var(--pv-line);box-shadow:0 8px 24px rgba(4,8,56,.14);animation:pv-ask-in .2s ease-out}
@@ -509,7 +509,7 @@ export function askForget(): void {
   current?.remove();
 }
 
-/** VF2-3's thanks, for TOAST_MS. A status for screen readers. */
+/** The thanks toast, for TOAST_MS. A status for screen readers. */
 function showToast(root: ShadowRoot): void {
   if (toast) {
     clearTimeout(toast.timer);
@@ -555,7 +555,7 @@ class Card {
     for (const id of seen) if (seen.size > 20) seen.delete(id);
     adopt(root, w.link.cfg()?.branding);
     this.title = h('span', { id: 'pv-ask-title' }, ASK_TEXT.title);
-    // No thumbnail until there's one to load (VF2: the card without one has no slot for it).
+    // No thumbnail until there's one to load (in the design, the card without one has no slot for it).
     const shot = h('span', { class: 'pv-ask-shot', 'aria-hidden': 'true', hidden: true });
     const meta = h('p', { class: 'pv-ask-m' });
     this.quote = h('div', { class: 'pv-ask-q' }, shot, h('div', {}, h('p', { class: 'pv-ask-c' }, `“${this.ask.comment}”`), meta));
@@ -591,7 +591,7 @@ class Card {
     return x;
   }
 
-  /** VF2-4: the question and the three answers. */
+  /** The ask: the question and the three answers. */
   private askView(): void {
     const yes = h('button', { type: 'button', class: 'pv-ask-b pv-ask-yes', 'data-pintiv': 'ask-yes' }, ASK_TEXT.yes);
     const still = h('button', { type: 'button', class: 'pv-ask-b pv-ask-still', 'data-pintiv': 'ask-still' }, ASK_TEXT.still);
@@ -603,7 +603,7 @@ class Card {
     this.el.setAttribute('aria-describedby', 'pv-ask-q');
   }
 
-  /** VF2-2: the short reply, the screen attached by default. */
+  /** The short reply, the screen attached by default. */
   private stillView(): void {
     this.title.textContent = ASK_TEXT.stillTitle;
     const text = h('textarea', { id: 'pv-ask-text', class: 'pv-ask-text', maxlength: MAX_TEXT, rows: 2, 'data-pintiv': 'ask-text' });

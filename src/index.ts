@@ -5,9 +5,11 @@ import { createPintiv, type PintivApi } from './core/pintiv.ts';
 export type { ButtonCorner, ButtonPosition, PintivEvent, PintivOptions, PintivSentReport } from './shared/types.ts';
 export type { PintivApi } from './core/pintiv.ts';
 
-// Where people get stuck (src/stuck/) is its own chunk too, loaded only when the config turns it on.
+// Where people get stuck (src/stuck/) and the change signal (src/live/) are chunks of their own too,
+// each loaded only when the config turns it on.
 export const pintiv: PintivApi = createPintiv(
   () => import('./ui/index.ts'),
   () => import('./stuck/index.ts'),
+  () => import('./live/index.ts'),
 );
 export default pintiv;

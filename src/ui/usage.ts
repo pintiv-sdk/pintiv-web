@@ -63,6 +63,7 @@ export const OWN_PROPS: Readonly<Partial<Record<PintivEvent, string>>> = {
   pinsFiltersApplied: 'count from',
   pinModeToolPicked: 'tool',
   pinModeColorChanged: 'kind',
+  pinModeScrolled: 'axis',
   pinMoved: 'when by',
   pinUpvoted: 'from',
   pinUnupvoted: 'from',

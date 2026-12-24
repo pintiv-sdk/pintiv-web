@@ -76,6 +76,9 @@ as on every reply. Picking 👍 on someone's feedback (in the emoji picker or on
 feedback line (`from` `similar`), never with `from` `picker`, so they count upvotes alone, and a
 site that counted them may see fewer than with 0.5.0.
 
+Added in 0.7.0: `pinModeScrolled` (`axis`: `x` or `y`), once per scroll of the page under pin mode,
+when it has settled; never for pintiv's own scrolls.
+
 ## Or with a script tag
 
 Without a bundler, load the same SDK from pintiv's web app. Paste it before `</body>`; it starts
@@ -87,6 +90,28 @@ pintiv by itself:
 
 `data-position="bottom-left"`, `data-offset-x` and `data-offset-y` on the tag place the button, as
 `position` does. The calls below are then on `window.pintiv`.
+
+## What 0.7.0 changes for your site
+
+Nothing to change in your code: no option, call or event was removed or renamed, and the script
+tag stays the same. What's different:
+
+- **Dashboard changes reach open pages within seconds.** While a page with pintiv is visible, one
+  tab of your site keeps one request open to pintiv's API, and pintiv applies a change saved in
+  the dashboard (colors, statuses, features turned on or off) where it is, with nothing to reload
+  (Appearance and branding, below, says when the request is open, when it isn't and how to turn it
+  off). It goes to the API your policy already allows: a Content Security Policy needs nothing new
+  for it, only `pintiv-live.js` in a `script-src` that lists files (Content Security Policy, below).
+- **Pins stay visible with any accent color.** On an accent too light for white to show on it,
+  what pintiv drew in white on the pins and the pintiv button is pintiv's dark navy instead; the
+  pintiv button's disc now has a 2 px ring (white with pintiv's blue).
+- **Pin mode follows the page's scrolling:** "↑ n above" and "↓ n below" update as the page (or a
+  list or carousel in it) scrolls, ← → in a thread step through the pins in screen order, and the
+  new `pinModeScrolled` event counts scrolls under pin mode.
+- **The send toast online is "Sent" with Undo, no ✕,** and a send pintiv's server can't take at
+  once is retried out of sight, with no "Saved…" pill.
+- **Sizes:** what loads with the page is still under 10 KB gzipped (a little smaller than 0.6.0);
+  the feedback UI, loaded on the first open, is about 4.4 KB gzipped larger.
 
 ## Send feedback buttons
 
@@ -264,9 +289,14 @@ settings › Appearance and branding sets:
 - **Accent color**, one for each theme: replaces pintiv's blue in pintiv's UI: pins and the pintiv
   button, primary buttons (Send, Done), links and switches, selection (selected chips,
   filters and the area you drag) and the drawing tools' selected tool. Text on the accent (a
-  button's label, a pin's number) is white or near-black, whichever has more contrast (WCAG);
+  button's label) is white or near-black, whichever has more contrast (WCAG);
   where the accent is text or a line on pintiv's own surfaces, it's made darker or lighter as
-  needed to stay readable. With no color set, pintiv keeps its blue. "Powered by pintiv" keeps
+  needed to stay readable. Pins and the pintiv button stay visible on any page: on an accent with
+  under 3:1 contrast with white, what's white on them (your own pins' ring and mark, the number on
+  a filled pin, the markers' text, the dropped pin's backing and hole, the pintiv button's mark and
+  ring) is pintiv's dark navy instead, and other
+  people's pins, white with an accent border elsewhere, are filled navy. With no color set, pintiv
+  keeps its blue. "Powered by pintiv" keeps
   pintiv's own logo; when your organization has a referral link, it links there (in a new tab,
   with no referrer).
 - **pintiv button style:** Icon and label (the default) or Icon only. With Icon only, the pintiv
@@ -274,13 +304,35 @@ settings › Appearance and branding sets:
   pill; its tooltip says "Send feedback" ("Done" when on), and its accessible name and the
   shortcut stay.
 
-pintiv reads Appearance and branding with the rest of its settings each time feedback opens, so a change shows the
-next time feedback opens. The pintiv button is in the accent from the moment the page loads: the
-settings pintiv fetches with the page carry the button's colors (the accent for the visitor's light
-or dark setting, or for the theme Appearance and branding sets, with white or near-black on it, as above), so it
-never shows pintiv's blue first, and it follows the visitor switching between light and dark at
-once. A color change reaches the button when feedback opens, or on a later page load once pintiv's
-copy of its settings is renewed (within the hour).
+pintiv reads Appearance and branding with the rest of its settings when the page loads, each time
+feedback opens, each time the tab comes back, and as soon as they change: while the page is
+visible, pintiv hears a change saved in the dashboard within a few seconds and applies it at once,
+with nothing to reload or reopen. The pintiv button, pin mode, the pins and an open thread take the
+new colors where they are; turning feedback or pins off waits until the visitor has finished what
+they're typing (a comment, a reply or an edit), then closes feedback or leaves only their own pins.
+The pintiv button is in the accent from the moment the page loads: the settings pintiv fetches
+with the page carry the button's colors (the accent for the visitor's light or dark setting, or
+for the theme Appearance and branding sets, with white or near-black on it, as above), so it never
+shows pintiv's blue first, and it follows the visitor switching between light and dark at once.
+
+To hear changes, one tab of the site at a time keeps one request open to pintiv's API
+(`GET /v1/sdk/config/changes`, answered when something changes or after about 25 seconds, then
+asked again within a second), only while it's visible: the other tabs hear it from that one (a Web
+Lock and a `BroadcastChannel`), and a hidden tab sends nothing. Its code (`pintiv-live.js`, about
+2 KB gzipped) loads from the same folder as `pintiv.js` (with the npm package, a chunk of your
+bundle) once pintiv's settings, fetched with the page, say the API offers it.
+
+- **Open:** from the page load (once the browser is idle and pintiv's settings are in), while the
+  page is visible, in the one tab of the site that holds the Web Lock. Feedback needn't be open.
+- **Not open:** in a hidden tab (it lets the request go, and a visible tab takes over); while
+  `pintiv.isEnabled` is false; on a domain the project doesn't allow, or after pintiv stopped on an
+  error of its own; in a browser without Web Locks or `BroadcastChannel`; and when pintiv's API
+  turns it off or refuses it (it then waits for the next settings). After a failed request it waits
+  a moment before trying again, longer after repeated failures (at most a minute).
+- **Turning it off:** there's no separate `init` option; pintiv's API decides whether it's offered.
+  `pintiv.isEnabled = false` closes it, with the rest of pintiv on that page.
+
+Whenever it isn't open, changes show when the tab comes back or feedback opens.
 
 ## Masking
 
@@ -325,9 +377,13 @@ once from what's already known, with no loading text, and the replies and reacti
 they arrive. A pin you just sent looks sent at once (the upload happens out of sight), opens its
 thread at once, and can be deleted at once (during Undo's 5 seconds, Delete is Undo). Hovering
 your own pin shows its card, ending "Click the pin to reply · Drag it to move".
+While pinning feedback, the page (and any list or carousel in it) scrolls as it does without pintiv:
+"↑ n above" and "↓ n below" count the pins scrolled away, a drag never drops a pin, and ← → in a
+thread, like the markers, scroll that pin to the middle of the screen and open its thread. On a
+phone, while a new pin's comment field is open, a drag on the page doesn't scroll it.
 
-- **Sent, with Undo:** Send closes the field, and a toast says "Sent" with Undo and ✕ for 5 seconds.
-  Nothing of the comment goes to pintiv until then; ✕, a second Send, a new pin, Done, Esc or the
+- **Sent, with Undo:** Send closes the field, and a toast says "Sent" with Undo for 5 seconds.
+  Nothing of the comment goes to pintiv until then (and then out of sight); a second Send, a new pin, Done, Esc or the
   shortcut turning commenting off, or leaving the page, ends the 5 seconds early and sends it. Undo
   sends nothing and reopens the field at the same pin with the text, the images, the drawing and the
   screenshot as they were (`commentUndone`; `commentSent` never comes for it). Replies send at once,
@@ -351,10 +407,10 @@ your own pin shows its card, ending "Click the pin to reply · Drag it to move".
 While the browser is offline, a note above Send says "You're offline. Send saves this and sends
 it when you're back online." Send then works as usual, and the toast says "Saved on your device. We'll send it
 when you're back online." A send that gets no answer (no network, a timeout), or
-`408`, `429` or `5xx` once its retries are spent, is saved the same way ("Saved on your device. We'll send it
-when you're back online." for 4 seconds, once). Sent while offline, its pin keeps a small cloud-off
-mark until it's sent; sent while online, the pin keeps looking sent, and pintiv tries again quietly
-after 5, 15, 30, 60 and 120 seconds before it waits with the rest of the saved feedback.
+`408`, `429` or `5xx` once its retries are spent, is saved the same way. Sent while offline, its pin keeps
+a small cloud-off mark until it's sent; sent while online (the toast said "Sent"), the pin keeps looking
+sent, and pintiv tries again quietly after 5, 15, 30, 60 and 120 seconds before it waits with the rest of
+the saved feedback: no pill, now or when it goes.
 Any other refusal shows "Couldn't send: <reason>." and is never kept. Saved feedback sends
 themselves, oldest first, each with its own `Idempotency-Key` (so none is ever made twice), when
 the browser is back online, when the tab comes back and on the next page load; with the page in
@@ -480,9 +536,12 @@ img-src 'self' data: blob: https://api.pintiv.com
   loaded the first time each is used (`pintiv-picker.js`, `pintiv-my-feedback.js`,
   `pintiv-samples.js`, `pintiv-filters.js`, `pintiv-drawing.js`, `pintiv-thread.js` and
   `pintiv-images.js`) and
-  `pintiv-stuck.js` (Where people get stuck). A policy that lists files rather than the origin
+  `pintiv-stuck.js` (Where people get stuck) and `pintiv-live.js` (hearing dashboard changes
+  within seconds). A policy that lists files rather than the origin
   needs all of them. With the npm package, your own bundle's origin, already allowed.
-- `connect-src`: pintiv's API (`https://staging.api.pintiv.com` for staging). The screenshot is
+- `connect-src`: pintiv's API (`https://staging.api.pintiv.com` for staging). The request held
+  open for dashboard changes (from 0.7.0) goes there too, as an ordinary `fetch`: nothing more to
+  add. The screenshot is
   uploaded to the API, which stores it in pintiv's screenshots bucket: the browser never connects
   to the bucket. The capture also re-reads the page's own images, CSS backgrounds, web fonts
   and cross-origin stylesheets with `fetch`, which `connect-src` governs: list their origins too

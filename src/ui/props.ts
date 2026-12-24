@@ -25,6 +25,7 @@ const PROP_NAMES: Record<string, string> = {
   side: 'left right',
   by: 'drag keyboard',
   answer: 'fixed still_happening',
+  axis: 'x y',
 };
 
 /** An event's properties, kept to counts, yes/no, fixed names and one emoji (never text): anything else is dropped. */

@@ -438,16 +438,19 @@ export interface Toast {
 
 /**
  * Send's toast: "Sent", Undo and ✕, dark, at the bottom centre. The session holds the send for UNDO_MS.
+ * Online (`flow`): drawn as the approved design, "Sent" with Undo as a small chip and no ✕.
  * Also "Pin moved" (`text`, `undoLabel`, `data`: pin-move.ts), and a note with no Undo (no `onUndo`).
  */
-export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo?: () => void; onDismiss: () => void; text?: string; undoLabel?: string; data?: string }): Toast {
+export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo?: () => void; onDismiss: () => void; text?: string; undoLabel?: string; data?: string; flow?: boolean }): Toast {
   const data = o.data ?? 'toast';
   const undo = o.onUndo ? h('button', { type: 'button', class: 'pv-tundo', 'aria-label': o.undoLabel ?? TOAST_TEXT.undoLabel, 'data-pintiv': `${data}-undo` }, TOAST_TEXT.undo) : null;
-  const x = h('button', { type: 'button', class: 'pv-tx', 'aria-label': TOAST_TEXT.dismiss, 'data-pintiv': `${data}-dismiss` }, icon(ICON_CLOSE));
+  // The online send toast (`flow`): drawn as the design, with Undo and no ✕.
+  const x = o.flow ? null : h('button', { type: 'button', class: 'pv-tx', 'aria-label': TOAST_TEXT.dismiss, 'data-pintiv': `${data}-dismiss` }, icon(ICON_CLOSE));
   const online = o.online ?? true;
+
   const el = h(
     'div',
-    { class: 'pv-sent', role: 'status', 'data-pintiv': data, ...(online ? {} : { 'data-offline': 'true' }) },
+    { class: 'pv-sent', role: 'status', 'data-pintiv': data, ...(online ? {} : { 'data-offline': 'true' }), ...(o.flow ? { 'data-flow': 'sent' } : {}) },
     !online && icon(ICON_CLOUD_OFF),
     h('span', { class: 'pv-sent-t' }, o.text ?? sentLabel(online)),
     undo,
@@ -465,7 +468,7 @@ export function sentToast(o: { layer: HTMLElement; online?: boolean; onUndo?: ()
     close();
     o.onUndo?.();
   }));
-  x.addEventListener('click', guard('sheet', () => {
+  x?.addEventListener('click', guard('sheet', () => {
     if (closed) return;
     close();
     o.onDismiss();
@@ -531,6 +534,10 @@ export const FIELD_CSS = `
 .pv-tundo{all:unset;box-sizing:border-box;height:32px;padding:0 12px;border-radius:8px;background:rgba(255,255,255,.12);cursor:pointer;line-height:32px}
 .pv-tundo:hover{background:rgba(255,255,255,.2)}
 .pv-tx{all:unset;box-sizing:border-box;width:32px;height:32px;display:grid;place-items:center;cursor:pointer;border-radius:8px}
+.pv-sent[data-flow]{gap:12px;padding:8px 10px 8px 16px;min-height:34px;box-sizing:border-box;font-size:14px;line-height:18px;box-shadow:0 8px 24px rgba(5,8,56,.16)}
+.pv-sent[data-flow] .pv-sent-t{margin-right:0}
+.pv-sent[data-flow] .pv-tundo{position:relative;height:25px;padding:4px 10px;border-radius:7px;font-size:13px;font-weight:500;line-height:17px}
+.pv-sent[data-flow] .pv-tundo::after{content:"";position:absolute;inset:-8px -10px -8px -6px}
 .pv-layer .pv-sent,.pv-layer .pv-tundo,.pv-layer .pv-tx{color:#fff}
 @media (prefers-color-scheme:dark){.pv-fsend[disabled]{background:#4a4860}.pv-layer .pv-rremove,.pv-layer .pv-cremove{color:#ff8a80}}
 .pv-fpop:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}

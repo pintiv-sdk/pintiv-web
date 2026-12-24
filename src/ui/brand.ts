@@ -5,7 +5,10 @@
 // primary buttons, links and switches, selection and the drawing tools' selected tool. Text on the
 // accent is white or near-black, whichever has more contrast (WCAG); where the accent is text or a
 // line on pintiv's surfaces, it's moved toward black or white as little as needed to stay readable.
-// A null color keeps pintiv's blue. Pure functions, unit-tested; the stylesheet's own colors are
+// Pins and the pintiv button follow pintiv's pin visibility rule (pinEdge): on an accent with under
+// 3:1 contrast with white, what is drawn in white on a pin (its border, its hole, a ring, the text
+// and mark on it) is dark ink instead, so the pin's color and its edge are always opposites and
+// one of them stands out on any page. A null color keeps pintiv's blue. Pure functions, unit-tested; the stylesheet's own colors are
 // the fallbacks of the custom properties set here (var(--pv-on,#fff) and the like). SURFACE (the
 // sheets' background, light and dark) is the status chips' (chip.ts).
 import { SURFACE } from './chip.ts';
@@ -123,6 +126,23 @@ export function referralUrlOf(raw: unknown): string | null {
 
 /** The navy of the pin preview card (pin-card.ts), the same in both schemes. */
 const INVERSE = '#040838';
+
+/** The dark ink that replaces white on a light pin: pintiv's navy. */
+export const INK = INVERSE;
+
+/**
+ * pintiv's pin visibility rule (WCAG 2.2's 3:1 for marks): true when `accent` has under 3:1 contrast
+ * with white (WCAG relative luminance), so white on a pin in it would disappear on a white page.
+ * Exactly 3:1 is enough.
+ */
+export const needsDarkEdge = (accent: string): boolean => contrast(WHITE, accent) < 3;
+
+/**
+ * The edge color of a pin in `accent`: dark ink under 3:1 with white, white otherwise. Its border,
+ * the hole in the dropped pin, a badge's ring, and the text and mark on it, and the pintiv button's
+ * ring and mark. The soft shadow under a pin stays either way.
+ */
+export const pinEdge = (accent: string): string => (needsDarkEdge(accent) ? INK : WHITE);
 /** How strongly the accent tints the selected and hovered backgrounds (--pv-soft, --pv-tile) over the surface. */
 const SOFT = { light: 0.08, dark: 0.14 } as const;
 const TILE = { light: 0.08, dark: 0.2 } as const;
@@ -159,8 +179,12 @@ export function forceTheme(css: string, theme: BrandTheme): string {
  * colors stay). --pv-blue the accent's fills; --pv-on the text and icons on them; --pv-rgb its
  * channels for translucent fills; --pv-hover a hovered fill and --pv-onh the text on it; --pv-soft, --pv-tile and
  * --pv-tint the accent's light tints over the surface (selected chips, switches on, tiles);
- * --pv-link and --pv-atext the accent as text there (4.5:1); --pv-onw as text on the white pins
- * (4.5:1); --pv-ring focus rings and lines on the surface (3:1); --pv-inv on the navy card (3:1).
+ * --pv-link and --pv-atext the accent as text there (4.5:1); --pv-ring focus rings and lines on the
+ * surface (3:1); --pv-inv on the navy card (3:1). The pins over the page (pinEdge()): --pv-pe what's
+ * drawn in white on a pin (dropped pin's backing and hole, your pins' ring, text and mark on a filled
+ * badge and the markers); --pv-pk the filled badges' and markers' ring (the accent itself, or the ink
+ * on a light accent); --pv-pf the fill of the others' pins (white, or the ink) and --pv-onw their
+ * number (the accent readable on white, 4.5:1, or the accent itself on the ink).
  */
 export function schemeVars(accent: string | null, scheme: 'light' | 'dark'): string {
   if (!accent) return '';
@@ -169,22 +193,25 @@ export function schemeVars(accent: string | null, scheme: 'light' | 'dark'): str
   const tile = mix(surface, accent, TILE[scheme]);
   const text = readable(accent, [surface, soft, tile], 4.5);
   const hover = mix(accent, '#000000', 0.15);
+  const dark = needsDarkEdge(accent);
   return (
     `--pv-blue:${accent};--pv-on:${onAccent(accent)};--pv-rgb:${rgb(accent).join()};--pv-hover:${hover};--pv-onh:${onAccent(hover)};` +
     `--pv-soft:${soft};--pv-tile:${tile};--pv-tint:${soft};--pv-link:${text};--pv-atext:${text};` +
-    `--pv-onw:${readable(accent, [WHITE], 4.5)};--pv-ring:${readable(accent, [surface], 3)};--pv-inv:${readable(accent, [INVERSE], 3)}`
+    `--pv-ring:${readable(accent, [surface], 3)};--pv-inv:${readable(accent, [INVERSE], 3)};` +
+    `--pv-pe:${pinEdge(accent)};--pv-pk:${dark ? INK : accent};--pv-pf:${dark ? INK : WHITE};--pv-onw:${dark ? accent : readable(accent, [WHITE], 4.5)}`
   );
 }
 
 /**
  * The pintiv button's custom properties for `accent` (core/button.ts): the disc (and its shadow,
- * mixed from it), the mark on it, and the ring and mark on the white disc while on and its focus
- * ring (the accent readable on white, 3:1). The page load sets the first two from the config's
- * buttonColors before this loads (core/pintiv.ts).
+ * mixed from it), the mark on it and the disc's ring (both the pin's edge color, pinEdge(): the
+ * ink on a light accent, white otherwise), and the ring and mark on the white disc while on and its
+ * focus ring (the accent readable on white, 3:1). The page load sets the first two from the
+ * config's buttonColors before this loads (core/pintiv.ts).
  */
 export function buttonVars(accent: string | null): string {
   if (!accent) return '';
-  return `--pv-a:${accent};--pv-ao:${onAccent(accent)};--pv-aw:${readable(accent, [WHITE], 3)}`;
+  return `--pv-a:${accent};--pv-ao:${pinEdge(accent)};--pv-aw:${readable(accent, [WHITE], 3)}`;
 }
 
 /**

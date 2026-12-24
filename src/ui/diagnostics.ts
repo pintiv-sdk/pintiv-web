@@ -22,7 +22,8 @@ export const MAX_FRAMES = 20;
 
 /**
  * The script tag's files (beside each other): the UI's own, the emoji picker's, Where people get
- * stuck's (it catches its own errors and reports none, but its frames count as pintiv's) and the
+ * stuck's and the change signal's (each catches its own errors and reports none, but their frames
+ * count as pintiv's) and the
  * UI's split
  * chunks (split.ts), and the npm package's name for its frames.
  * pintiv's API takes exactly these.
@@ -32,6 +33,7 @@ export const SCRIPT_FILES: readonly string[] = [
   'pintiv-ui.js',
   'pintiv-picker.js',
   'pintiv-stuck.js',
+  'pintiv-live.js',
   'pintiv-my-feedback.js',
   'pintiv-samples.js',
   'pintiv-filters.js',

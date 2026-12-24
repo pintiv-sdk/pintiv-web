@@ -101,6 +101,12 @@ export interface OutboxItem extends OutboxScope {
    */
   savedAt?: number;
   /**
+   * The person was told "Sent" (the browser was online at Send): kept so from Send on, so a send a
+   * closed page cut short is quiet too; when the outbox sends it later, that's out of sight (no
+   * "Saved feedback sent" pill). Missing: told it was saved.
+   */
+  quiet?: boolean;
+  /**
    * An answer to "Is this fixed for you?" (its key starts ANSWER_KEY): the ask's ID. `meta` is then the
    * answer (`{ answer, text? }`) and `blob` the attached screen, sent to the ask's answer route.
    */
@@ -570,15 +576,16 @@ export class Outbox {
   /**
    * A send ended with no connection: the item is kept as saved (`savedAt`), once
    * reportSavedOffline. Not when it's gone meanwhile (sent by another page, discarded) or reset()
-   * cancelled it. Returns the item as kept, or null.
+   * cancelled it. `quiet`: the person was told "Sent", so its later send shows nothing. Returns
+   * the item as kept, or null.
    */
-  markSaved(item: OutboxItem, epoch?: number): Promise<OutboxItem | null> {
+  markSaved(item: OutboxItem, epoch?: number, quiet = false): Promise<OutboxItem | null> {
     return this.serial(async () => {
       if (this.stale(item.key, epoch)) return null;
       const cur = (await this.list()).find((i) => i.key === item.key);
       if (!cur) return null;
       if (typeof cur.savedAt === 'number') return cur;
-      const saved: OutboxItem = { ...cur, savedAt: this.now() };
+      const saved: OutboxItem = { ...cur, savedAt: this.now(), ...(quiet ? { quiet: true } : {}) };
       await this.store.put(saved);
       this.savedHere.set(saved.key, saved.savedAt ?? 0);
       // Bounded: the oldest marks go first (the outbox itself keeps MAX_ITEMS).
@@ -734,10 +741,12 @@ export class Outbox {
    * of this project and API base (reset() renewed it). Nothing is tried while the browser says
    * it's offline, nor (`trigger` 'visible') within the tab-return gap (FLUSH_GAP_MS, doubling
    * after each flush that ended with no connection). An `online` event during a flush gets one
-   * more flush after it. Returns how many were sent.
+   * more flush after it. Returns how many were sent that the person was told were saved (the
+   * quiet ones, told "Sent", aren't announced again; outboxSent still counts every one).
    */
   async flush(ctx: FlushContext, trigger: 'load' | 'online' | 'visible' = 'load'): Promise<number> {
     let sent = 0;
+    let shown = 0;
     if (this.flushing) {
       // The connection came back while this flush ran (it may have stopped for no answer).
       if (trigger === 'online') this.pendingOnline = true;
@@ -795,8 +804,11 @@ export class Outbox {
         if (r.cancelled) break;
         if (!r.leased) continue;
         // An answer isn't saved feedback: the sent pill and outboxSent count reports only.
-        if (r.ok && !isAnswer(live.key)) sent++;
-        else if (offlineResult(r)) {
+        if (r.ok && !isAnswer(live.key)) {
+          sent++;
+          // Only a report the person was told was saved (never a quiet one, told "Sent").
+          if (!live.quiet) shown++;
+        } else if (offlineResult(r)) {
           // No connection (no answer, 408, 429, 5xx): not this item's fault, so not counted
           // against it; the rest wait for the next trigger.
           await this.serial(async () => (this.stale(live.key, epoch) ? null : await this.store.bump(live.key, -1)), null);
@@ -819,9 +831,9 @@ export class Outbox {
     }
     if (this.pendingOnline) {
       this.pendingOnline = false;
-      sent += await this.flush(ctx, 'online');
+      shown += await this.flush(ctx, 'online');
     }
-    return sent;
+    return shown;
   }
 
   /** Takes the lease on `key` unless another tab holds it (this page may take its own again). */

@@ -1357,5 +1357,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
         // nothing to focus
       }
     },
+    // Someone is writing here: a reply (its text or images), a reply being sent, or an edit or a delete under way.
+    busy: () => !!(text.value.trim() || tray?.count() || sending || mode || busy),
   };
 }

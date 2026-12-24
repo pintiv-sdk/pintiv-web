@@ -6,7 +6,7 @@
  */
 export function cleanScreen(name: unknown): string | null {
   if (typeof name !== 'string') return null;
-  const s = Array.from(name.split('\u0000').join('').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD').trim())
+  const s = Array.from(name.replace(/\0/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD').trim())
     .slice(0, 200)
     .join('')
     .trim();

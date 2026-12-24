@@ -17,6 +17,9 @@
 // focus and pin mode only darken its shadow), and its tooltip (the native title) says "Send
 // feedback" ("Done" while on) instead; its accessible name and the shortcut (aria-keyshortcuts)
 // stay as they are.
+// The disc follows the pin visibility rule: its mark and a 2 px ring are the edge color, the dark
+// ink #040838 on a light accent (under 3:1 with white) and white on any other (pintiv's blue
+// included), so the disc stands out on a white page and on a dark one alike.
 import { svg } from '../shared/svg.ts';
 import { ariaShortcut, shortcutLabel, type Shortcut } from './shortcut.ts';
 import type { Position } from './position.ts';
@@ -42,8 +45,7 @@ const CSS = `
 .pv-words{display:flex;align-items:center;gap:12px;max-width:0;overflow:hidden;opacity:0;white-space:nowrap;box-sizing:border-box;transition:max-width .18s,opacity .15s,padding .18s}
 .pv-say{color:#fff;font-weight:600}
 .pv-words kbd{font:inherit;font-size:13px;color:#9a9fb5}
-.pv-disc{box-sizing:border-box;width:56px;height:56px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--pv-a,#2504fd);color:var(--pv-ao,#fff);box-shadow:0 8px 20px color-mix(in srgb,var(--pv-a,#2504fd) 30%,transparent)}
-.pv-disc svg{width:20px;height:24px}
+.pv-disc{box-sizing:border-box;width:56px;height:56px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--pv-a,#2504fd);color:var(--pv-ao,#fff);border:2px solid var(--pv-ao,#fff);box-shadow:0 8px 20px color-mix(in srgb,var(--pv-a,#2504fd) 30%,transparent)}
 .pv-btn[data-on] .pv-disc{background:#fff;color:var(--pv-aw,var(--pv-a,#2504fd));border:3px solid var(--pv-aw,var(--pv-a,#2504fd))}
 .pv-btn:focus-visible{outline:3px solid var(--pv-aw,#9d8cff);outline-offset:3px;background:#040838;box-shadow:0 12px 32px rgba(5,8,56,.22)}
 @media (hover:hover){.pv-btn[data-on]:hover{background:#040838;box-shadow:0 12px 32px rgba(5,8,56,.22)}.pv-btn[data-on]:hover .pv-words{max-width:260px;opacity:1;padding:var(--pv-wp)}}
@@ -114,7 +116,10 @@ export function drawButton(
   // and, the first time in this browser, a hover (the tip) or the focus (screen readers told how to move it).
   btn.addEventListener('pointerdown', onMove);
   try {
-    if (!localStorage.getItem(TIP_KEY)) for (const t of ['pointerenter', 'focus']) btn.addEventListener(t, onMove);
+    if (!localStorage.getItem(TIP_KEY)) {
+      btn.addEventListener('pointerenter', onMove);
+      btn.addEventListener('focus', onMove);
+    }
   } catch {
     // no tip where storage throws: it would show on every page
   }

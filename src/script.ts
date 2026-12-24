@@ -3,7 +3,7 @@
 // `data-offset-x` and `data-offset-y` place its button). It sets one global,
 // `window.pintiv`, and loads pintiv-ui.js from its own folder on the first open.
 import { createPintiv, type PintivApi } from './core/pintiv.ts';
-import type { StuckModule, UiModule } from './shared/types.ts';
+import type { LiveModule, StuckModule, UiModule } from './shared/types.ts';
 import { positionOfTag } from './core/position.ts';
 
 declare global {
@@ -19,12 +19,13 @@ declare global {
     if (prev && typeof (prev as PintivApi).init === 'function' && typeof (prev as PintivApi).version === 'string') return;
     const script = document.currentScript as HTMLScriptElement | null;
     const src = script?.src ?? '';
-    const uiUrl = src ? new URL('pintiv-ui.js', src).href : '';
-    // pintiv-stuck.js (Where people get stuck), from the same folder, only when the config turns it on.
-    const stuckUrl = src ? new URL('pintiv-stuck.js', src).href : '';
+    // A file from the same folder: pintiv-ui.js on the first open; pintiv-stuck.js (Where people get
+    // stuck) and pintiv-live.js (the change signal) only when the config turns them on.
+    const load = <T>(file: string): Promise<T> => (src ? (import(/* @vite-ignore */ new URL(file, src).href) as Promise<T>) : Promise.reject(new Error(file)));
     const api = createPintiv(
-      () => (uiUrl ? (import(/* @vite-ignore */ uiUrl) as Promise<UiModule>) : Promise.reject(new Error('no ui'))),
-      () => (stuckUrl ? (import(/* @vite-ignore */ stuckUrl) as Promise<StuckModule>) : Promise.reject(new Error('no stuck'))),
+      () => load<UiModule>('pintiv-ui.js'),
+      () => load<StuckModule>('pintiv-stuck.js'),
+      () => load<LiveModule>('pintiv-live.js'),
     );
     Object.defineProperty(window, 'pintiv', { value: api, configurable: true, writable: false, enumerable: false });
     const key = script?.dataset.projectKey;

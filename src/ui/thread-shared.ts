@@ -241,6 +241,8 @@ export interface ThreadHandle {
   close(): void;
   /** Focuses the reply field (or the box while the thread loads). */
   focus(): void;
+  /** Whether someone is writing in it (a reply, its images, a send, an edit): a feature turned off waits. */
+  busy?(): boolean;
 }
 
 export const ICON_SMILE: Icon = [14, 14, '0 0 24 24',
