@@ -5,3 +5,5 @@
 export const EMOJI_FREQUENT_KEY = 'pintiv.emoji.frequent';
 /** localStorage: the picker's skin tone. */
 export const EMOJI_TONE_KEY = 'pintiv.emoji.tone';
+/** Both, as reset() removes them (one import for the page-load part: its budget). */
+export const EMOJI_KEYS = [EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY] as const;

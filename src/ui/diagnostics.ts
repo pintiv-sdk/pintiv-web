@@ -12,6 +12,7 @@
 // part and top frame) per page load, at most MAX_REPORTS_PER_PAGE, sent SEND_AFTER_MS after the
 // first time or when the page hides (keepalive), whichever is first; never retried, never stored.
 import type { DiagnosticsPart } from '../shared/types.ts';
+import { halted } from './halt.ts';
 
 /** Fingerprints reported per page load, at most. */
 export const MAX_REPORTS_PER_PAGE = 10;
@@ -192,7 +193,8 @@ export function resetReportsForTests(): void {
  */
 export function report(apiBase: string, projectKey: string, where: DiagnosticsPart, err: unknown): void {
   try {
-    if (typeof apiBase !== 'string' || typeof projectKey !== 'string' || !apiBase || !projectKey) return;
+    // Turned off (isEnabled = false): nothing is reported.
+    if (halted() || typeof apiBase !== 'string' || typeof projectKey !== 'string' || !apiBase || !projectKey) return;
     const kind = kindOf(err);
     const stack = framesOf(err);
     const top = stack[0];
@@ -215,6 +217,8 @@ export function report(apiBase: string, projectKey: string, where: DiagnosticsPa
         clearTimeout(timer);
         removeEventListener('pagehide', send);
         document.removeEventListener('visibilitychange', onHide);
+        // Turned off since it was queued: dropped unsent.
+        if (halted()) return;
         const body = JSON.stringify({
           platform: 'web',
           sdkVersion: __PINTIV_VERSION__,

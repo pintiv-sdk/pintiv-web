@@ -3,6 +3,61 @@
 All notable changes to the pintiv web SDK (`@pintiv/web` on npm). Versions follow
 [Semantic Versioning](https://semver.org); before 1.0.0, a minor version may change the public API.
 
+## [0.8.0] - 2026-12-25
+
+### Privacy and consent
+
+- The boxes of a sign-in or verification code typed one digit per box are masked at every
+  Screenshot privacy level, "Hide nothing" included, as a field marked `one-time-code` always was:
+  boxes whose own words say they hold a code, numeric boxes of one or two characters, and groups
+  of four or more boxes of one or two characters (two or more beside a `one-time-code` box).
+- `pintiv.isEnabled = false` stops every upload, also with feedback open: a send held for Undo or
+  on its way, the outbox's flush, replies, edits, reactions, upvotes, the similar-feedback lookup
+  and pintiv's own error reports. What they carried stays saved and goes once pintiv is on again.
+  `identify()` sends nothing while it's off: no request for settings, no saved feedback.
+- A send refused because the person's sign-in ran out (`401`) is kept, and the person is told,
+  also once feedback has closed. It goes as soon as the site signs the same person in again with
+  a fresh token (`identify()`, or a later page with the new token), without waiting out a pause
+  (three times in a row at most: when each new sign-in is refused too, it waits as other saved
+  feedback does).
+  A reply refused that way stays in its thread's box for that person. To tell a new sign-in from
+  the refused one, the browser keeps 12 hex digits of a hash of the refused sign-in beside the saved
+  feedback, never the token.
+
+### Added
+
+- `pintiv.holdsPrompts` (true or false, false by default, for this page only), beside `isEnabled`:
+  while it's true, pintiv shows nothing on its own ("Is this fixed for you?", the button's
+  first-hover tip, the "Saved feedback sent" pill). What the person opens still opens, the button
+  stays, sending and counts go on. Set back to false, a held "Is this fixed for you?" shows a second
+  later.
+
+### Changed
+
+- Saved feedback that can't go waits on its own (30 seconds, doubling up to 30 minutes, and 10
+  seconds after an `online` event), across pages and tabs, and goes after the others: it's never
+  tried about once a second, and never holds the others up.
+- "Is this fixed for you?" waits, with no code, while the site shows something over its screen or
+  the person is typing in it: an open modal `<dialog>`, a visible `aria-modal="true"` element, or
+  the focus in a text field, outside pintiv's own elements. Looked at only when the ask may show;
+  once nothing holds it, it waits one more second, so it doesn't open between two screens. A held
+  ask isn't reported shown, so it comes back on a later page. A card already open stays open when
+  a hold starts.
+- The npm package's page-load part (`index.js`) no longer shares a chunk with the feedback UI: it
+  loads on its own, as the script tag's `pintiv.js` does, and imports the UI, Where users may get stuck
+  and the change signal only when they're used.
+- Sizes: what loads with the page is smaller (`pintiv.js` 10,077 B gzipped, from 10,141 B in 0.7.0;
+  the npm package's page-load part 9,850 B, from 10,210 B); the feedback UI, loaded on the first
+  open, is about 1.8 KB gzipped larger.
+
+### Fixed
+
+- A masked field in a sticky header stuck at the top of the page is masked where the screenshot
+  draws the header, with no second black box over the page that was under it.
+- A site's `onEvent` that calls `reset()`, `open()` or `isEnabled` from inside pintiv's own events
+  no longer loops (`savedReportExpired`), opens feedback while off (`opened`), or loses its open
+  (`closed` during `reset()`).
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

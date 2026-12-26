@@ -214,10 +214,61 @@ export function shownPassword(el: Element): boolean {
   return PASSWORD_NAME_RE.test(el.getAttribute('name') ?? '') || PASSWORD_NAME_RE.test(el.id);
 }
 
+/** A field's own words that say it holds a sign-in or verification code. */
+const CODE_NAME_RE = /otp|one.?time|totp|2fa|mfa|verif\w*.?code|pass.?code|pin.?code|sms.?code|auth\w*.?code|digit/i;
+/** Boxes of 1 or 2 characters together that make one code (4 to 8 digits, as sign-in codes are). */
+const CODE_GROUP_MIN = 4;
+/** Ancestors looked at for the code's other boxes. */
+const CODE_GROUP_DEPTH = 3;
+/** A code has at most 8 boxes; a group of more fields than this is a form. */
+const CODE_GROUP_MAX = 12;
+const shortBox = (el: Element): boolean => {
+  const max = Number(el.getAttribute('maxlength'));
+  return isInput(el) && TEXTISH.test((el.getAttribute('type') ?? '').toLowerCase()) && max >= 1 && max <= 2;
+};
+
+/**
+ * One box of a one-digit-per-box sign-in or verification code, covered at every level (`none`
+ * included), as a one-time-code field is: a text-entry input whose own words say it's a code (its
+ * name, id, label or placeholder: otp, one-time, 2fa, verification code, passcode, digit…); or a
+ * box of 1 or 2 characters that's numeric (inputmode numeric, type tel or number, a digits
+ * pattern), or whose group (an ancestor up to CODE_GROUP_DEPTH up) holds such boxes alone, at
+ * least CODE_GROUP_MIN of them or one a one-time-code field (only its first box often says so), and
+ * at most CODE_GROUP_MAX. A quantity box of 2 characters with none of these stays shown.
+ */
+export function codeBox(el: Element): boolean {
+  if (!isInput(el) || !TEXTISH.test((el.getAttribute('type') ?? '').toLowerCase())) return false;
+  const a = (n: string): string => el.getAttribute(n) ?? '';
+  if (CODE_NAME_RE.test([a('name'), el.id, a('aria-label'), a('placeholder')].join(' '))) return true;
+  if (!shortBox(el)) return false;
+  if (/^(numeric|decimal)$/i.test(a('inputmode')) || /^(tel|number)$/i.test(a('type')) || /^(\[0-9\]|\\d)/.test(a('pattern'))) return true;
+  // Its group: the nearest ancestor holding other fields (each box may have a wrapper of its own).
+  // A code's group holds its boxes alone; a code in parts (3 + 3, with a dash between) is looked at
+  // one level up. A group of more than CODE_GROUP_MAX fields is a form, not a code: the walk stops
+  // there, reading at most CODE_GROUP_MAX + 1 fields per ancestor (a page of many fields stays fast).
+  let p: Element | null = el.parentElement;
+  for (let i = 0; p && i < CODE_GROUP_DEPTH; i++, p = p.parentElement) {
+    const all = p.getElementsByTagName('input');
+    let n = 0;
+    let otp = false;
+    let k = 0;
+    for (let b = all[0]; b; b = all[++k]) {
+      // Mostly hidden fields: a form.
+      if (k > CODE_GROUP_MAX * 4) return false;
+      if ((b.getAttribute('type') ?? '').toLowerCase() === 'hidden') continue;
+      if (++n > CODE_GROUP_MAX || !shortBox(b)) return false;
+      otp ||= /(^|\s)one-time-code(\s|$)/i.test(b.getAttribute('autocomplete') ?? '');
+    }
+    if (n >= CODE_GROUP_MIN || (n >= 2 && otp)) return true;
+  }
+  return false;
+}
+
 // Card, password and one-time-code fields (shown or hidden), checked directly too since selector
-// support varies. At `none` (ALWAYS_MASK), only a password field shown as text (shownPassword).
+// support varies. At `none` (ALWAYS_MASK), only a password field shown as text (shownPassword) and
+// a code's boxes (codeBox).
 const sensitiveInput = (el: Element, selector: string): boolean => {
-  if (shownPassword(el)) return true;
+  if (shownPassword(el) || codeBox(el)) return true;
   if (selector === ALWAYS_MASK) return false;
   if (isCardNumberLike(el) || SECRET_AC.test(el.getAttribute('autocomplete') ?? '')) return true;
   if (el.nodeName.toUpperCase() !== 'INPUT') return false;
@@ -848,13 +899,17 @@ export function maskRectToImage(e: MaskEntry, t: ImageTransform): Rect {
 
 /**
  * Viewport rects of all masked elements (on screen or not), with what maskRectToImage needs; at
- * most 500. None for a null selector.
+ * most 500. None for a null selector. One in a stuck sticky element (a header stuck at the top)
+ * carries how far that element is from its place in the page's flow (`shift`, as dropFlagsAt
+ * reads it), so its mask lands where the full image draws it, not where the page was under it.
  */
 export function maskEntries(doc: Document, selector: string | null, exclude: Element | null, main: Element | null): MaskEntry[] {
   const out: MaskEntry[] = [];
   if (selector === null) return out;
   const win = doc.defaultView;
   const seen = new Set<Element>();
+  // Each sticky ancestor's shift, read once (stickyShift lays it out unstuck for a moment).
+  const shifts = new Map<Element, number>();
   const add = (el: Element): void => {
     if (out.length >= MAX_RECTS || seen.has(el) || exclude?.contains(el)) return;
     seen.add(el);
@@ -862,10 +917,20 @@ export function maskEntries(doc: Document, selector: string | null, exclude: Ele
     if (!(r.width > 0 && r.height > 0)) return;
     // Fixed within the main scroller only: the scroller itself may well be position: fixed.
     let fixed = false;
+    let shift = 0;
     for (let a: Element | null = el; a && a !== doc.documentElement && a !== main && !fixed; a = a.parentElement) {
-      fixed = win?.getComputedStyle(a).position === 'fixed';
+      const cs = win?.getComputedStyle(a);
+      fixed = cs?.position === 'fixed';
+      if (!fixed && !shift && win && cs?.position === 'sticky') {
+        let k = shifts.get(a);
+        if (k === undefined) {
+          k = stuckSticky(doc, win, a, cs) ? stickyShift(a) : 0;
+          shifts.set(a, k);
+        }
+        shift = k;
+      }
     }
-    out.push({ x: r.left, y: r.top, w: r.width, h: r.height, fixed, inMain: !!main && main !== el && main.contains(el) });
+    out.push({ x: r.left, y: r.top, w: r.width, h: r.height, fixed, inMain: !!main && main !== el && main.contains(el), ...(shift && !fixed ? { shift } : {}) });
   };
   try {
     doc.querySelectorAll(selector).forEach(add);

@@ -26,7 +26,7 @@
 // tried while the browser says it's offline. Every item is deleted unsent after MAX_AGE_MS. The
 // four events (reportSavedOffline, savedReportSent, savedReportDiscarded, savedReportExpired) go
 // through `useEmit`'s sink, counts and reasons only.
-import type { FlushContext, PintivEvent, PintivEventProperties } from '../shared/types.ts';
+import type { FlushContext, FlushTrigger, PintivEvent, PintivEventProperties } from '../shared/types.ts';
 import { hintKey, OUTBOX_DB, OUTBOX_HINT } from '../shared/outbox-keys.ts';
 import { MAX_IMAGES } from './api.ts';
 import { guard } from './diagnostics.ts';
@@ -45,13 +45,39 @@ export const MAX_FLUSHES = 5;
 /** How long an item is kept at most (7 days). */
 export const MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 /**
- * The least time between two flushes started by the tab coming back (visibilitychange). After
- * flushes that ended with no connection (no answer, 408, 429, 5xx) it doubles each time, up to
- * FLUSH_GAP_MAX_MS, so a server that keeps failing isn't sent the same uploads on every return.
- * The `online` event and a page load always flush.
+ * The least time between two flushes started by the tab coming back (visibilitychange), and, after
+ * a flush that ended with no connection (no answer, 408, 429, 5xx), by a page load too. After such
+ * flushes it doubles each time, up to FLUSH_GAP_MAX_MS, so a server that keeps failing isn't sent
+ * the same uploads on every return or on every page of a site. Kept in localStorage
+ * (OUTBOX_FLUSHED), so a new page (and another tab) holds to it. The `online` event flushes at
+ * once, but never within FLUSH_ONLINE_GAP_MS of the last flush when that one ended with no
+ * connection (a connection that keeps dropping and coming back).
  */
 export const FLUSH_GAP_MS = 30_000;
 export const FLUSH_GAP_MAX_MS = 30 * 60_000;
+export const FLUSH_ONLINE_GAP_MS = 10_000;
+/** localStorage: `"<ms>:<streak>"`, when the last flush in this browser ended and the no-connection streak then. */
+export const OUTBOX_FLUSHED = 'pintiv.outbox.flushed';
+/**
+ * localStorage: `{ "<key>": [ms, n] }`, the items whose last try got no connection (or a 401: the
+ * sign-in ran out), when and how many times in a row. Each is paced on its own (FLUSH_GAP_MS doubling
+ * with n, FLUSH_ONLINE_GAP_MS for `online`) and tried after the others, so one slow or failing item
+ * never holds up the rest, nor is it tried on every page of a site. After a 401 the entry is
+ * `[ms, n, mark]`, `mark` the refused sign-in's authMark(): once the site has signed the person in
+ * again (another token, same person: keptHeaders), the item goes at the next flush, its pause or
+ * not; with the same token it waits out its pause.
+ */
+export const OUTBOX_STALLED = 'pintiv.outbox.stalled';
+/** The pause after an item's n-th try in a row that got no connection. */
+const pauseAfter = (n: number): number => Math.min(FLUSH_GAP_MAX_MS, FLUSH_GAP_MS * 2 ** Math.min(Math.max(n - 1, 0), 10));
+/**
+ * How many tries in a row an item refused with a 401 may skip its pause for a new sign-in (another
+ * token, same person): past them it waits out its pause whatever the token, so a server that
+ * refuses every token (a wrong identity secret, say) isn't sent the item again on each new one.
+ */
+export const SIGNIN_SKIPS = 3;
+/** A flush stops after this many items in a row got no connection (the connection is down). */
+export const FLUSH_OFFLINE_RUN = 2;
 const STORE = 'items';
 /**
  * The key prefix of an answer to "Is this fixed for you?" (ui/fix-ask.ts): kept, capped and sent
@@ -60,6 +86,14 @@ const STORE = 'items';
  */
 export const ANSWER_KEY = 'answer-';
 const isAnswer = (key: string): boolean => key.startsWith(ANSWER_KEY);
+/** `fn`'s value, or undefined when it throws (blocked storage, a bad stored value). */
+const safe = <T>(fn: () => T): T | undefined => {
+  try {
+    return fn();
+  } catch {
+    return undefined;
+  }
+};
 const FLUSHER = '*flush';
 
 export interface OutboxScope {
@@ -199,6 +233,29 @@ const authOf = (headers: Record<string, string>): string | null => {
   return null;
 };
 
+/** An item's entry in OUTBOX_STALLED: when, tries in a row, and after a 401 the refused sign-in's authMark(). */
+type Stalled = [number, number] | [number, number, string];
+
+/** An authMark(): 12 lowercase hex digits. */
+const MARK_RE = /^[0-9a-f]{12}$/;
+
+/**
+ * Which sign-in a call carries, to tell a new one from the one a 401 refused: the first 12 hex
+ * digits of the SHA-256 of its Authorization (never the token, and too short to stand for it); ''
+ * without an Authorization or crypto.subtle. Never throws.
+ */
+export async function authMark(headers: Record<string, string>): Promise<string> {
+  try {
+    const auth = authOf(headers);
+    const subtle = globalThis.crypto?.subtle;
+    if (!auth || !subtle) return '';
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(`pintiv.signin:${auth}`));
+    return Array.from(new Uint8Array(digest).slice(0, 6), (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return '';
+  }
+}
+
 /** The `sub` claim of a JWT bearer token, unverified (only to tell whose an item is), or null. */
 function subOf(auth: string): string | null {
   try {
@@ -251,8 +308,11 @@ export function keptHeaders(item: OutboxItem, current: Record<string, string>, c
   return out;
 }
 
-/** A refusal (never kept): a 4xx but 408/429, and on a kept item's send again not a 401 either. */
-export const refusal = (status: number, kept: boolean): boolean => refusedStatus(status) && !(kept && status === 401);
+/**
+ * A refusal (never kept): a 4xx but 408/429 and 401. A 401 is the person's identity token run out
+ * (or someone else signed in): kept, for when the site signs them in again.
+ */
+export const refusal = (status: number): boolean => refusedStatus(status) && status !== 401;
 
 /** A 409 for a key the server already has: the feedback arrived (another page sent it). */
 export const alreadySent = (r: Pick<SendResult, 'status' | 'code'>): boolean => r.status === 409 && r.code === 'idempotency_key_reused';
@@ -455,13 +515,15 @@ export class Outbox {
   private offlineStreak = 0;
   /** An `online` event came while a flush ran: one more flush when it ends. */
   private pendingOnline = false;
+  /** The site signed someone in while a flush ran (with the token from before): one more flush after it. */
+  private pendingIdentify = false;
   /** Items this page saved (key → savedAt), until they're sent or dropped (at most MAX_ITEMS kept). */
   private readonly savedHere = new Map<string, number>();
 
   constructor(o: OutboxOptions) {
     this.store = o.store;
     this.storage = o.storage;
-    this.now = o.now ?? Date.now;
+    this.now = o.now ?? (() => Date.now());
     this.sendFn = o.send ?? sendSubmission;
     this.answerFn = o.answer ?? sendAnswer;
     this.backoff = o.backoff;
@@ -666,6 +728,7 @@ export class Outbox {
       await this.store.clear();
       this.releaseAll();
       this.write(OUTBOX_HINT, null);
+      this.write(OUTBOX_STALLED, null);
     }, undefined);
   }
 
@@ -675,13 +738,12 @@ export class Outbox {
 
   /**
    * Sends one item with its key and `headers` (the retries are sendSubmission's). Sent or refused:
-   * deleted; else it stays for Retry or the next page load. `kept`: a kept item sent again (a page
-   * load, Retry), on which a 401 isn't a refusal (it stays).
+   * deleted; else it stays for Retry or the next page load (a 401 too: see refusal).
    * Holds the item's lease while sending; false `leased` when another tab is sending it (status 0,
    * not sent from here). A 409 idempotency_key_reused is sent (the server has it). Cancelled by
    * reset() (its key, or `epoch` ended): never sent, and no try after the reset.
    */
-  async deliver(item: OutboxItem, headers: Record<string, string>, epoch?: number, kept = false): Promise<DeliverResult> {
+  async deliver(item: OutboxItem, headers: Record<string, string>, epoch?: number): Promise<DeliverResult> {
     const off = { ok: false, status: 0, id: null, code: null };
     if (this.stale(item.key, epoch)) return { ...off, leased: true, cancelled: true };
     if (this.sending.has(item.key) || !this.lease(item.key)) return { ...off, leased: false };
@@ -705,7 +767,7 @@ export class Outbox {
         return { ...r, ok: true, leased: true };
       }
       if (stop()) return { ...r, leased: true, cancelled: true };
-      if (refusal(r.status, kept)) {
+      if (refusal(r.status)) {
         const was = this.savedAtOf(item);
         await this.drop(item.key);
         // A saved report the server refused when it went again: deleted unsent.
@@ -736,35 +798,51 @@ export class Outbox {
    * project, API base and install, oldest first, one flusher at a time and each item once, each
    * only by the identity it was sent with (see keptHeaders: someone else's waits, no try counted).
    * Items past MAX_AGE_MS are deleted first. No connection (no answer, 408, 429 or 5xx once the
-   * retries are spent) stops the flush there and isn't counted against the item; an item whose
-   * tries got another answer (a 401) MAX_FLUSHES times is dropped; so is one of a previous install
+   * retries are spent) isn't counted against the item, moves it after the others (OUTBOX_STALLED)
+   * and the flush goes on to the next; FLUSH_OFFLINE_RUN of them in a row stop it. A 401 (the
+   * sign-in ran out) isn't counted either and waits as they do (up to MAX_AGE_MS); an item whose
+   * tries got another answer MAX_FLUSHES times is dropped; so is one of a previous install
    * of this project and API base (reset() renewed it). Nothing is tried while the browser says
-   * it's offline, nor (`trigger` 'visible') within the tab-return gap (FLUSH_GAP_MS, doubling
-   * after each flush that ended with no connection). An `online` event during a flush gets one
+   * it's offline, nor within the gap (FLUSH_GAP_MS, doubling after each flush that ended with no
+   * connection; see FLUSH_GAP_MS for which triggers wait). An `online` event during a flush gets one
    * more flush after it. Returns how many were sent that the person was told were saved (the
    * quiet ones, told "Sent", aren't announced again; outboxSent still counts every one).
    */
-  async flush(ctx: FlushContext, trigger: 'load' | 'online' | 'visible' = 'load'): Promise<number> {
+  async flush(ctx: FlushContext, trigger: FlushTrigger = 'load', again = false): Promise<number> {
     let sent = 0;
     let shown = 0;
     if (this.flushing) {
       // The connection came back while this flush ran (it may have stopped for no answer).
       if (trigger === 'online') this.pendingOnline = true;
+      // The site signed someone in meanwhile: this flush has the token from before.
+      if (trigger === 'identify') this.pendingIdentify = true;
       return 0;
     }
     this.useEmit((e, p) => ctx.emit(e, p));
     await this.expireOld(ctx.projectKey, ctx.apiBase);
     if (browserOffline()) return 0;
+    this.readFlushed();
     const gap = Math.min(FLUSH_GAP_MAX_MS, FLUSH_GAP_MS * 2 ** Math.min(this.offlineStreak, 10));
-    if (trigger === 'visible' && this.now() - this.lastFlush < gap) return 0;
+    const since = this.now() - this.lastFlush;
+    if (trigger === 'visible' && since < gap) return 0;
+    // `again`: the one more flush an `online` event during a flush asked for (one per flush). A new
+    // sign-in (`identify`) doesn't wait for the gap: what a 401 kept goes now (each item still waits
+    // out its own pause, but for a new sign-in, SIGNIN_SKIPS times at most).
+    if (this.offlineStreak > 0 && !again && trigger !== 'identify' && (trigger === 'online' ? since < FLUSH_ONLINE_GAP_MS : since < gap)) return 0;
     if (this.flushing || !this.lease(FLUSHER)) return 0;
     this.flushing = true;
     let offline = false;
+    // Any item got an answer (sent, refused, a 401): the connection works.
+    let answered = false;
+    // Items in a row that got no connection: FLUSH_OFFLINE_RUN of them stop the flush.
+    let offlineRun = 0;
+    const stalled = this.stalledItems();
     const epoch = this.gen;
     try {
       const scope = scopeOf(ctx);
       const current = ctx.headers();
       const currentWho = await whoOf(ctx.projectKey, current);
+      const currentMark = await authMark(current);
       const now = this.now();
       const mine = (i: OutboxItem): boolean => i.projectKey === scope.projectKey && i.apiBase === scope.apiBase;
       const all = (await this.list()).filter(mine);
@@ -775,7 +853,9 @@ export class Outbox {
           this.expiredOne(old.key, 'signOut');
         }
       }
-      for (const item of all.filter((i) => sameScope(i, scope))) {
+      // Oldest first, those whose last try got no connection after the others.
+      const queue = all.filter((i) => sameScope(i, scope)).sort((a, b) => Number(stalled.has(a.key)) - Number(stalled.has(b.key)));
+      for (const item of queue) {
         if (epoch !== this.gen) break;
         // An item this page is writing or sending (a live Send) is the live session's.
         if (this.held.has(item.key)) continue;
@@ -789,6 +869,11 @@ export class Outbox {
         }
         // Someone else's (or nobody's now): it waits, no try counted.
         if (!keptHeaders(item, current, currentWho)) continue;
+        // Its last try got no connection: it waits out its own pause (not for `again`, the connection back).
+        // Refused for a run-out sign-in, and the site has signed the person in again since: it goes now.
+        const st = stalled.get(item.key);
+        const signedInAgain = !!st?.[2] && st[2] !== currentMark && st[1] <= SIGNIN_SKIPS;
+        if (st && !again && !signedInAgain && now - st[0] < (trigger === 'online' ? FLUSH_ONLINE_GAP_MS : pauseAfter(st[1]))) continue;
         // Another tab or page is sending it: theirs. Else this page's from here on.
         if (!this.lease(item.key)) continue;
         // Counted before it goes (a page that dies mid-send counted it too), in one step with
@@ -800,22 +885,44 @@ export class Outbox {
           this.release(item.key);
           continue;
         }
-        const r = await this.deliver(live, headers, epoch, true);
+        const r = await this.deliver(live, headers, epoch);
         if (r.cancelled) break;
         if (!r.leased) continue;
+        const signedOut = r.status === 401;
+        if (offlineResult(r) || signedOut) {
+          // No connection (no answer, 408, 429, 5xx), or the sign-in ran out (401: kept for when
+          // the site signs the person in again): not this item's fault, so not counted against it.
+          // It waits out its own pause and goes after the others from now on, and the next one goes
+          // now: one slow item never holds up the rest. FLUSH_OFFLINE_RUN in a row with no
+          // connection: the rest wait for the next trigger.
+          await this.serial(async () => (this.stale(live.key, epoch) ? null : await this.store.bump(live.key, -1)), null);
+          // A 401 keeps which sign-in it refused, from the headers it went with (none for an
+          // anonymous item: no mark). No connection keeps the mark a 401 left.
+          const mark = signedOut ? await authMark(headers) : (st?.[2] ?? '');
+          const n = (st?.[1] ?? 0) + 1;
+          stalled.set(live.key, mark ? [this.now(), n, mark] : [this.now(), n]);
+          if (signedOut) {
+            answered = true;
+            offlineRun = 0;
+            continue;
+          }
+          offline = true;
+          if (++offlineRun >= FLUSH_OFFLINE_RUN) break;
+          continue;
+        }
+        answered = true;
+        offlineRun = 0;
+        stalled.delete(live.key);
         // An answer isn't saved feedback: the sent pill and outboxSent count reports only.
         if (r.ok && !isAnswer(live.key)) {
           sent++;
           // Only a report the person was told was saved (never a quiet one, told "Sent").
           if (!live.quiet) shown++;
-        } else if (offlineResult(r)) {
-          // No connection (no answer, 408, 429, 5xx): not this item's fault, so not counted
-          // against it; the rest wait for the next trigger.
-          await this.serial(async () => (this.stale(live.key, epoch) ? null : await this.store.bump(live.key, -1)), null);
-          offline = true;
-          break;
         }
       }
+      // Only keys still kept (bounded by the outbox's own MAX_ITEMS).
+      const kept = new Set((await this.list()).map((i) => i.key));
+      this.write(OUTBOX_STALLED, Object.fromEntries([...stalled].filter(([k]) => kept.has(k)).slice(-MAX_ITEMS * 2)));
       // A reset() during the flush: the site still hears of it, pintiv's counts don't.
       const sentAll = (): void => ctx.emit('outboxSent', { count: sent });
       if (sent && epoch !== this.gen) quietly(sentAll);
@@ -826,14 +933,52 @@ export class Outbox {
     } finally {
       this.flushing = false;
       this.lastFlush = this.now();
-      this.offlineStreak = offline ? this.offlineStreak + 1 : 0;
+      // The whole outbox waits only when nothing got an answer (the connection is down); one item
+      // that keeps failing waits on its own (OUTBOX_STALLED).
+      this.offlineStreak = offline && !answered ? this.offlineStreak + 1 : 0;
+      safe(() => this.storage?.setItem(OUTBOX_FLUSHED, `${this.lastFlush}:${this.offlineStreak}`));
       this.release(FLUSHER);
     }
     if (this.pendingOnline) {
       this.pendingOnline = false;
-      shown += await this.flush(ctx, 'online');
+      shown += await this.flush(ctx, 'online', true);
+    }
+    if (this.pendingIdentify) {
+      this.pendingIdentify = false;
+      shown += await this.flush(ctx, 'identify');
     }
     return shown;
+  }
+
+  /** The last flush in this browser (another page's or tab's too, from OUTBOX_FLUSHED), when it's newer than this page's. */
+  private readFlushed(): void {
+    safe(() => {
+      const [at, streak] = (this.storage?.getItem(OUTBOX_FLUSHED) ?? '').split(':').map(Number);
+      // A time ahead of now (a clock set back, an odd value) is ignored: never a wait without end.
+      if (at !== undefined && Number.isFinite(at) && at > this.lastFlush && at <= this.now()) {
+        this.lastFlush = at;
+        this.offlineStreak = Number.isInteger(streak) && (streak ?? 0) >= 0 ? Math.min(streak ?? 0, 10) : 0;
+      }
+    });
+  }
+
+  /**
+   * OUTBOX_STALLED: key → [when, tries in a row] or, after a 401, [when, tries, the refused sign-in's
+   * authMark()] (empty when it can't be read; a time ahead of now counts as long ago; a mark that
+   * isn't one is left out).
+   */
+  private stalledItems(): Map<string, Stalled> {
+    const out = new Map<string, Stalled>();
+    const all = safe(() => JSON.parse(this.storage?.getItem(OUTBOX_STALLED) ?? '{}') as unknown);
+    if (!all || typeof all !== 'object' || Array.isArray(all)) return out;
+    const now = this.now();
+    for (const [k, v] of Object.entries(all as Record<string, unknown>).slice(0, MAX_ITEMS * 2)) {
+      if (!Array.isArray(v)) continue;
+      const [at, n, mark] = v as unknown[];
+      if (typeof at !== 'number' || !Number.isFinite(at) || typeof n !== 'number' || !Number.isInteger(n) || n < 1) continue;
+      out.set(k, typeof mark === 'string' && MARK_RE.test(mark) ? [at > now ? 0 : at, Math.min(n, 20), mark] : [at > now ? 0 : at, Math.min(n, 20)]);
+    }
+    return out;
   }
 
   /** Takes the lease on `key` unless another tab holds it (this page may take its own again). */

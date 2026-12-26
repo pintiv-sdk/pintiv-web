@@ -1,6 +1,8 @@
 // Builds the npm package `@pintiv/web` into dist/ of the package's folder:
-//   dist/esm/     ESM, split: index.js loads ui-ui.js (and the chunk it shares, ui-chunk.js) on the first open,
-//                 and ui-ui.js loads ui-picker.js (the emoji picker and its data) when a picker first opens
+//   dist/esm/     ESM, split: index.js loads ui-ui.js on the first open (ui-stuck.js and ui-live.js when the
+//                 config turns them on), and ui-ui.js loads ui-picker.js (the emoji picker and its data) when a
+//                 picker first opens and its split chunks (ui-<name>.js) the first time each part is used;
+//                 index.js shares no chunk with them (buildEsm)
 //   dist/types/   its type declarations (tsc -p tsconfig.types.json)
 // and checks THIRD_PARTY_NOTICES: the notices of every package bundled into dist/esm.
 //
@@ -92,23 +94,78 @@ export interface NpmBuild {
   notices: string;
 }
 
-/** The ESM build into <outDir> (emptied first). */
+/**
+ * The parts the page-load entry (index.js) imports on demand: the UI (ui-ui.js), Where people get
+ * stuck (ui-stuck.js) and the change signal (ui-live.js), each built on its own, as the script tag's
+ * files are.
+ */
+const LAZY = { 'ui-ui': 'src/ui/index.ts', 'ui-stuck': 'src/stuck/index.ts', 'ui-live': 'src/live/index.ts' } as const;
+
+/**
+ * The ESM build into <outDir> (emptied first): index.js on its own, with each lazy part's import
+ * kept as an import of its file; then the UI (ui-ui.js, with its chunks: the emoji picker's,
+ * ui-picker.js, and the split ones, ui-<name>.js), Where people get stuck and the change signal,
+ * each on its own. No chunk is shared between the page-load part and the rest, so what loads with
+ * the page is index.js alone (the few small modules both use are in each), and the lazy parts
+ * import nothing from it.
+ */
 export async function buildEsm(root: string, outDir = join(root, 'dist/esm')): Promise<NpmBuild> {
   rmSync(outDir, { recursive: true, force: true });
-  const result = await build({
+  const common: BuildOptions = {
     ...commonOptions(root),
-    entryPoints: [join(root, 'src/index.ts')],
     outdir: outDir,
     format: 'esm',
+    metafile: true,
+    banner: { js: '/*! @pintiv/web, Apache-2.0. Third-party notices: THIRD_PARTY_NOTICES */' },
+  };
+  const lazyFiles = new Map(Object.entries(LAZY).map(([name, source]) => [resolve(root, source), `./${name}.js`]));
+  const core = await build({
+    ...common,
+    entryPoints: [join(root, 'src/index.ts')],
+    plugins: [
+      {
+        name: 'pintiv-lazy-parts',
+        setup(b) {
+          // index.ts's import('./ui/index.ts') and the like: kept, as an import of the part's file.
+          b.onResolve({ filter: /^\.\/(ui|stuck|live)\/index\.ts$/ }, (args) => {
+            const file = lazyFiles.get(resolve(args.resolveDir, args.path));
+            return file ? { path: file, external: true } : undefined;
+          });
+        },
+      },
+    ],
+  });
+  const ui = await build({
+    ...common,
+    entryPoints: { 'ui-ui': join(root, LAZY['ui-ui']) },
+    entryNames: '[name]',
     splitting: true,
     // Named, not hashed: esbuild's [hash] also covers where the bundled packages were installed
     // (a pnpm workspace or a plain npm install), and the build must be the same bytes wherever it
-    // runs. Two chunks with one name fail the build rather than overwrite each other.
+    // runs. Two chunks with one name fail the build (checked below) rather than overwrite each other.
     chunkNames: 'ui-[name]',
-    metafile: true,
-    banner: { js: '/*! @pintiv/web, Apache-2.0. Third-party notices: THIRD_PARTY_NOTICES */' },
   });
-  return { metafile: result.metafile, notices: thirdPartyNotices('@pintiv/web', Object.keys(result.metafile.inputs)) };
+  const stuck = await build({ ...common, entryPoints: { 'ui-stuck': join(root, LAZY['ui-stuck']) }, entryNames: '[name]' });
+  const live = await build({ ...common, entryPoints: { 'ui-live': join(root, LAZY['ui-live']) }, entryNames: '[name]' });
+  const metafile: Metafile = { inputs: {}, outputs: {} };
+  for (const r of [core, ui, stuck, live]) {
+    if (!r.metafile) throw new Error('esbuild gave no metafile');
+    Object.assign(metafile.inputs, r.metafile.inputs);
+    for (const [file, out] of Object.entries(r.metafile.outputs)) {
+      if (metafile.outputs[file]) throw new Error(`two parts of the npm build made ${file}`);
+      metafile.outputs[file] = out;
+    }
+  }
+  // The page-load entry imports none of the lazy parts statically, and they import nothing from it.
+  for (const [file, out] of Object.entries(metafile.outputs)) {
+    for (const imp of out.imports) {
+      const fromCore = file.endsWith('/index.js') || file === 'index.js';
+      if (imp.kind === 'import-statement' && (fromCore ? imp.external : /(^|\/)index\.js$/.test(imp.path))) {
+        throw new Error(`${file} imports ${imp.path} statically`);
+      }
+    }
+  }
+  return { metafile, notices: thirdPartyNotices('@pintiv/web', Object.keys(metafile.inputs)) };
 }
 
 /** The type declarations into dist/types (emptied first). */

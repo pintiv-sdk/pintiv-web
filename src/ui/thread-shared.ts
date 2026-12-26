@@ -18,6 +18,55 @@ export const MAX_REPLY = 2000;
 /** An edited comment: at most this many code points (the comment's own limit). */
 export const MAX_COMMENT = 5000;
 
+/** Replies kept, by feedback, at most this many. */
+const MAX_KEPT_REPLIES = 20;
+/** feedback ID → [the person it was written by, the text]. */
+const keptReplies = new Map<string, [string, string]>();
+
+/**
+ * Who is signed in, by the identity token's `sub` (in memory only, never stored): null when nobody
+ * is, or when it can't be told (then nothing kept is ever put back).
+ */
+function personOf(headers: Record<string, string>): string | null {
+  try {
+    const auth = Object.entries(headers).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
+    const part = auth?.replace(/^Bearer\s+/i, '').split('.')[1];
+    if (!part) return null;
+    const sub: unknown = (JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/'))) as { sub?: unknown }).sub;
+    return typeof sub === 'string' && sub ? sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A reply that couldn't go because the person's sign-in ran out (a 401): kept in memory (never
+ * stored), by its feedback and the person who wrote it, and put back in that thread's box when it
+ * opens again for the same person (signed in again with a fresh token). At most MAX_KEPT_REPLIES,
+ * the oldest dropped first; reset() forgets them all (forgetReplies). `text` null forgets it (sent,
+ * or emptied). Without `text`: the kept text, only for the person `headers` say is signed in now.
+ */
+export function keptReply(feedbackId: string, headers: Record<string, string>, text?: string | null): string | null {
+  try {
+    const who = personOf(headers);
+    if (text === undefined) {
+      const kept = keptReplies.get(feedbackId);
+      return kept && who !== null && kept[0] === who ? kept[1] : null;
+    }
+    keptReplies.delete(feedbackId);
+    if (text && who !== null) keptReplies.set(feedbackId, [who, text]);
+    for (const k of keptReplies.keys()) if (keptReplies.size > MAX_KEPT_REPLIES) keptReplies.delete(k);
+  } catch {
+    // nothing kept
+  }
+  return null;
+}
+
+/** reset(): every kept reply was the previous person's. */
+export function forgetReplies(): void {
+  keptReplies.clear();
+}
+
 export const THREAD_TEXT = {
   title: 'Feedback',
   you: 'You',

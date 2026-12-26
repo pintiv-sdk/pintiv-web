@@ -53,10 +53,12 @@ let teamLabel: Kit['teamLabel'];
 let THREAD_TEXT: Kit['THREAD_TEXT'];
 let setUpvoteBox: Kit['setUpvoteBox'];
 let upvoteBox: Kit['upvoteBox'];
+let keptReply: Kit['keptReply'];
+let showPill: Kit['showPill'];
 
 /** Wires the UI's helpers in (split.ts calls it once the chunk has loaded, before anything else). */
 export function use(k: Kit): void {
-  ({ api, emojiKey, statusChip, guard, settle, h, icon, trapFocus, openEmojiPicker, CHIP_ICONS, growField, isSendKey, ICON_CLOSE, ICON_SEND, imageTray, wireDropAndPaste, reactedIn, setChip, shownReactions, withReaction, authorLabel, avatar, ICON_SMILE, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT, setUpvoteBox, upvoteBox } = k);
+  ({ api, emojiKey, statusChip, guard, settle, h, icon, trapFocus, openEmojiPicker, CHIP_ICONS, growField, isSendKey, ICON_CLOSE, ICON_SEND, imageTray, wireDropAndPaste, reactedIn, setChip, shownReactions, withReaction, authorLabel, avatar, ICON_SMILE, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT, setUpvoteBox, upvoteBox, keptReply, showPill } = k);
 }
 
 /**
@@ -249,6 +251,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   const list = h('ul', { class: 'pv-th-replies', 'aria-label': THREAD_TEXT.replies });
   const scroll = h('div', { class: 'pv-th-scroll' }, first, statusSlot, list, reactNote);
   const text = h('textarea', { class: 'pv-th-text', rows: 1, placeholder: THREAD_TEXT.reply, 'aria-label': THREAD_TEXT.reply });
+  // A reply that couldn't go when the sign-in ran out is back in the box (for the same person only).
+  text.value = keptReply(feedbackId, ctx.headers()) ?? '';
   const attach = h('button', { type: 'button', class: 'pv-th-clip', 'aria-label': THREAD_TEXT.attach }, icon(CHIP_ICONS.images));
   const send = h('button', { type: 'button', class: 'pv-send pv-th-send', 'aria-label': THREAD_TEXT.sendReply, disabled: true }, icon(ICON_SEND));
   const field = h('div', { class: 'pv-th-field' }, text, attach, send);
@@ -989,11 +993,13 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     }
     let ok: boolean;
     let refused = false;
+    let signedOut = false;
     changes++;
     try {
       const fid = o.serverId ? await apiId() : feedbackId;
       const r = fid === null ? noId : await api.reply(ctx, fid, reply, blobs.length ? blobs : undefined);
       ok = r.ok;
+      signedOut = !r.ok && r.status === 401;
       if (r.ok && thread) {
         const { imagesRefused, ...row } = r.value;
         refused = imagesRefused === true;
@@ -1007,7 +1013,14 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     }
     sending = false;
     changes++;
+    if (signedOut) {
+      // The sign-in ran out: the reply is kept for this thread (also once it's closed), and they're told.
+      keptReply(feedbackId, ctx.headers(), reply);
+      showPill('replyKept');
+    }
     if (ok) {
+      // Sent: any copy kept from an earlier try is done with.
+      keptReply(feedbackId, ctx.headers(), null);
       emit('pinReplySent');
       emitChange();
       call(o.onMutated);
@@ -1328,6 +1341,12 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     close(): void {
       if (closed) return;
       closed = true;
+      // A kept reply stays kept until it's sent: as the box holds it now (emptied: forgotten).
+      try {
+        if (keptReply(feedbackId, ctx.headers()) !== null) keptReply(feedbackId, ctx.headers(), text.value.trim() ? text.value : null);
+      } catch {
+        // nothing kept
+      }
       loadCtrl?.abort();
       loadCtrl = null;
       try {

@@ -18,7 +18,7 @@
 // draws (pins, the drop, the open comment box, the drawing, the cards) follows the page. The
 // viewport is captured as the pin is dropped (the viewport version and the box's thumbnail), and
 // the full page is rendered after Send with the drop mapped at the scroll it was made at.
-import type { AskLink, CoreContext, DiagnosticsPart, EntryOption, FlushContext, PintivSentReport, ScreenshotHiding, SdkConfig, ViewRect } from '../shared/types.ts';
+import type { AskLink, CoreContext, DiagnosticsPart, EntryOption, FlushContext, FlushTrigger, PintivSentReport, ScreenshotHiding, SdkConfig, ViewRect } from '../shared/types.ts';
 import { pagePath, reportTitle, sentThumbnail, tellSent } from './sent.ts';
 import { askForget, askPutOff, startAsk } from './fix-ask.ts';
 import { localHost, PLACEMENT_WARNING, planOpen, type OpenPlan } from './buttons.ts';
@@ -51,7 +51,7 @@ import type { openMyFeedback as OpenMyFeedback } from './split/my-feedback.ts';
 import { PINS_CSS, PinsLayer } from './pins-layer.ts';
 import { followDrag, keepScroll, KEY_SAVE_MS, keyMove, MOVE_CSS, movedSpot, moveToast, PIN_MOVE_TEXT, pinTip, scrollAtDrop, type PinTip } from './pin-move.ts';
 import { createSimilar, SIMILAR_CSS } from './similar.ts';
-import { stepHint, THREAD_CSS, THREAD_TEXT, type ThreadHandle, type ThreadOptions } from './thread-shared.ts';
+import { forgetReplies, stepHint, THREAD_CSS, THREAD_TEXT, type ThreadHandle, type ThreadOptions } from './thread-shared.ts';
 import { loadThread, threadLoaded } from './thread-split.ts';
 import { UPVOTE_CSS } from './upvote.ts';
 import { svg, type Icon } from '../shared/svg.ts';
@@ -61,6 +61,7 @@ import { fullShot, type DropAt, type ShotMeta } from './full-shot.ts';
 import { applyScroll, keyScroll, onScrollbar, scrollerAt, wheelPx } from './scroll.ts';
 import { browserOffline, itemSize, keptHeaders, offlineResult, outbox, refusal, whoOf, type DeliverResult, type OutboxChange, type OutboxItem } from './outbox.ts';
 import { OFFLINE_CSS, OFFLINE_TEXT, offlineNote, pageVisible, showPill, syncOfflineNote } from './offline.ts';
+import { halt as stopRequests, resume } from './halt.ts';
 import { OUTBOX_HINT } from '../shared/outbox-keys.ts';
 import { CARD_CSS, pinCard, placeCard, type LocalState } from './pin-card.ts';
 import { appUpdates, siteName, UPDATES_CSS, UPDATES_TEXT, updatesPopover } from './updates.ts';
@@ -87,7 +88,7 @@ import { isSampleId, placeNear, SAMPLE_FIRE_MS, SAMPLE_REPLY_MS, sampleOf, sampl
 import { loadSamples, samplesLoaded, type SamplesChunk } from './samples-split.ts';
 import { counts as placementCounts } from './placement.ts';
 import { centerPlan, screenOrder, ScrollGestures, type Axis, type ScrollBox } from './pin-scroll.ts';
-import { fail, guard, setFail, settle } from './diagnostics.ts';
+import { fail, guard, report as reportError, setFail, settle } from './diagnostics.ts';
 
 /** The thread chunk's openThread (split/thread.ts), handed over once it's loaded. */
 type OpenThread = (o: ThreadOptions) => ThreadHandle;
@@ -258,16 +259,21 @@ export function configChanged(config: SdkConfig): void {
 let session: Session | null = null;
 
 // pintiv's own errors (src/ui/diagnostics.ts): the core calls report() after one.
-export { report } from './diagnostics.ts';
+// pintiv's own error, from the core. It never lifts the halt of isEnabled = false: the core's
+// report may come a moment after pintiv was turned off (the next open, flush or ask lifts it).
+export { reportError as report };
 // What an event's properties may hold (the core runs every event through it once the UI loaded).
 export { cleanProperties as clean } from './props.ts';
 
 /**
- * A config served "Is this fixed for you?" (src/ui/fix-ask.ts): the card waits for its moment,
- * never while feedback is open. Never throws.
+ * A config served "Is this fixed for you?", or the site's holdsPrompts changed (src/ui/fix-ask.ts):
+ * the card waits for its moment, never while feedback is open or the site holds it. Never throws.
  */
 export function ask(link: AskLink): void {
   try {
+    // On again after isEnabled = false (the core's link says whether pintiv may: its isEnabled,
+    // the origin allowed, not failed): requests may go.
+    if (link.may?.() === true) resume();
     startAsk(link, () => session !== null);
   } catch (err) {
     fail('sheet', err);
@@ -276,6 +282,8 @@ export function ask(link: AskLink): void {
 
 export function open(ctx: CoreContext): void {
   try {
+    // The core opens only while pintiv is on.
+    resume();
     setFail(ctx.fail);
     // "Is this fixed for you?" never stays over feedback: a card on screen counts as Not now.
     askPutOff();
@@ -303,7 +311,10 @@ export function open(ctx: CoreContext): void {
   }
 }
 
-export function close(): void {
+export function close(halt = false): void {
+  // isEnabled = false: every request stops first (those under way abort; what they carried, a send
+  // held for Undo too, stays saved in the outbox), until the next open or flush.
+  if (halt === true) stopRequests();
   try {
     session?.end();
   } catch (err) {
@@ -311,6 +322,7 @@ export function close(): void {
     fail('sheet', err);
   }
 }
+
 
 /** A second init moved the button while feedback is open: the chooser and My feedback follow. Never throws. */
 export function moved(position: CoreContext['options']['position']): void {
@@ -334,14 +346,18 @@ export function escape(): boolean {
 }
 
 /**
- * A page load, the `online` event or the tab coming back: sends what's waiting in this browser
- * for this project and install; with the page in front, the sent pill ("2 pieces of saved feedback sent").
+ * A page load, the `online` event, the tab coming back or the site signing someone in: sends what's
+ * waiting in this browser for this project and install; with the page in front, the sent pill ("2 pieces of saved feedback sent"),
+ * unless the site holds prompts.
  */
-export async function flushOutbox(ctx: FlushContext, trigger: 'load' | 'online' | 'visible' = 'load'): Promise<void> {
+export async function flushOutbox(ctx: FlushContext, trigger: FlushTrigger = 'load'): Promise<void> {
   try {
+    // The core flushes only while pintiv is on.
+    resume();
     setFail(ctx.fail);
     const sent = await outbox().flush(ctx, trigger);
-    if (sent > 0 && pageVisible()) showPill('sent', sent);
+    // Not while the site holds prompts (holdsPrompts): the feedback is sent all the same.
+    if (sent > 0 && pageVisible() && ctx.held?.() !== true) showPill('sent', sent);
   } catch (err) {
     // The outbox handles its own storage and network failures: anything left is pintiv's own error.
     fail('outbox', err);
@@ -364,6 +380,8 @@ export async function clearOutbox(): Promise<void> {
   } catch {
     // nothing queued
   }
+  // Replies kept after a sign-in ran out were the previous person's.
+  forgetReplies();
   try {
     await outbox().clear();
   } catch {
@@ -4718,7 +4736,7 @@ class Session {
       // The browser says it's offline: nothing is tried now (no answer would come); it's saved.
       ob.release(item.key);
       r = ob.stale(item.key, job.epoch) ? { ok: false, status: 0, id: null, code: null, leased: true, cancelled: true } : { ok: false, status: 0, id: null, code: null, leased: true };
-    } else r = item ? await ob.deliver(item, headers, job.epoch, kept) : { ok: false, status: 400, id: null, code: null, leased: true };
+    } else r = item ? await ob.deliver(item, headers, job.epoch) : { ok: false, status: 400, id: null, code: null, leased: true };
     // The full page refused for its size or its meta: the viewport version, under a new key. Not
     // when it was the person's images that were refused (the viewport version carries them too).
     if (item && !r.ok && !r.cancelled && r.leased && (r.status === 413 || r.status === 400) && !(r.code && IMAGE_CODES.has(r.code)) && job.fallback) {
@@ -4730,7 +4748,7 @@ class Session {
       } else {
         ob.lease(item.key);
         await ob.keep(item, job.epoch);
-        r = await ob.deliver(item, headers, job.epoch, kept);
+        r = await ob.deliver(item, headers, job.epoch);
       }
     }
     ob.release(job.key);
@@ -4774,9 +4792,24 @@ class Session {
         job.quiet = true;
         this.quietRetry(job);
       }
+    } else if (item && r.status === 401) {
+      // The person's identity token ran out: saved (never lost), sent once the site signs them in
+      // again (the outbox goes with the current token for the same person). They're told so, also
+      // when feedback has closed meanwhile.
+      const saved = await ob.markSaved(item, job.epoch);
+      if (!saved) {
+        if (ob.stale(item.key, job.epoch)) this.cancelled(job);
+        else this.goneElsewhere(job);
+        return;
+      }
+      job.item = saved;
+      job.state = 'saved';
+      job.quiet = false;
+      if (!job.quietTries) this.jobEmit(job, 'submitFailed');
+      showPill('signedOut', 0, ctx.root);
     } else {
       job.state = 'failed';
-      job.refused = refusal(r.status, kept) ? refusedReason(r.status, r.code, (item?.images?.length ?? 0) > 0) : null;
+      job.refused = refusal(r.status) ? refusedReason(r.status, r.code, (item?.images?.length ?? 0) > 0) : null;
       // A quiet try refused: counted as saved feedback refused (savedReportExpired), as by the outbox.
       if (!job.quietTries) this.jobEmit(job, 'submitFailed');
     }

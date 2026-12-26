@@ -13,6 +13,10 @@ export const PILL_MS = 4000;
 export const OFFLINE_TEXT = {
   note: "You're offline. Send saves this and sends it when you're back online.",
   saved: "Saved on your device. We'll send it when you're back online.",
+  /** A send whose sign-in ran out (a 401): kept, for when the site signs the person in again. */
+  signedOut: "Saved on your device. We'll send it once you're signed in again.",
+  /** A reply whose sign-in ran out: kept in its thread's box, to send again once signed in. */
+  replyKept: "Your reply wasn't sent: you're signed out. It's kept in its thread for when you're signed in again.",
   /** "2 pieces of saved feedback sent", "Saved feedback sent". */
   sent: (n: number): string => (n === 1 ? 'Saved feedback sent' : `${n} pieces of saved feedback sent`),
   /** A saved pin's card and its name for screen readers. */
@@ -104,10 +108,11 @@ export function pintivRoot(): ShadowRoot | null {
 }
 
 /**
- * The Saved pill ('saved') or the sent pill ('sent', with how many) for PILL_MS, at the bottom
- * centre; a newer pill replaces the one showing. A status for screen readers. Null when there's nowhere to draw it.
+ * The Saved pill ('saved'; 'signedOut' when the sign-in ran out, 'replyKept' for a reply that
+ * couldn't go for that) or the sent pill ('sent', with how many) for PILL_MS, at the bottom centre; a
+ * newer pill replaces the one showing. A status for screen readers. Null when there's nowhere to draw it.
  */
-export function showPill(kind: 'saved' | 'sent', count = 0, root: ShadowRoot | null = pintivRoot()): HTMLElement | null {
+export function showPill(kind: 'saved' | 'signedOut' | 'replyKept' | 'sent', count = 0, root: ShadowRoot | null = pintivRoot()): HTMLElement | null {
   try {
     if (!root) return null;
     pillSheet ??= sheet(PILL_CSS);
@@ -115,9 +120,9 @@ export function showPill(kind: 'saved' | 'sent', count = 0, root: ShadowRoot | n
     hidePill();
     const el = h(
       'div',
-      { class: 'pv-opill', role: 'status', 'data-pintiv': kind === 'saved' ? 'saved-pill' : 'sent-pill' },
-      kind === 'saved' ? icon(ICON_CLOUD_OFF) : icon(ICON_CHECK_CIRCLE),
-      h('span', {}, kind === 'saved' ? OFFLINE_TEXT.saved : OFFLINE_TEXT.sent(Math.max(1, Math.floor(count)))),
+      { class: 'pv-opill', role: 'status', 'data-pintiv': kind === 'sent' ? 'sent-pill' : kind === 'saved' ? 'saved-pill' : 'signed-out-pill' },
+      kind === 'sent' ? icon(ICON_CHECK_CIRCLE) : icon(ICON_CLOUD_OFF),
+      h('span', {}, kind === 'sent' ? OFFLINE_TEXT.sent(Math.max(1, Math.floor(count))) : OFFLINE_TEXT[kind]),
     );
     root.append(el);
     shown = { el, timer: setTimeout(guard('outbox', hidePill), PILL_MS) };

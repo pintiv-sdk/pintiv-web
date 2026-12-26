@@ -12,7 +12,8 @@
 //   keyboard's focus in this browser.
 // - Kept per app in this browser's localStorage (MoveLink.key, from the project key's hash: the core
 //   reads it with the page, core/position.ts); storage that throws keeps it for this page only.
-// - The hover tip, "Click to comment · Drag to move", the first time in this browser only.
+// - The hover tip, "Click to comment · Drag to move", the first time in this browser only (while
+//   the site holds prompts, `holdsPrompts`, the tip and the keyboard's hint wait for a later time).
 // - `pintivButtonMoved` {side, by}, once per drop.
 // Never throws: everything is caught (guard) and dropped.
 import type { ButtonCorner, MoveLink } from '../shared/types.ts';
@@ -336,6 +337,9 @@ export function move(l: MoveLink, e: Event): void {
     adopt(root);
     if (e.type === 'pointerdown') onPress(l, el, wrap, root, e as PointerEvent);
     else if (e.type === 'keydown') onKey(l, el, wrap, root, (e as KeyboardEvent).key);
+    // While the site holds prompts (holdsPrompts), the first hover's tip and the keyboard's hint wait
+    // for a later hover or focus: neither counts as seen.
+    else if (l.held?.() === true) return;
     else if (e.type === 'pointerenter') onHover(el, e as PointerEvent);
     else if (e.type === 'focus' && el.matches(':focus-visible') && !told) {
       // The keyboard's focus, the first time in this browser: screen readers hear how to move it, once.

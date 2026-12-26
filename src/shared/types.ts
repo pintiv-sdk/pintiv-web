@@ -483,6 +483,12 @@ export interface CoreContext {
   measureFrom(): ViewRect | null;
 }
 
+/**
+ * What starts a flush of the feedback kept unsent in this browser: a page load, the `online` event,
+ * the tab coming back, or the site signing someone in (identify()).
+ */
+export type FlushTrigger = 'load' | 'online' | 'visible' | 'identify';
+
 /** What the page-load part hands the UI chunk to send the feedback kept unsent in this browser. */
 export interface FlushContext {
   readonly apiBase: string;
@@ -492,6 +498,8 @@ export interface FlushContext {
   emit(event: PintivEvent, properties?: PintivEventProperties): void;
   /** pintiv's own code threw: it closes, hides its button for this page load and reports it (src/core/pintiv.ts). */
   readonly fail?: (where: DiagnosticsPart, err: unknown) => void;
+  /** The site's `holdsPrompts`: while true, the sent pill doesn't show (the sending goes on). */
+  readonly held?: () => boolean;
 }
 
 /**
@@ -534,6 +542,10 @@ export interface StuckLink extends UsageLink {
 export interface AskLink extends StuckLink {
   mask(): readonly string[] | undefined;
   auth(): Record<string, string>;
+  /** The site's `holdsPrompts`: while true, pintiv shows nothing on its own (the card waits, unchecked). */
+  held?: () => boolean;
+  /** Whether pintiv may show and send: the site's `isEnabled`, the domain allowed, pintiv not failed. */
+  may?: () => boolean;
 }
 
 /**
@@ -598,6 +610,8 @@ export interface MoveLink {
   /** Places it at `p` for the rest of this page (the UI saves it for later ones). */
   place(p: Readonly<Required<ButtonPosition>>): void;
   emit(event: PintivEvent, properties?: PintivEventProperties): void;
+  /** The site's `holdsPrompts`: while true, the first hover's tip and the keyboard's hint wait for a later one. */
+  held?: () => boolean;
 }
 
 export interface UiModule {
@@ -607,9 +621,13 @@ export interface UiModule {
    */
   ask?(link: AskLink): void;
   open(ctx: CoreContext): void;
-  close(): void;
+  /**
+   * Closes what's open. `halt` (isEnabled = false; called open or not): first every request stops,
+   * those under way too (what they carried stays saved), until the next open or flush. Never throws.
+   */
+  close(halt?: boolean): void;
   /** Sends what's waiting in this browser's outbox for this project and install (once per item). */
-  flushOutbox?(ctx: FlushContext, trigger?: 'load' | 'online' | 'visible'): Promise<void>;
+  flushOutbox?(ctx: FlushContext, trigger?: FlushTrigger): Promise<void>;
   /** Forgets everything waiting in the outbox (reset()). */
   clearOutbox?(): Promise<void>;
   /** Esc on the pintiv button while on: the innermost open thing closes, else commenting turns off. */

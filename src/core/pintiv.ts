@@ -6,7 +6,7 @@
 // while (FRESH_ON_RETURN_MS), and, with the change signal on (src/live/, its own chunk), when the
 // dashboard changes it and on every return to the tab (with If-None-Match: a 304 keeps the copy).
 // A fresh one applies at once: the button, and what's open.
-import type { CoreContext, DiagnosticsPart, Entry, Launch, LiveLink, LiveModule, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
+import type { CoreContext, DiagnosticsPart, Entry, FlushTrigger, Launch, LiveLink, LiveModule, PintivEvent, PintivEventProperties, PintivOptions, PintivSentListener, PintivSentReport, SdkConfig, StuckModule, UiModule, ViewRect } from '../shared/types.ts';
 import { launchFor, rectOf } from './launch.ts';
 import { featureOn, parseConfig } from './config.ts';
 import { buildKind, installId, renewInstallId, resolveApiBase, tokenSaysTester } from './net.ts';
@@ -16,7 +16,7 @@ import { drawButton, type Button, type ButtonVia } from './button.ts';
 import { parsePosition, savedSpot, spotKey, type Position } from './position.ts';
 import { matchShortcut, parseShortcut, type Shortcut } from './shortcut.ts';
 import { hintKey, OUTBOX_DB, OUTBOX_HINT } from '../shared/outbox-keys.ts';
-import { EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY } from '../shared/emoji-keys.ts';
+import { EMOJI_KEYS } from '../shared/emoji-keys.ts';
 
 export const SDK_VERSION = __PINTIV_VERSION__;
 const KEY_RE = /^pk_(test|live)_[A-Za-z0-9]{8,128}$/;
@@ -69,6 +69,12 @@ export interface PintivApi {
    */
   on(event: 'sent', listener: (report: PintivSentReport) => unknown): () => void;
   isEnabled: boolean;
+  /**
+   * While true, pintiv shows nothing on its own ("Is this fixed for you?", the button's first-hover
+   * tip, the sent pill): what the person opens still opens, the button stays, sending and counts go
+   * on. False by default, for this page only. A card already open stays open.
+   */
+  holdsPrompts: boolean;
   readonly version: string;
 }
 
@@ -122,6 +128,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
   /** When this page's config requests went out, the last hour's (bounded by MAX_FETCHES_PER_HOUR). */
   let fetchTimes: number[] = [];
   let enabled = true;
+  /** The site's holdsPrompts (this page only). */
+  let holds = false;
   let screen: string | null = null;
   let identity: string | null = null;
   let host: HTMLElement | null = null;
@@ -153,7 +161,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         closeAll();
       }
       const s = settings;
-      if (s?.diagnostics && !originRefused) {
+      if (s?.diagnostics && enabled && !originRefused) {
         theUi().then((u) => u.report?.(apiBase, s.projectKey, where, e)).catch(() => undefined);
       }
     });
@@ -181,6 +189,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
 
   /** Set once a call got 403 `origin_not_allowed`: no button, no shortcut, one console warning. */
   let originRefused = false;
+  /** On (isEnabled), allowed on this origin and not broken (fail): pintiv may show and send. */
+  const may = (): boolean => enabled && !originRefused && !failed;
   const refuseOrigin = (): void => {
     if (originRefused) return;
     originRefused = true;
@@ -219,9 +229,10 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     // "Is this fixed for you?" (applyConfig): the site's masks, and the headers with the identity token.
     mask: () => settings?.mask,
     auth: headers,
+    held: () => holds,
     // The change signal (src/live/): whether it may wait (the site's isEnabled, the domain allowed,
     // pintiv working), and a refetch past the gap with its own headers (If-None-Match).
-    may: () => enabled && !originRefused && !failed,
+    may,
     res: () => lastRes,
     refetch: (h) => fetchConfig(true, null, h),
   };
@@ -242,7 +253,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
   function refreshButton(): void {
     safe(() => {
       // Open stays shown while a config that turned feedback off waits for the person to finish typing (the UI closes then).
-      const visible = (config?.enabled || isOpen) && enabled && !originRefused && !failed;
+      const visible = (config?.enabled || isOpen) && may();
       if ((!visible && !button) || buttonFailed) return;
       const r = ensureHost();
       if (!r || !settings) return;
@@ -260,7 +271,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
           // loaded on the first press, Shift + arrow key or (the first time in this browser) hover.
           (e) =>
             void theUi().then(
-              (u) => u.move?.({ el: button?.el, key: spotKey(settings?.projectKey ?? ''), place: (p) => void ((spot = p), refreshButton()), emit }, e),
+              (u) => u.move?.({ el: button?.el, key: spotKey(settings?.projectKey ?? ''), place: (p) => void ((spot = p), refreshButton()), emit, held: usage.held }, e),
               () => undefined,
             ),
         );
@@ -286,7 +297,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
   function toggle(via: ButtonVia | 'shortcut' | 'esc'): void {
     run('button', () => {
       if (!isOpen) {
-        if (!settings || !enabled || originRefused || !config?.enabled) return;
+        // start() checks the rest (init called, nothing open); may() adds pintiv's own error.
+        if (!config?.enabled || !may()) return;
         emit('commentsToggled', { state: 'on', via });
         // The page the person is on, with the default's Ask first (ui/buttons.ts).
         start('open', null, 'pintiv');
@@ -463,7 +475,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
    */
   function onVisible(): void {
     run('config', () => {
-      if (document.visibilityState !== 'visible' || !settings || !config || originRefused) return;
+      if (document.visibilityState !== 'visible' || !settings || !config || !may()) return;
       if (Date.now() - configAt > FRESH_ON_RETURN_MS) void fetchConfig(true);
       flushOutbox('visible');
     });
@@ -471,7 +483,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
 
   function onKey(e: KeyboardEvent): void {
     run('shortcut', () => {
-      if (!shortcut || !config?.enabled || originRefused || failed || !enabled || !matchShortcut(e, shortcut)) return;
+      if (!shortcut || !config?.enabled || !may() || !matchShortcut(e, shortcut)) return;
       // While on, typing in pintiv's own fields (⌥⇧F types a letter on a Mac) never turns it off.
       if (isOpen && safe(() => isTextField(e.composedPath()[0]))) return;
       e.preventDefault();
@@ -497,19 +509,19 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
 
   /**
    * Feedback kept unsent in this browser (the UI's outbox): sent in the background on the page
-   * load (once the config says pintiv is on here), on the `online` event and when the tab comes
-   * back. Only a localStorage hint is read until then; the UI chunk loads only when
+   * load (once the config says pintiv is on here), on the `online` event, when the tab comes
+   * back and when the site signs someone in (identify()). Only a localStorage hint is read until then; the UI chunk loads only when
    * something waits.
    */
-  function flushOutbox(trigger: 'load' | 'online' | 'visible' = 'load'): void {
+  function flushOutbox(trigger: FlushTrigger = 'load'): void {
     safe(() => {
       const s = settings;
-      if (!s || !config?.enabled || !enabled || originRefused || failed || !waiting(s)) return;
+      if (!s || !config?.enabled || !may() || !waiting(s)) return;
       const gen = generation;
       // A chunk that doesn't load (or a flush that fails) is dropped: the next trigger tries again.
       idle(() =>
         void theUi()
-          .then((u) => (gen !== generation || !enabled || originRefused ? undefined : u.flushOutbox?.({ apiBase, projectKey: s.projectKey, headers, emit, fail }, trigger)))
+          .then((u) => (gen !== generation || !may() ? undefined : u.flushOutbox?.({ apiBase, projectKey: s.projectKey, headers, emit, fail, held: usage.held }, trigger)))
           .catch(() => undefined),
       );
     });
@@ -551,7 +563,7 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
   function start(entry: Entry, options: unknown, via?: 'call' | 'pintiv'): void {
     run('open', () => {
       const s = settings;
-      if (!s || isOpen || !enabled || originRefused || failed) return;
+      if (!s || isOpen || !may()) return;
       const o = options && typeof options === 'object' ? (options as { from?: unknown; placement?: unknown }) : null;
       // `from`: the element, or its id.
       let fromEl: unknown = o?.from;
@@ -579,7 +591,8 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
           const fresh = fetchConfig(true, placement);
           const uiLoading = ui ?? (had?.enabled ? loadUi() : null);
           // A chunk that fails is caught where it's awaited; this keeps it from being unhandled meanwhile.
-          if (uiLoading instanceof Promise) uiLoading.catch(() => undefined);
+          // (A loaded chunk has no catch: only a load is caught.)
+          void (uiLoading as Promise<UiModule> | null)?.catch?.(() => undefined);
           let cfg: SdkConfig | null;
           if (had) {
             let timer: ReturnType<typeof setTimeout> | undefined;
@@ -590,12 +603,15 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
             cfg = await fresh;
           }
           const r = ensureHost();
-          if (!cfg || !cfg.enabled || !r || !host || gen !== generation || !enabled || originRefused) return;
+          if (!cfg || !cfg.enabled || !r || !host || gen !== generation || !may()) return;
           ui ??= await (uiLoading ?? loadUi());
           // A reset, isEnabled = false or the project turning feedback off while the UI loaded.
           // Or the origin refused by the open's own request, answered while the chunk loaded.
-          if (gen !== generation || id !== opens || !isOpen || !enabled || !config?.enabled || originRefused || failed) return;
+          if (gen !== generation || id !== opens || !isOpen || !config?.enabled || !may()) return;
           emit('opened', { entry, placementNamed: !!placement });
+          // The site's onEvent may have turned pintiv off or reset it just now (a reset, and pintiv's
+          // own error, end the open: isOpen is false).
+          if (!isOpen || !may()) return;
           opened = true;
           // The newest config: a fresh one that came after OPEN_WAIT_MS but before the chunk is used.
           const u = ui;
@@ -709,8 +725,12 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         // Someone else is signed in: an open My feedback shows their waiting reports, not the last one's;
         // while open, the settings are asked for again with the new token (where updates go).
         // Closed too, once there's a config: the new person's "Is this fixed for you?" comes with it.
+        // While pintiv is off (isEnabled false, the domain refused, or broken), nothing is asked for.
+        // The same person signed in again: what their run-out sign-in kept goes now (flushOutbox
+        // checks the rest), not after its pause.
         if (identity !== before) {
-          if (config) void fetchConfig(true);
+          if (config && may()) void fetchConfig(true);
+          flushOutbox('identify');
           ui?.identityChanged?.();
         }
       });
@@ -722,20 +742,22 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
         // The person's update emails (the config's `updates`) are forgotten with them.
         if (config) config.updates = config.fixAsk = undefined;
         armErrors();
-        if (isOpen) ui?.close();
-        isOpen = false;
-        refreshButton();
+        // What's open closes (closeAll marks it closed first: an open() from a listener of the close stands).
+        closeAll();
         if (settings) renewInstallId(apiBase);
       });
       run('identity', () => ui?.identityChanged?.());
       // Unsent feedback is the previous user's: deleted (the database, and the UI's copy in memory),
-      // each one savedReportExpired (`signOut`).
-      safe(() => {
-        for (let n = settings ? Math.min(waiting(settings), 10) : 0; n > 0; n--) emit('savedReportExpired', { reason: 'signOut' });
-      });
+      // each one savedReportExpired (`signOut`), told once the hint is gone: a reset() from that
+      // event's listener finds nothing waiting (never a loop).
+      let n = safe(() => (settings ? Math.min(waiting(settings), 10) : 0)) ?? 0;
       // The picker's Frequently used and skin tone are the previous user's too.
       // And Where people get stuck's counts not sent yet (its chunk drops its own copy when the install ID changes).
-      for (const k of [OUTBOX_HINT, EMOJI_FREQUENT_KEY, EMOJI_TONE_KEY]) safe(() => localStorage.removeItem(k));
+      // And the outbox's pacing (when each item was last tried, and a 401's sign-in mark: the
+      // UI's OUTBOX_STALLED and OUTBOX_FLUSHED), also when the UI never loaded on this page.
+      for (const k of [OUTBOX_HINT, OUTBOX_HINT + '.stalled', OUTBOX_HINT + '.flushed', ...EMOJI_KEYS]) safe(() => localStorage.removeItem(k));
+      // emit() never throws.
+      for (; n > 0; n--) emit('savedReportExpired', { reason: 'signOut' });
       dropStuck();
       safe(() => void indexedDB.deleteDatabase(OUTBOX_DB));
       // The counts not sent yet are the previous user's, reset()'s own above too: dropped here and
@@ -756,11 +778,26 @@ export function createPintiv(loadUi: () => Promise<UiModule>, loadStuck?: () => 
     set isEnabled(v: boolean) {
       enabled = v !== false;
       run('button', () => {
-        if (!enabled && isOpen) ui?.close();
+        // Off: every request stops (open or not), and what's open closes.
+        if (!enabled) ui?.close(true);
         refreshButton();
         // isEnabled back on: Where people get stuck may start now, and the change signal wait (or stop).
         armChunks();
+        // On again after identify() while off: what identify() would have asked for, now.
+        if (may() && config && config.updatesFor !== identity) {
+          void fetchConfig(true);
+          flushOutbox('identify');
+        }
       });
+    },
+    get holdsPrompts() {
+      return holds;
+    },
+    // Only `true` holds. Let go, a waiting ask looks again a second later (src/ui/fix-ask.ts).
+    set holdsPrompts(v: boolean) {
+      holds = v === true;
+      // ask() never throws (src/ui/index.ts).
+      ui?.ask?.(usage);
     },
   };
   return api;

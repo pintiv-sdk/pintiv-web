@@ -91,27 +91,25 @@ pintiv by itself:
 `data-position="bottom-left"`, `data-offset-x` and `data-offset-y` on the tag place the button, as
 `position` does. The calls below are then on `window.pintiv`.
 
-## What 0.7.0 changes for your site
+## What 0.8.0 changes for your site
 
 Nothing to change in your code: no option, call or event was removed or renamed, and the script
 tag stays the same. What's different:
 
-- **Dashboard changes reach open pages within seconds.** While a page with pintiv is visible, one
-  tab of your site keeps one request open to pintiv's API, and pintiv applies a change saved in
-  the dashboard (colors, statuses, features turned on or off) where it is, with nothing to reload
-  (Appearance and branding, below, says when the request is open, when it isn't and how to turn it
-  off). It goes to the API your policy already allows: a Content Security Policy needs nothing new
-  for it, only `pintiv-live.js` in a `script-src` that lists files (Content Security Policy, below).
-- **Pins stay visible with any accent color.** On an accent too light for white to show on it,
-  what pintiv drew in white on the pins and the pintiv button is pintiv's dark navy instead; the
-  pintiv button's disc now has a 2 px ring (white with pintiv's blue).
-- **Pin mode follows the page's scrolling:** "↑ n above" and "↓ n below" update as the page (or a
-  list or carousel in it) scrolls, ← → in a thread step through the pins in screen order, and the
-  new `pinModeScrolled` event counts scrolls under pin mode.
-- **The send toast online is "Sent" with Undo, no ✕,** and a send pintiv's server can't take at
-  once is retried out of sight, with no "Saved…" pill.
-- **Sizes:** what loads with the page is still under 10 KB gzipped (a little smaller than 0.6.0);
-  the feedback UI, loaded on the first open, is about 4.4 KB gzipped larger.
+- **Sign-in codes typed one digit per box are masked** at every Screenshot privacy level, as a
+  field marked `one-time-code` always was (Masking, below).
+- **`pintiv.isEnabled = false` stops every upload,** those under way too, and `identify()` sends
+  nothing while it's off. What was on its way stays saved and goes once pintiv is on again.
+- **A comment refused because the person's sign-in ran out (`401`) is kept** and goes as soon as
+  your page calls `identify()` with a fresh token for the same person (Offline, below).
+- **New: `pintiv.holdsPrompts`.** While it's true, pintiv shows nothing on its own ("Is this fixed
+  for you?", the button's first-hover tip, the "Saved feedback sent" pill); "Is this fixed for
+  you?" also waits by itself while your site shows a modal or someone is typing (Holding pintiv's
+  own prompts, below).
+- **Saved feedback that can't go waits on its own,** so it's never tried about once a second.
+- **Sizes:** what loads with the page is smaller (under 10 KB gzipped; with npm, `index.js` alone,
+  sharing no chunk with the feedback UI); the feedback UI, loaded on the first open, is about 1.8
+  KB gzipped larger.
 
 ## Send feedback buttons
 
@@ -154,7 +152,8 @@ feedback from it.
 
 Each does nothing before `init`, while `pintiv.isEnabled` is false, or when the project turned
 feedback off. Also: `pintiv.setScreen(name)` (a route template such as `'/users/:id'`, or a name;
-never the page's own path), `pintiv.identify(token)`, `pintiv.reset()` and `pintiv.version`.
+never the page's own path), `pintiv.identify(token)`, `pintiv.reset()`, `pintiv.holdsPrompts` (Holding
+pintiv's own prompts, below) and `pintiv.version`.
 
 ## Identify the user, and reset
 
@@ -167,7 +166,8 @@ pintiv.identify(token); // null forgets it
 The token is an HS256 JWT signed with one of the project's identity secrets, with the claims `sub`
 (the user ID), `iat` and `exp` (at most an hour after `iat`); `nbf`, `orgId`, `orgName`, `name`,
 `email` and `tester` are optional. Make it on your backend, never in the browser, and pass a new
-one before it expires. The SDK keeps it in memory only.
+one before it expires. The SDK keeps it in memory only. While `pintiv.isEnabled` is false,
+`identify()` keeps the token and sends nothing: no request goes until pintiv is on again.
 
 **Getting the identity secret.** In pintiv, open App settings › Privacy › User identification
 and choose Generate identity secret (owners and admins). pintiv makes the secret (`pis_…`) and shows it
@@ -259,6 +259,30 @@ with an error report), as the `X-Pintiv-App-Version` header, so pintiv can tell 
 person runs. Without
 `appVersion` the card never shows. The ask is kept in memory only, and `reset()` forgets it. Its
 events are `reporterAskShown`, `reporterAskAnswered` and `reporterAskDismissed` (see Install).
+
+### Holding pintiv's own prompts
+
+Some screens shouldn't be interrupted. `pintiv.holdsPrompts` (true or false, false by default,
+for this page only: never kept) holds what pintiv shows on its own:
+
+```ts
+pintiv.holdsPrompts = true;  // a purchase or onboarding screen opens
+pintiv.holdsPrompts = false; // it's done: a held "Is this fixed for you?" shows a second later
+```
+
+While it's true, pintiv shows nothing nobody asked for: no "Is this fixed for you?", no first-hover
+tip on the button, no "Saved feedback sent" pill. What the person opens still opens, the button
+stays, sending and counts go on, and nothing is deleted. A card already open stays open: a hold
+never closes it under someone's finger. Only `true` holds; anything else is false.
+
+pintiv also waits by itself, with no code, while the site shows something over its screen or the
+person is typing in it: an open modal `<dialog>` (`showModal()`), a visible element with
+`aria-modal="true"`, or the focus in a text field (an input, a textarea or editable content), outside
+pintiv's own elements. It looks only when an ask may show, never on each change of the page; once
+nothing holds it, it waits one more second and looks again, so it doesn't open between two screens.
+A purchase or onboarding screen that is a plain page, with none of these, is what `holdsPrompts` is
+for. An ask held to the end of the page was never shown: the server doesn't count it, and serves it
+again on a later page load.
 
 ## When pintiv hits an error
 
@@ -355,8 +379,9 @@ code, from the next time feedback opens:
 - **Hide sensitive fields** (`standard`, the default): all of the above.
 - **Hide passwords and card details only** (`secure_fields_only`): password and card fields only;
   your `data-pintiv-mask` marks and `mask` selectors are ignored.
-- **Hide nothing** (`none`): pintiv masks nothing but password fields (`input[type=password]`) and
-  one-time-code fields (`autocomplete="one-time-code"`), which stay covered at every level. Feedback
+- **Hide nothing** (`none`): pintiv masks nothing but password fields (`input[type=password]`),
+  one-time-code fields (`autocomplete="one-time-code"`) and the boxes of a code typed one digit per
+  box, which stay covered at every level. Feedback
   saved offline at this level keeps the rest of its screenshot unmasked, in the browser's
   storage on the sender's own device, until it sends (see Offline).
   A password field a show-password toggle turned into text stays covered too, at every level: one
@@ -404,20 +429,31 @@ phone, while a new pin's comment field is open, a drag on the page doesn't scrol
   or reply needs text as well. In a thread, people see the images on their own messages only.
 ## Offline
 
-While the browser is offline, a note above Send says "You're offline. Send saves this and sends
-it when you're back online." Send then works as usual, and the toast says "Saved on your device. We'll send it
-when you're back online." A send that gets no answer (no network, a timeout), or
-`408`, `429` or `5xx` once its retries are spent, is saved the same way. Sent while offline, its pin keeps
-a small cloud-off mark until it's sent; sent while online (the toast said "Sent"), the pin keeps looking
-sent, and pintiv tries again quietly after 5, 15, 30, 60 and 120 seconds before it waits with the rest of
-the saved feedback: no pill, now or when it goes.
-Any other refusal shows "Couldn't send: <reason>." and is never kept. Saved feedback sends
-themselves, oldest first, each with its own `Idempotency-Key` (so none is ever made twice), when
+While the browser is offline, a note above Send says "You're offline. Send saves
+this and sends it when you're back online." Send then works as usual, and the toast says
+"Saved on your device. We'll send it when you're back online." A send that gets no answer (no network, a timeout), or
+`408`, `429` or `5xx` once its retries are spent, is saved the same way. Sent while offline, its pin
+keeps a small cloud-off mark until it's sent; sent while online (the toast said "Sent"), the pin
+keeps looking sent, and pintiv tries again quietly after 5, 15, 30, 60 and 120 seconds before it
+waits with the rest of the saved feedback: no pill, now or when it goes.
+A send refused because the person's sign-in ran out (`401`: the identity token expired) is saved
+too, and the person is told "Saved on your device. We'll send it once you're signed in again.",
+also when feedback has closed meanwhile; it goes as soon as your page calls `identify()` with a
+fresh token for the same person (also on a later page), without waiting out the pause below
+(three times in a row at most: when each new sign-in is refused too, it waits as below). A reply refused that way stays in its thread's box for that person
+("Your reply wasn't sent: you're signed out. It's kept in its thread for when you're signed in
+again."). Any other refusal shows "Couldn't send: <reason>." and is never kept. Saved feedback
+sends itself, oldest first, each with its own `Idempotency-Key` (so none is ever made twice), when
 the browser is back online, when the tab comes back and on the next page load; with the page in
-front, "2 pieces of saved feedback sent" shows for 4 seconds. My feedback lists them at the top, under
+front, "2 pieces of saved feedback sent" shows for 4 seconds. One that can't go waits on its own
+(30 seconds, doubling up to 30 minutes, and 10 seconds for an `online` event; kept across pages and
+tabs) and goes after the others, so it's never tried about once a second and never holds the
+others up (`localStorage` keeps when each was last tried and how many times in a row, and after a
+`401` 12 hex digits of a hash of the refused sign-in, never the token; `reset()` deletes them). `pintiv.isEnabled = false` stops every upload, those under way too: what they carried
+stays saved and goes once pintiv is on again. My feedback lists them at the top, under
 "Waiting to send", with Discard (which asks first). Saved feedback's screenshot is masked when
 it's taken, as the app's Screenshot privacy level says: at "Nothing" it's stored unmasked but for
-password and one-time-code fields, on the sender's own device until it sends.
+password and one-time-code fields and a code's boxes, on the sender's own device until it sends.
 
 ## What pintiv counts
 
@@ -536,7 +572,7 @@ img-src 'self' data: blob: https://api.pintiv.com
   loaded the first time each is used (`pintiv-picker.js`, `pintiv-my-feedback.js`,
   `pintiv-samples.js`, `pintiv-filters.js`, `pintiv-drawing.js`, `pintiv-thread.js` and
   `pintiv-images.js`) and
-  `pintiv-stuck.js` (Where people get stuck) and `pintiv-live.js` (hearing dashboard changes
+  `pintiv-stuck.js` (Where users may get stuck) and `pintiv-live.js` (hearing dashboard changes
   within seconds). A policy that lists files rather than the origin
   needs all of them. With the npm package, your own bundle's origin, already allowed.
 - `connect-src`: pintiv's API (`https://staging.api.pintiv.com` for staging). The request held

@@ -5,6 +5,7 @@
 // (a 4xx other than 408 or 429: it would refuse it again) is told apart from one that may still go.
 import { appendImages } from './api.ts';
 import { guard } from './diagnostics.ts';
+import { halted, haltSignal } from './halt.ts';
 
 export const MAX_TRIES = 3;
 const TIMEOUT_MS = 30_000;
@@ -135,9 +136,12 @@ async function post(
   let status = 0;
   let code: string | null = null;
   for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
-    if (stop()) break;
+    // Turned off (isEnabled = false): no try, and one under way is aborted (no answer: it stays saved).
+    if (stop() || halted()) break;
     const ctrl = new AbortController();
     const timer = setTimeout(guard('upload', () => ctrl.abort()), TIMEOUT_MS);
+    const onHalt = (): void => ctrl.abort();
+    haltSignal().addEventListener('abort', onHalt);
     code = null;
     try {
       const res = await fetch(url, { method: 'POST', headers, body: body(), credentials: 'omit', signal: ctrl.signal });
@@ -156,8 +160,9 @@ async function post(
       status = 0;
     } finally {
       clearTimeout(timer);
+      haltSignal().removeEventListener('abort', onHalt);
     }
-    if (!retryable(status) || attempt === MAX_TRIES - 1) break;
+    if (!retryable(status) || attempt === MAX_TRIES - 1 || halted()) break;
     await wait(backoff(attempt));
   }
   return { ok: false, status, id: null, code };

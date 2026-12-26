@@ -34,25 +34,28 @@ export { MARK_BOX, MARK_PATH, sheet };
 export const BUTTON_TEXT = { off: 'Send feedback', on: 'Done', onKey: 'Esc' } as const;
 /** localStorage: the hover tip was seen in this browser (any app); set by ui/move.ts. */
 export const TIP_KEY = 'pintiv.tip';
-/** The button off and on: 56 px disc; the pill #040838, 18 px in, 12 px gaps; the words 600 14 px, the keys 500 13 px #9a9fb5. */
-const CSS = `
-:host{all:initial}
-.pv-launch{--pv-wp:0 12px 0 18px;position:fixed;bottom:min(var(--pv-y),calc(100% - 80px));z-index:2147483647;display:flex;font:500 14px/1.2 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.pv-launch[hidden],.pv-words[hidden]{display:none}
-.pv-launch[data-corner=bottom-left]{--pv-wp:0 18px 0 12px}
-.pv-launch[data-corner=bottom-left] .pv-btn{flex-direction:row-reverse}
-.pv-btn{all:unset;box-sizing:border-box;display:flex;align-items:center;height:56px;border-radius:28px;cursor:grab;touch-action:none;transition:background-color .15s,box-shadow .15s}
-.pv-words{display:flex;align-items:center;gap:12px;max-width:0;overflow:hidden;opacity:0;white-space:nowrap;box-sizing:border-box;transition:max-width .18s,opacity .15s,padding .18s}
-.pv-say{color:#fff;font-weight:600}
-.pv-words kbd{font:inherit;font-size:13px;color:#9a9fb5}
-.pv-disc{box-sizing:border-box;width:56px;height:56px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--pv-a,#2504fd);color:var(--pv-ao,#fff);border:2px solid var(--pv-ao,#fff);box-shadow:0 8px 20px color-mix(in srgb,var(--pv-a,#2504fd) 30%,transparent)}
-.pv-btn[data-on] .pv-disc{background:#fff;color:var(--pv-aw,var(--pv-a,#2504fd));border:3px solid var(--pv-aw,var(--pv-a,#2504fd))}
-.pv-btn:focus-visible{outline:3px solid var(--pv-aw,#9d8cff);outline-offset:3px;background:#040838;box-shadow:0 12px 32px rgba(5,8,56,.22)}
-@media (hover:hover){.pv-btn[data-on]:hover{background:#040838;box-shadow:0 12px 32px rgba(5,8,56,.22)}.pv-btn[data-on]:hover .pv-words{max-width:260px;opacity:1;padding:var(--pv-wp)}}
-.pv-btn:focus-visible .pv-words{max-width:260px;opacity:1;padding:var(--pv-wp)}
-@media (prefers-color-scheme:dark){.pv-launch{--pv-a:var(--pv-ad);--pv-ao:var(--pv-aod)}}
-@media (prefers-reduced-motion:reduce){.pv-btn,.pv-words{transition:none}}
-`;
+/**
+ * The button off and on: 56 px disc; the pill #040838, 18 px in, 12 px gaps; the words 600 14 px, the keys 500 13 px #9a9fb5.
+ * The font is system-ui alone: every browser pintiv supports (README: the build's targets) has it,
+ * so the names that used to follow it never applied.
+ */
+const CSS =
+  ':host{all:initial}' +
+  '.pv-launch{--pv-wp:0 12px 0 18px;position:fixed;bottom:min(var(--pv-y),calc(100% - 80px));z-index:2147483647;display:flex;font:500 14px/1.2 system-ui,sans-serif}' +
+  '.pv-launch[hidden],.pv-words[hidden]{display:none}' +
+  '.pv-launch[data-corner=bottom-left]{--pv-wp:0 18px 0 12px}' +
+  '.pv-launch[data-corner=bottom-left] .pv-btn{flex-direction:row-reverse}' +
+  '.pv-btn{all:unset;box-sizing:border-box;display:flex;align-items:center;height:56px;border-radius:28px;cursor:grab;touch-action:none;transition:background-color .15s,box-shadow .15s}' +
+  '.pv-words{display:flex;align-items:center;gap:12px;max-width:0;overflow:hidden;opacity:0;white-space:nowrap;box-sizing:border-box;transition:max-width .18s,opacity .15s,padding .18s}' +
+  '.pv-say{color:#fff;font-weight:600}' +
+  '.pv-words kbd{font:inherit;font-size:13px;color:#9a9fb5}' +
+  '.pv-disc{box-sizing:border-box;width:56px;height:56px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--pv-a,#2504fd);color:var(--pv-ao,#fff);border:2px solid var(--pv-ao,#fff);box-shadow:0 8px 20px color-mix(in srgb,var(--pv-a,#2504fd) 30%,transparent)}' +
+  '.pv-btn[data-on] .pv-disc{background:#fff;color:var(--pv-aw,var(--pv-a,#2504fd));border:3px solid var(--pv-aw,var(--pv-a,#2504fd))}' +
+  '.pv-btn:focus-visible{outline:3px solid var(--pv-aw,#9d8cff);outline-offset:3px;background:#040838;box-shadow:0 12px 32px rgba(5,8,56,.22)}' +
+  '@media (hover:hover){.pv-btn[data-on]:hover{background:#040838;box-shadow:0 12px 32px rgba(5,8,56,.22)}.pv-btn[data-on]:hover .pv-words{max-width:260px;opacity:1;padding:var(--pv-wp)}}' +
+  '.pv-btn:focus-visible .pv-words{max-width:260px;opacity:1;padding:var(--pv-wp)}' +
+  '@media (prefers-color-scheme:dark){.pv-launch{--pv-a:var(--pv-ad);--pv-ao:var(--pv-aod)}}' +
+  '@media (prefers-reduced-motion:reduce){.pv-btn,.pv-words{transition:none}}';
 
 /** How the button was used: its disc, or the words of its pill. */
 export type ButtonVia = 'button' | 'label';
@@ -78,24 +81,24 @@ export function drawButton(
   onMove: (e: Event) => void,
 ): Button {
   root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet(CSS)];
-  const wrap = document.createElement('div');
-  wrap.className = 'pv-launch';
+  const make = <K extends keyof HTMLElementTagNameMap>(tag: K, className = ''): HTMLElementTagNameMap[K] => {
+    const el = document.createElement(tag);
+    el.className = className;
+    return el;
+  };
+  const wrap = make('div', 'pv-launch');
   wrap.hidden = true;
-  const btn = document.createElement('button');
+  const btn = make('button', 'pv-btn');
   btn.type = 'button';
-  btn.className = 'pv-btn';
   btn.setAttribute('data-pintiv', 'button');
-  const words = document.createElement('span');
-  words.className = 'pv-words';
+  const words = make('span', 'pv-words');
   words.setAttribute('aria-hidden', 'true');
-  const say = document.createElement('span');
-  say.className = 'pv-say';
-  const kbd = document.createElement('kbd');
+  const say = make('span', 'pv-say');
+  const kbd = make('kbd');
   const keys = shortcut ? shortcutLabel(shortcut) : '';
   if (shortcut) btn.setAttribute('aria-keyshortcuts', ariaShortcut(shortcut));
   words.append(say, kbd);
-  const disc = document.createElement('span');
-  disc.className = 'pv-disc';
+  const disc = make('span', 'pv-disc');
   disc.append(svg([20, 24, MARK_BOX, ['path', { d: MARK_PATH, fill: 'currentColor', 'fill-rule': 'evenodd' }]]));
   btn.append(words, disc);
   // A click on the words is the label's (counted apart); Enter and Space are the button's.

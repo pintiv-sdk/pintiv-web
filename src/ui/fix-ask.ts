@@ -11,6 +11,15 @@
 // screen, and only with the page in front. Shown, it tells the server (POST …/shown: only shown asks
 // count), and the same ask never shows again on this page.
 //
+// It waits for the site too. While the site's `holdsPrompts` is true nothing looks at all (no
+// timer): letting go starts the check, a second later. Without any code, once the rules above let it
+// show, it also waits while the site shows something over its screen or the person is typing in it
+// (siteBusy: an open modal <dialog>, a visible aria-modal="true" element, or the focus in a text
+// field, pintiv's own left out), looked at only then, never on a change of the page. Once nothing
+// holds it, it waits one more second and looks again, so it doesn't open between two screens. A
+// held ask was never shown: the server didn't count it, and serves it again on a later page. A card
+// already open stays open when a hold starts.
+//
 // Answers go through the outbox (ui/outbox.ts) like reports: kept first, then sent; with no
 // connection they wait and go on a later page load, `online` or the tab coming back. They aren't
 // reports: never in My feedback's "Waiting to send", the saved-report counts or the sent pill.
@@ -203,6 +212,53 @@ export interface Moment {
 /** Whether the card may show now: never in the page's first seconds, in pin mode, over another pintiv screen or out of sight. */
 export const mayShow = (m: Moment): boolean =>
   m.sinceLoad >= m.waitMs && m.visible && m.buttonShown && !m.feedbackOpen && !m.otherScreen;
+
+/** Input types that aren't typed into (a focused one isn't typing). */
+const NOT_TYPED = /^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/;
+
+/** Whether `el` is a field the person types into: a textarea, a text-like input or editable content, neither read-only nor disabled. */
+export function isTypingField(el: Element | null): boolean {
+  if (el instanceof HTMLTextAreaElement) return !el.readOnly && !el.disabled;
+  if (el instanceof HTMLInputElement) return !NOT_TYPED.test(el.type) && !el.readOnly && !el.disabled;
+  return el instanceof HTMLElement && el.isContentEditable;
+}
+
+/** Whether `el` shows: laid out and not `visibility: hidden` (one fading in at opacity 0 counts as shown). */
+function showing(el: Element): boolean {
+  try {
+    if (typeof el.checkVisibility === 'function') return el.checkVisibility({ visibilityProperty: true });
+  } catch {
+    // as below
+  }
+  return el.getClientRects().length > 0;
+}
+
+/** Whether an open <dialog> is modal (showModal()); where the browser can't tell, whether it shows. */
+function modal(d: Element): boolean {
+  try {
+    return d.matches(':modal');
+  } catch {
+    return showing(d);
+  }
+}
+
+/**
+ * Whether the site shows something over its screen, or the person is typing in it: an open modal
+ * <dialog>, a visible element with aria-modal="true", or the focus in a text field (into open shadow
+ * roots too) or in a frame (its fields can't be seen). Inside `own` (pintiv's element) never counts. Looked at only when an ask may show.
+ */
+export function siteBusy(doc: Document, own: Element | null): boolean {
+  for (const el of doc.querySelectorAll('dialog[open],[aria-modal="true"]')) {
+    if (own?.contains(el)) continue;
+    if (el.localName === 'dialog' && el.getAttribute('aria-modal') !== 'true' ? modal(el) : showing(el)) return true;
+  }
+  let a: Element | null = doc.activeElement;
+  // At most 32 shadow roots down.
+  for (let i = 0; a && a !== own && i < 32 && a.shadowRoot?.activeElement; i++) a = a.shadowRoot.activeElement;
+  if (!a || a === own || own?.contains(a)) return false;
+  // The focus in a frame (an embedded card field, say): what's typed there can't be seen, so it counts.
+  return isTypingField(a) || a.localName === 'iframe' || a.localName === 'frame';
+}
 
 /** The answers the API takes. */
 export type Answer = 'fixed' | 'still_happening' | 'not_now';
@@ -445,6 +501,8 @@ interface Waiting {
 /** The ask waiting for its moment, and its timer. */
 let waiting: Waiting | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
+/** The last check found the site busy (siteBusy): the next free one waits one POLL_MS more. */
+let settling = false;
 /** The card on screen (one at a time). */
 let current: Card | null = null;
 /** The asks this page showed (or answered): never shown again here. At most 20 kept. */
@@ -470,15 +528,28 @@ function momentOf(root: ShadowRoot | null, ask: FixAsk, sessionOpen: () => boole
   };
 }
 
+/** Looks every POLL_MS (the first time POLL_MS from now). */
+const startTimer = (): void => void (timer ??= setInterval(guard('sheet', check), POLL_MS));
+
 /**
- * A config served `fixAsk` (UiModule.ask): it waits for its moment, checked now and every POLL_MS
- * while it waits. Another ask (or the same one again) while one waits or shows changes nothing.
+ * A config served `fixAsk`, or the site's `holdsPrompts` changed (UiModule.ask): it waits for its
+ * moment, checked now and every POLL_MS while it waits. Another ask (or the same one again) while one
+ * waits or shows changes nothing. While the site holds prompts nothing is checked (no timer); let go,
+ * the waiting ask is checked POLL_MS later.
  */
 export function startAsk(link: AskLink, sessionOpen: () => boolean): void {
+  const held = link.held?.() === true;
+  if (held) stopTimer();
   const ask = currentAsk(link);
-  if (!ask || seen.has(ask.id) || current || waiting?.ask.id === ask.id) return;
+  if (!ask || seen.has(ask.id) || current) return;
+  if (waiting?.ask.id === ask.id) {
+    if (!held) startTimer();
+    return;
+  }
   waiting = { ask, link, sessionOpen };
-  timer ??= setInterval(guard('sheet', check), POLL_MS);
+  settling = false;
+  if (held) return;
+  startTimer();
   check();
 }
 
@@ -490,8 +561,14 @@ function check(): void {
     waiting = null;
     return stopTimer();
   }
+  // The site holds prompts: nothing looks until it lets go (startAsk).
+  if (w.link.held?.() === true) return stopTimer();
   const root = pintivRoot();
   if (!root || !mayShow(momentOf(root, w.ask, w.sessionOpen))) return;
+  // The site shows something over its screen, or the person types in it: looked at only now.
+  if (siteBusy(document, root.host)) return void (settling = true);
+  // Free again: one more POLL_MS first (not between two screens).
+  if (settling) return void (settling = false);
   waiting = null;
   stopTimer();
   current = new Card(root, w);

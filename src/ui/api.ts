@@ -2,6 +2,7 @@
 // similar feedback and My feedback. Every call is bounded (one try, 15 s), never throws, and reads
 // the answer leniently: anything malformed is dropped. `403 origin_not_allowed` tells the core to go
 // quiet; `403 feature_off` comes back as `featureOff` so the caller falls back quietly.
+import { halted, haltSignal } from './halt.ts';
 import type { CoreContext } from '../shared/types.ts';
 import { ONE_EMOJI } from '../shared/emoji.ts';
 import { guard } from './diagnostics.ts';
@@ -700,12 +701,15 @@ export async function call<T>(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<Result<T>> {
+  // Turned off (isEnabled = false): nothing goes, as with no connection.
+  if (halted()) return { ok: false, featureOff: false, status: 0 };
   const ctrl = new AbortController();
   // A FormData goes as is, without a Content-Type: the browser sets it, with the boundary.
   const form = typeof FormData !== 'undefined' && body instanceof FormData;
   const timer = setTimeout(guard('network', () => ctrl.abort()), form ? timeoutFor(formBytes(body)) : TIMEOUT_MS);
   const onAbort = guard('network', (): void => ctrl.abort());
   signal?.addEventListener('abort', onAbort);
+  haltSignal().addEventListener('abort', onAbort);
   try {
     const headers: Record<string, string> = { ...ctx.headers() };
     if (body !== undefined && !form) headers['Content-Type'] = 'application/json';
@@ -739,6 +743,7 @@ export async function call<T>(
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
+    haltSignal().removeEventListener('abort', onAbort);
   }
 }
 

@@ -14,7 +14,8 @@ import { ICON_CLOSE, ICON_SEND } from './icons.ts';
 import { imageTray, wireDropAndPaste } from './images.ts';
 import { reactedIn, setChip, shownReactions, withReaction } from './reactions.ts';
 import { splitLoader } from './split.ts';
-import { authorLabel, avatar, ICON_SMILE, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT } from './thread-shared.ts';
+import { showPill } from './offline.ts';
+import { authorLabel, avatar, ICON_SMILE, keptReply, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT } from './thread-shared.ts';
 import { setUpvoteBox, upvoteBox } from './upvote.ts';
 
 export const kit = {
@@ -49,6 +50,8 @@ export const kit = {
   THREAD_TEXT,
   setUpvoteBox,
   upvoteBox,
+  keptReply,
+  showPill,
 };
 
 export type Kit = typeof kit;
