@@ -41,6 +41,8 @@ export const SCRIPT_FILES: readonly string[] = [
   'pintiv-drawing.js',
   'pintiv-thread.js',
   'pintiv-images.js',
+  'pintiv-moderation.js',
+  'pintiv-ask-preview.js',
 ];
 const NPM_FILE = '@pintiv/web';
 

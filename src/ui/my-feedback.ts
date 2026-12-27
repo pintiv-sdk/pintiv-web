@@ -1,6 +1,6 @@
 // My feedback's part that loads on open (the mobile SDKs' MyFeedback*): the chooser's option
-// with its new-reply badge, the copy and the list's order. The list itself, its Archived view and
-// its waiting cards are split/my-feedback.ts, a chunk of its own loaded the first time the option
+// with its new-reply badge, the copy and the list's order. The list itself and its waiting cards
+// are split/my-feedback.ts, a chunk of its own loaded the first time the option
 // is clicked (split.ts). Status chips are chip.ts's (CHIP_CSS); a failed request just shows nothing
 // new; at most 100 items; a superseded load is aborted.
 import type { CoreContext } from '../shared/types.ts';
@@ -25,7 +25,6 @@ export const MY_FEEDBACK_TEXT = {
   failed: "Couldn't load your feedback.",
   off: "My feedback isn't available right now.",
   tryAgain: 'Try again',
-  newReply: 'New reply',
   noText: 'Feedback',
 } as const;
 
@@ -102,16 +101,16 @@ export function chooserOption(args: { ctx: CoreContext; onOpen: () => void }): C
     try {
       ctrl?.abort();
       const c = (ctrl = new AbortController());
-      api
-        .myFeedback(ctx, c.signal)
-        .then((r) => {
+      // What was archived with an older version is listed again, so its new replies count too.
+      Promise.all([api.myFeedback(ctx, c.signal), api.archivedFeedback(ctx, c.signal)])
+        .then(([r, a]) => {
           if (c.signal.aborted) return;
           ctrl = null;
           off = !r.ok && r.featureOff;
-          if (r.ok) list = sortNewestFirst(r.value);
-          else {
-            list = null;
-          }
+          if (r.ok) {
+            const seen = new Set(r.value.map((i) => i.id));
+            list = sortNewestFirst([...r.value, ...(a.ok ? a.value.filter((i) => !seen.has(i.id)) : [])]);
+          } else list = null;
           render();
         })
         .catch((err: unknown) => fail('sheet', err));
@@ -189,10 +188,6 @@ export interface OpenArgs {
   initial?: MyFeedbackItem[] | null;
   /** The reports waiting in this browser (none shown without it). */
   waiting?: WaitingSource | null;
-  /** Restore put an archived item back (server-confirmed): its pin is back for this person. */
-  onRestored?: (id: string) => void;
-  /** Focusable elements outside the popover that Tab may reach too (the Archived toast's Undo). */
-  extraFocus?: () => HTMLElement[];
 }
 
 /**
@@ -204,9 +199,7 @@ export const MY_FEEDBACK_CSS = `
 .pv-mf-badge[hidden]{display:none}/*@my-feedback*/
 .pv-mf-head .pv-title{flex:1;margin:0}
 .pv-mf-back .pv-ic{transform:scaleX(-1)}/*@my-feedback*/
-.pv-mf-item{all:unset;box-sizing:border-box;width:100%;display:grid;gap:6px;padding:14px;border-radius:14px;border:1px solid var(--pv-line);cursor:pointer;color:var(--pv-ink)}
+.pv-mf-item{all:unset;box-sizing:border-box;width:100%;display:grid;gap:5px;padding:14px;border-radius:14px;border:1px solid var(--pv-line);cursor:pointer;color:var(--pv-ink)}
 .pv-mf-item:hover{background:var(--pv-soft)}
 .pv-mf-item:focus-visible,.pv-mf .pv-linkbtn:focus-visible,.pv-close-link:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}/*@my-feedback*/
-.pv-mf-fixed .pv-ic{color:#1f8a4c}/*@my-feedback*/
-@media (prefers-color-scheme:dark){.pv-mf-new i{background:var(--pv-ring,#9d8cff)}.pv-mf-fixed .pv-ic{color:#6fd39a}}
 `;

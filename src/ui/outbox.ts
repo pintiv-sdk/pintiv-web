@@ -145,6 +145,11 @@ export interface OutboxItem extends OutboxScope {
    * answer (`{ answer, text? }`) and `blob` the attached screen, sent to the ask's answer route.
    */
   ask?: string;
+  /**
+   * An answer's Idempotency-Key: made when it's kept, the same on every try of it (this page's and
+   * later ones'). Missing on answers kept before: sent without one, as then.
+   */
+  answerKey?: string;
 }
 
 /** Why an item was deleted unsent (`savedReportExpired`'s `reason`). */
@@ -753,7 +758,7 @@ export class Outbox {
       // The images only when it has some: an item kept before images were supported sends as it always did.
       const images = imagesOf(item);
       const r = isAnswer(item.key)
-        ? await this.answerFn(item.apiBase, headers, item.ask ?? '', item.meta, item.blob, this.backoff, stop)
+        ? await this.answerFn(item.apiBase, headers, item.ask ?? '', item.meta, item.blob, this.backoff, stop, item.answerKey)
         : await this.sendFn(item.apiBase, headers, item.meta, item.blob, item.key, this.backoff, stop, ...(images.length ? [images] : []));
       if (r.ok || alreadySent(r)) {
         await this.drop(item.key);

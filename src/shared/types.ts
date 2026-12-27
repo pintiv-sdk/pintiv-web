@@ -165,6 +165,12 @@ export type PintivEvent =
   | 'reporterAskShown'
   | 'reporterAskAnswered'
   | 'reporterAskDismissed'
+  // Not yet's screen preview: it showed, Hide something opened the drawing, Done with boxes on it
+  // (`count`, how many), or no preview could be shown or no covered screen made (none is sent then).
+  | 'reporterAskPreviewShown'
+  | 'reporterAskHideOpened'
+  | 'reporterAskAreaHidden'
+  | 'reporterAskPreviewFailed'
   // New on the web.
   | 'edgeMarkerClicked'
   // A failed send's notice (Retry, Discard), and unsent feedback sent on a later page load.
@@ -189,22 +195,28 @@ export type PintivEvent =
   | 'imageAttached'
   | 'imageRemoved'
   | 'imageLimitReached'
-  | 'screenshotReviewed'
-  | 'screenshotRemoveAsked'
-  | 'screenshotRemoveCancelled'
+  // A reply that failed after its thread closed: its notice showed, its Open or ✕ was pressed.
+  | 'replyNoticeShown'
+  | 'replyNoticeOpened'
+  | 'replyNoticeClosed'
+  // The comment field's Screenshot switched back on (off is `screenshotRemoved`).
+  | 'screenshotAddedBack'
   // The pintiv button turning commenting on and off, and the hover preview's whole thread.
   | 'commentsToggled'
   | 'pinPreviewShown'
   // The emoji picker: opened, and a search settled (its result count only, never the text).
   | 'emojiPickerOpened'
   | 'emojiSearched'
-  // The field's Updates switch: the popover saying where update emails go, and turning them on or off.
-  | 'updatesPopoverShown'
-  | 'updatesToggled'
-  // Archive: your own feedback archived (hidden for you only) from the thread's ⋯, and restored with
-  // the toast's Undo or from My feedback › Archived.
-  | 'feedbackArchived'
-  | 'feedbackRestored'
+  // Update emails, for someone the site gives pintiv an email for: the Sent notice's offer (shown,
+  // Get updates taken, left to go with the notice, turning them on failed), and the thread's bell on
+  // their own feedback (shown, turned on or off, failed).
+  | 'updatesOfferShown'
+  | 'updatesOfferTaken'
+  | 'updatesOfferIgnored'
+  | 'updatesOfferFailed'
+  | 'updatesBellShown'
+  | 'updatesBellToggled'
+  | 'updatesBellFailed'
   | 'pinMoved'
   // Where people get stuck (src/stuck/): a day's counts sent, with its screens' `count`; and a
   // day's counts dropped unsent, with `reason` (`old`, `retries`, `refused` or `lost`).
@@ -216,7 +228,36 @@ export type PintivEvent =
   | 'sandboxSampleOpened'
   | 'sandboxSampleReplyShown'
   // The pintiv button moved by the visitor, once per drop: `side`, `by`.
-  | 'pintivButtonMoved';
+  | 'pintivButtonMoved'
+  // No longer sent since 0.8.1, kept here so code that names them still compiles: the screenshot's
+  // review and its remove question (the Screenshot switch has neither now), the field's Updates
+  // switch and its popover (updates are offered after Send), and Archive (people's own feedback
+  // has none now).
+  | 'screenshotReviewed'
+  | 'screenshotRemoveAsked'
+  | 'screenshotRemoveCancelled'
+  | 'updatesPopoverShown'
+  | 'updatesToggled'
+  | 'feedbackArchived'
+  | 'feedbackRestored'
+  // A phone's thread sheet closed with a swipe down on its handle or header (`sheet`: `thread`).
+  | 'sheetSwipedDown'
+  // Someone else's feedback or reply reported from the thread's ⋯: Report pressed (`on`), the
+  // report sent (`on`, `reason`), its Undo, and a report or Undo that failed (`on`).
+  | 'reportStarted'
+  | 'feedbackReported'
+  | 'reportUndone'
+  | 'reportFailed'
+  // A person hidden from the thread's ⋯: Hide pressed, the hide sent, its Undo, and a hide or Undo that failed.
+  | 'hidePersonStarted'
+  | 'personHidden'
+  | 'personHideUndone'
+  | 'personHideFailed'
+  // My feedback's Hidden people: the row shown and opened (`count`: the people in it), and Show again done or failed.
+  | 'hiddenPeopleShown'
+  | 'hiddenPeopleOpened'
+  | 'personShownAgain'
+  | 'personShowAgainFailed';
 
 /**
  * An event's properties, counts and fixed names only (never text, a page, an ID or user data):
@@ -225,16 +266,21 @@ export type PintivEvent =
  * Where people get stuck: `stuckSignalsSent` {count} (the day's screens), `stuckSignalsDropped` {reason};
  * Commenting: `commentSent` {charsBucket, screenshot, imagesCount, drew, updates}, `reactionAdded` and
  * `reactionRemoved` {emoji, on, from}, `threadOpened` {from}, `imageAttached` {source, count},
- * `screenshotRemoveCancelled` {via}; `commentsToggled` {state, via}, `pinPreviewShown` {comments, loaded};
+ * `commentsToggled` {state, via}, `pinPreviewShown` {comments, loaded};
  * upvotes: `pinUpvoted` and `pinUnupvoted` {from}, `similarUpvoted` (none); the emoji picker:
  * `emojiPickerOpened` {on}, `emojiSearched` {count} (the results shown, never the search text);
- * Updates: `updatesPopoverShown` (none), `updatesToggled` {on, via} (never the email or a name);
- * Archive: `feedbackArchived` and `feedbackRestored` {from} (never the feedback or its ID);
+ * Updates: `updatesOffer*` (none), `updatesBellToggled` {on} (never the email or a name);
  * pin mode's tools: `pinModeToolPicked` {tool}, `pinModeColorChanged` {kind}, `pinModeScrolled` {axis}, and `pinsScopeChanged`
  * and `pinsFiltersApplied` carry `from` (`bar`: the tools at the bottom; `top_right`: a phone's filter);
  * the sandbox samples: `sandboxSamplesShown` and `sandboxSampleReplyShown` (none), `sandboxSampleOpened` {sample};
  * moving your own pin: `pinMoved` {when, by} (never the feedback, its ID or where the pin went).
- * the pintiv button moved: `pintivButtonMoved` {side, by}.
+ * the pintiv button moved: `pintivButtonMoved` {side, by};
+ * a phone's thread sheet swiped down to close it: `sheetSwipedDown` {sheet};
+ * reporting: `reportStarted`, `reportUndone` and `reportFailed` {on}, `feedbackReported` {on, reason};
+ * hiding a person: `hidePersonStarted`, `personHidden`, `personHideUndone`, `personHideFailed` (none);
+ * Hidden people: `hiddenPeopleShown` and `hiddenPeopleOpened` {count}, `personShownAgain` and
+ * `personShowAgainFailed` (none). Never the person, their name, the feedback or its ID.
+ * the release question's screen preview: `reporterAskAreaHidden` {count} (the boxes on it, never where).
  */
 export interface PintivEventProperties {
   /** `pinMoved`: the new pin before Send, or a pin you sent. */
@@ -258,7 +304,7 @@ export interface PintivEventProperties {
   kind?: 'default' | 'custom';
   /** `pinModeScrolled`: the way the page mostly scrolled, across (`x`) or up and down (`y`). */
   axis?: 'x' | 'y';
-  /** reporterAskAnswered: Yes, it's fixed (`fixed`) or Still happening sent (`still_happening`). */
+  /** reporterAskAnswered: Yes, it works (`fixed`) or Not yet sent (`still_happening`). */
   answer?: 'fixed' | 'still_happening';
   /** `commentSent`: the comment's length, as a bucket (charsBucket() in shared/buckets.ts); never the text. */
   charsBucket?: CharsBucket;
@@ -277,7 +323,8 @@ export interface PintivEventProperties {
   emoji?: string;
   /**
    * `reactionAdded`, `reactionRemoved`, `emojiPickerOpened`: on the feedback (the first comment), a
-   * tester's reply, or a team reply. `updatesToggled`: true when update emails are now on, false off.
+   * tester's reply, or a team reply. `updatesBellToggled`: true when update emails are now on, false off.
+   * `reportStarted`, `feedbackReported`, `reportUndone`, `reportFailed`: the feedback, or an app user's reply.
    */
   on?: 'feedback' | 'reply' | 'team_reply' | boolean;
   /**
@@ -285,29 +332,28 @@ export interface PintivEventProperties {
    * picker's grid, its Frequently used row, or its search results (👍 on the feedback too: a reaction).
    * `pinUpvoted`, `pinUnupvoted`: the upvote box (`box`) or the similar-feedback line (`similar`) only;
    * `picker` is no longer sent for them (deprecated there: older versions sent it for 👍 picked on the
-   * feedback, which is now a `reactionAdded`).
-   * `feedbackArchived`: the thread's ⋯ (`menu`). `feedbackRestored`: the toast's Undo (`toast`) or
-   * Restore in My feedback › Archived (`my_feedback`). `pinsScopeChanged`, `pinsFiltersApplied`: pin
-   * mode's tools at the bottom (`bar`), or a phone browser's filter top right (`top_right`).
+   * feedback, which is now a `reactionAdded`). `pinsScopeChanged`, `pinsFiltersApplied`: pin mode's
+   * tools at the bottom (`bar`), or a phone browser's filter top right (`top_right`).
+   * (`menu`, `toast`, `my_feedback`: 0.8.0's Archive events, no longer sent.)
    */
-  from?: 'pin_mode' | 'chip' | 'picker' | 'frequent' | 'search' | 'box' | 'similar' | 'menu' | 'toast' | 'my_feedback' | 'bar' | 'top_right';
+  from?: 'pin_mode' | 'chip' | 'picker' | 'frequent' | 'search' | 'box' | 'similar' | 'bar' | 'top_right' | 'menu' | 'toast' | 'my_feedback';
   /** `savedReportSent`: how long the report waited in this browser, in whole seconds. */
   waitSeconds?: number;
   /**
    * `savedReportExpired`: why a saved report was deleted unsent. `stuckSignalsDropped`: why a day's
    * counts were dropped unsent (`old`: older than 7 days; `retries`: 429 or a 5xx 3 times;
    * `refused`: any other 4xx; `lost`: a timeout or a lost connection, never resent).
+   * `feedbackReported`: the reason picked (`spam`, `abusive`, `private_information`, `something_else`).
    */
-  reason?: 'age' | 'limit' | 'signOut' | 'refused' | 'old' | 'retries' | 'lost';
+  reason?: 'age' | 'limit' | 'signOut' | 'refused' | 'old' | 'retries' | 'lost' | 'spam' | 'abusive' | 'private_information' | 'something_else';
   /** `imageAttached`: how the images came (with `count`). */
   source?: 'picker' | 'paste' | 'drop';
   /**
-   * `screenshotRemoveCancelled`: Keep, or Hide a part instead. `commentsToggled`: the button's disc,
+   * `commentsToggled`: the button's disc,
    * its pill's words (`label` turning on, `done` turning off), the shortcut, the bar's Done or ×, or Esc.
-   * `updatesToggled`: `app` when the site's own identity covers the person's update emails (the
-   * popover's way), else `pintiv` (the switch as before).
+   * (`keep`, `hide_part`, `app`, `pintiv`: 0.8.0's remove question and Updates switch, no longer sent.)
    */
-  via?: 'keep' | 'hide_part' | 'button' | 'label' | 'shortcut' | 'done' | 'esc' | 'app' | 'pintiv';
+  via?: 'button' | 'label' | 'shortcut' | 'done' | 'esc' | 'keep' | 'hide_part' | 'app' | 'pintiv';
   /** `commentsToggled`: commenting turned on or off. */
   state?: 'on' | 'off';
   /** `pinPreviewShown`: the comment and the replies the card showed. */
@@ -320,6 +366,8 @@ export interface PintivEventProperties {
   by?: 'drag' | 'keyboard';
   /** `sandboxSampleOpened`: which sandbox sample's thread opened (1, 2 or 3, as numbered on the page; a count, as the API takes it). */
   sample?: number;
+  /** `sheetSwipedDown`: the sheet swiped closed, a pin's thread. */
+  sheet?: 'thread';
 }
 
 /** A comment's length in characters, as a bucket (`commentSent`). */

@@ -584,23 +584,33 @@ export function keyboardDock(o: {
   };
 }
 
-/** The dock's look: edge to edge, no sheet, the switches above the field. */
+/**
+ * The dock's look: a sheet edge to edge, its top corners rounded, with a grab handle; the field, then
+ * a row of the switches as text links and Send at its end. A sheet's handle and header take touches
+ * for its swipe down (swipe.ts).
+ */
 export const DOCK_CSS = `
-.pv-composer.pv-dock{position:fixed;left:0;right:0;top:100%;bottom:auto;width:auto;max-width:none;border-radius:0;border-top:1px solid var(--pv-line);display:flex;flex-direction:column;gap:8px;padding:11px 13px 10px;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;transform:translateY(-100%);animation:none;
+.pv-composer.pv-dock{position:fixed;left:0;right:0;top:100%;bottom:auto;width:auto;max-width:none;border-radius:24px 24px 0 0;display:flex;flex-direction:column;gap:12px;padding:10px 18px 30px;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;transform:translateY(-100%);animation:none;
  box-shadow:0 40px 0 var(--pv-surface),0 80px 0 var(--pv-surface),0 120px 0 var(--pv-surface),0 160px 0 var(--pv-surface),0 200px 0 var(--pv-surface),0 240px 0 var(--pv-surface),0 280px 0 var(--pv-surface),0 320px 0 var(--pv-surface),0 360px 0 var(--pv-surface),0 400px 0 var(--pv-surface)}
-.pv-dock[data-kb=closed]{padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+.pv-dock[data-kb=closed]{padding-bottom:calc(30px + env(safe-area-inset-bottom,0px))}
 .pv-dock>*{flex:none}
-.pv-dock .pv-ftray{order:-2;padding:0}
-.pv-dock .pv-fsw{order:-1;padding:0;gap:6px}
-.pv-dock .pv-chip2{height:28px;padding:0 9px;border-radius:9px;background:var(--pv-field)}
-.pv-dock .pv-chip2[data-on=true]{background:var(--pv-tile)}
-.pv-dock .pv-frow{align-items:flex-end;min-height:42px;padding:5px 5px 5px 14px;border-radius:20px;background:var(--pv-field)}
+.pv-dock>.pv-grab{order:-2;margin:0 auto}
+.pv-dock .pv-ftray{order:-1;padding:0}
+.pv-dock :is(.pv-ftray,.pv-fsim):not(:has(>:not([hidden]))){display:none}
+.pv-ftools{display:flex;align-items:center;gap:16px;min-height:38px}
+.pv-dock .pv-fsw{padding:0;gap:16px}
+.pv-dock .pv-chip2{height:auto;min-height:38px;padding:0;background:none;font-weight:600;color:var(--pv-link)}
+.pv-dock .pv-chip2 .pv-ic{display:none}
+.pv-dock .pv-chip2:disabled{color:var(--pv-muted);cursor:default}
+.pv-dock .pv-fsend{width:auto;height:auto;min-height:38px;margin-left:auto;padding:0 16px;border-radius:10px;font-size:15px;font-weight:600}
+.pv-dock .pv-frow{align-items:flex-end;min-height:48px;padding:8px 8px 8px 14px;border-radius:12px;background:var(--pv-field)}
 .pv-dock .pv-err{margin:0}
 .pv-dock .pv-fpowered{border-top:0;padding:0}
 .pv-dock .pv-fsim .pv-sim{padding:0 4px}
 .pv-th.pv-sheet.pv-thdock{top:100%;bottom:auto;transform:translateY(-100%);animation:none;padding-bottom:0;
- box-shadow:0 -6px 24px rgba(4,8,56,.12),0 40px 0 var(--pv-surface),0 80px 0 var(--pv-surface),0 120px 0 var(--pv-surface),0 160px 0 var(--pv-surface),0 200px 0 var(--pv-surface),0 240px 0 var(--pv-surface),0 280px 0 var(--pv-surface),0 320px 0 var(--pv-surface),0 360px 0 var(--pv-surface),0 400px 0 var(--pv-surface)}
+ box-shadow:0 40px 0 var(--pv-surface),0 80px 0 var(--pv-surface),0 120px 0 var(--pv-surface),0 160px 0 var(--pv-surface),0 200px 0 var(--pv-surface),0 240px 0 var(--pv-surface),0 280px 0 var(--pv-surface),0 320px 0 var(--pv-surface),0 360px 0 var(--pv-surface),0 400px 0 var(--pv-surface)}
 .pv-thdock[data-kb=closed]{padding-bottom:env(safe-area-inset-bottom,0px)}
-.pv-layer{--pv-field:#f6f7fb}
-@media (prefers-color-scheme:dark){.pv-layer{--pv-field:#26243a}}
+.pv-sheet>.pv-grab,.pv-sheet>.pv-th-top{touch-action:none}
+.pv-layer{--pv-field:#f5f6fb}
+@media (prefers-color-scheme:dark){.pv-layer{--pv-field:#26243a}.pv-layer .pv-grab{background:var(--pv-line)}}
 `;

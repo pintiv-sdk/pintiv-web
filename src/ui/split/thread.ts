@@ -1,6 +1,7 @@
 // A pin's thread: a small card beside the pin (a bottom sheet on phones). "Feedback", the status
-// chip, ⋯ (your own feedback: Archive, Edit and Delete, or Archive and Delete once the team acted on it; no Archive with My feedback off) and ✕; the comment with its upvote box at the right and
-// its reactions; the replies (⋯ on your own), each with its reactions; a Reply field with 📎 for
+// chip, ⋯ (your own feedback: Edit and Delete, or Delete once the team acted on it; someone else's:
+// Report and Hide, moderation-split.ts) and ✕; the comment with its upvote box at the right and
+// its reactions; the replies (⋯ on your own, and on another app user's), each with its reactions; a Reply field with 📎 for
 // images. Each message's text, images and reactions start under its author's name (the 24 px avatar
 // and the 8 px gap); a reaction shows as a chip once someone gave it (any emoji), and ☺ (after the
 // chips, or on a hovered message) opens the emoji picker. Never anyone else's screenshot or images:
@@ -19,6 +20,8 @@ import type { PickerHandle, PickFrom } from '../emoji/load.ts';
 import type { ImageTray } from '../images.ts';
 import type { Kit } from '../thread-split.ts';
 import type { ThreadHandle, ThreadOptions } from '../thread-shared.ts';
+// Imports nothing itself: only this chunk uses it.
+import { sheetSwipe } from '../swipe.ts';
 
 export type { ThreadCtx, ThreadHandle, ThreadOptions, ThreadPreview, ThreadState } from '../thread-shared.ts';
 
@@ -54,11 +57,17 @@ let THREAD_TEXT: Kit['THREAD_TEXT'];
 let setUpvoteBox: Kit['setUpvoteBox'];
 let upvoteBox: Kit['upvoteBox'];
 let keptReply: Kit['keptReply'];
+let replyEpoch: Kit['replyEpoch'];
+let idempotencyKey: Kit['idempotencyKey'];
 let showPill: Kit['showPill'];
+let doneNotice: Kit['doneNotice'];
+let newBell: Kit['newBell'];
+let bellSet: Kit['bellSet'];
+let moderate: Kit['moderate'];
 
 /** Wires the UI's helpers in (split.ts calls it once the chunk has loaded, before anything else). */
 export function use(k: Kit): void {
-  ({ api, emojiKey, statusChip, guard, settle, h, icon, trapFocus, openEmojiPicker, CHIP_ICONS, growField, isSendKey, ICON_CLOSE, ICON_SEND, imageTray, wireDropAndPaste, reactedIn, setChip, shownReactions, withReaction, authorLabel, avatar, ICON_SMILE, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT, setUpvoteBox, upvoteBox, keptReply, showPill } = k);
+  ({ api, emojiKey, statusChip, guard, settle, h, icon, trapFocus, openEmojiPicker, CHIP_ICONS, growField, isSendKey, ICON_CLOSE, ICON_SEND, imageTray, wireDropAndPaste, reactedIn, setChip, shownReactions, withReaction, authorLabel, avatar, ICON_SMILE, MAX_COMMENT, MAX_REPLIES, MAX_REPLY, relativeAge, teamLabel, THREAD_TEXT, setUpvoteBox, upvoteBox, keptReply, replyEpoch, idempotencyKey, showPill, doneNotice, newBell, moderate, bellSet } = k);
 }
 
 /**
@@ -88,10 +97,10 @@ export const CSS = `/*@thread*/
 .pv-th-btn[disabled]{opacity:.5;cursor:default}
 .pv-th-primary{background:var(--pv-blue);border-color:transparent;color:var(--pv-on,#fff)}
 .pv-th-del{background:#c4231c;border-color:transparent;color:#fff}/*@thread*/
-.pv-th-foot{flex:none;padding:6px 10px 10px}
+.pv-th-foot{flex:none;padding:10px 14px}
 .pv-th-foot[hidden]{display:none}/*@thread*/
-.pv-th-field{display:flex;align-items:flex-end;gap:6px;background:var(--pv-th-bg);border-radius:18px;padding:6px 6px 6px 14px}
-.pv-th-text{all:unset;box-sizing:border-box;flex:1;min-width:0;height:22px;margin:3px 0;padding:0;overflow:hidden;font-size:14px;line-height:22px;color:var(--pv-ink);white-space:pre-wrap;word-break:break-word;caret-color:currentColor}
+.pv-th-field{display:flex;align-items:flex-end;gap:6px;background:var(--pv-th-bg);border-radius:12px;padding:9px 12px}
+.pv-th-text{all:unset;box-sizing:border-box;flex:1;min-width:0;height:22px;margin:3px 0;padding:0;overflow:hidden;font-size:15px;line-height:22px;color:var(--pv-ink);white-space:pre-wrap;word-break:break-word;caret-color:currentColor}
 .pv-th-text::placeholder{color:#9a9fb5}
 .pv-th-clip{width:28px;height:28px;border-radius:14px}
 .pv-th-send{width:28px;height:28px}
@@ -100,16 +109,34 @@ export const CSS = `/*@thread*/
 .pv-th-note{font-size:12px;color:var(--pv-muted);padding:4px 4px 0}
 .pv-th-note:empty,.pv-th-err:empty{display:none}
 .pv-th-retry,.pv-th-again{all:unset;cursor:pointer;font-size:13px;font-weight:600}
-.pv-th-retry{color:#c4231c;margin-top:8px;min-height:24px}
+.pv-th-retry{display:block;margin-top:6px}
 .pv-th-fail{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px 0;color:var(--pv-muted);font-size:13px}
 .pv-th-again{color:var(--pv-link)}`;
 
 /** Trimmed and cut to `max` code points (a reply's 2,000 by default). */
 export const cleanReply = (text: string, max: number = MAX_REPLY): string => Array.from(text.trim()).slice(0, max).join('');
 
+/** Each image a reply was sent with, by the file itself (never its size or name): its number in sendSig. */
+const imageIds = new WeakMap<Blob, number>();
+let lastImageId = 0;
+/**
+ * What a reply's Idempotency-Key is made for: the text and the very images, in order. A key is
+ * reused only for exactly the same reply (another one under it would be refused, 409).
+ */
+export function sendSig(reply: string, images: readonly Blob[]): string {
+  return JSON.stringify([
+    reply,
+    images.map((b) => {
+      let n = imageIds.get(b);
+      if (n === undefined) imageIds.set(b, (n = ++lastImageId));
+      return n;
+    }),
+  ]);
+}
+
 type Load = 'loading' | 'loaded' | 'failed';
 type Mode = { id: string; kind: 'edit' | 'confirm' } | null;
-type MenuKind = 'edit' | 'confirm' | 'archive';
+type MenuKind = 'edit' | 'confirm';
 /** What a reaction is on, as analytics name it. */
 type ReactOn = 'feedback' | 'reply' | 'team_reply';
 /** A message's reaction parts, kept across renders (so an open picker keeps its ☺). */
@@ -133,9 +160,8 @@ interface Msg {
 }
 
 const ICON_MORE: Icon = [16, 16, '0 0 24 24', ['circle', { cx: 5, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 12, cy: 12, r: 2, fill: 'currentColor' }], ['circle', { cx: 19, cy: 12, r: 2, fill: 'currentColor' }]];
-// The menu's icons, as drawn (16 px, 1.2 px strokes): Archive and Edit in ink, Delete in red.
+// The menu's icons, as drawn (16 px, 1.2 px strokes): Edit in ink, Delete in red.
 const menuIcon = (d: string): Icon => [16, 16, '0 0 24 24', ['path', { d, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }]];
-export const ICON_ARCHIVE = menuIcon('M4.5 4h15A1.5 1.5 0 0 1 21 5.5v2A1.5 1.5 0 0 1 19.5 9h-15A1.5 1.5 0 0 1 3 7.5v-2A1.5 1.5 0 0 1 4.5 4ZM5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4');
 export const ICON_EDIT = menuIcon('M15.5 5.5l3 3M4 20l1-4L16.2 4.8a2.1 2.1 0 0 1 3 3L8 19l-4 1Z');
 export const ICON_TRASH = menuIcon('M3.5 6h17M8.5 6V4.5A1.5 1.5 0 0 1 10 3h4a1.5 1.5 0 0 1 1.5 1.5V6M5.5 6l1 13.5A2 2 0 0 0 8.5 21.5h7a2 2 0 0 0 2-2L18.5 6M10 11v6M14 11v6');
 
@@ -170,7 +196,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       return null;
     }
   };
-  const noId = { ok: false as const, status: 0, featureOff: false };
+  const noId: Result<never> = { ok: false, status: 0, featureOff: false };
   /** `fn` with the feedback's ID for requests: at once for a pin on the server, else once its ID is in (`fail` without one). */
   const withId = <T,>(fn: (fid: string) => Promise<T>, fail: T): Promise<T> =>
     o.serverId ? apiId().then((fid) => (fid === null ? fail : fn(fid))) : fn(feedbackId);
@@ -194,6 +220,23 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   let pickerTok: object | null = null;
   let sending = false;
   let replyFailed = false;
+  // A reply not sent yet (the thread closed with it, or its send failed) is back in the box, for the
+  // same person only, with the key it was sent with.
+  const kept = o.canReply !== false ? keptReply(feedbackId, ctx.headers()) : null;
+  /** The reply's Idempotency-Key, and what it's for (sendSig): the same on each Send of the same reply. */
+  // `sent`: a request went with it (a kept key had: it was sent by this person, who it's kept for).
+  let sendKey: { key: string; sig: string; sent: boolean } | null = kept?.key && kept.sig ? { key: kept.key, sig: kept.sig, sent: true } : null;
+  /**
+   * Whose the box's text is (replyEpoch): the person it opened for, or who typed in it last. Someone
+   * else signed in since: it's never kept for them, and its key isn't theirs.
+   */
+  let writer = replyEpoch(ctx.headers());
+  /** Whether the box is still the writer's: else what it holds is nobody's to keep, and its key goes. */
+  const ownBox = (): boolean => {
+    const same = replyEpoch(ctx.headers()) === writer;
+    if (!same) sendKey = null;
+    return same;
+  };
   let closed = false;
   let loadCtrl: AbortController | null = null;
   // Edit and delete: one message at a time, one request at a time.
@@ -236,23 +279,43 @@ export function openThread(o: ThreadOptions): ThreadHandle {
 
   // The parts that don't change.
   const chipSlot = h('span', { class: 'pv-th-chipslot' });
-  const headMore = h('button', { type: 'button', class: 'pv-th-more', 'aria-label': THREAD_TEXT.more, 'aria-haspopup': 'menu', 'aria-expanded': 'false', hidden: true }, icon(ICON_MORE));
+  const headMore = h('button', { type: 'button', class: 'pv-th-more', 'aria-label': THREAD_TEXT.more, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon(ICON_MORE));
   const closeBtn = h('button', { type: 'button', class: 'pv-th-x', 'aria-label': THREAD_TEXT.close }, icon(ICON_CLOSE));
-  const top = h('div', { class: 'pv-th-top' }, h('p', { class: 'pv-th-title' }, THREAD_TEXT.title), chipSlot, h('span', { class: 'pv-th-mw pv-th-hmw' }, headMore), closeBtn);
+  // Your own feedback, for someone the site gives pintiv an email for: the bell turns update emails on or off.
+  const bell = o.updatesBell ? newBell('pv-th-more pv-th-bell') : null;
+  let bellBusy = false;
+  const top = h('div', { class: 'pv-th-top' }, h('p', { class: 'pv-th-title' }, THREAD_TEXT.title), chipSlot, h('span', { class: 'pv-th-mw pv-th-hmw' }, bell, headMore), closeBtn);
+  bell?.addEventListener('click', guard('thread', () => {
+    if (!thread || bellBusy) return;
+    const want = thread.updates !== true;
+    bellBusy = true;
+    void withId((fid) => bellSet(ctx, fid, want, noteEl), false)
+      .then((ok) => {
+        bellBusy = false;
+        if (ok && thread) thread.updates = want;
+        if (!closed) renderMsgs();
+      })
+      .catch(() => void (bellBusy = false));
+  }));
   const menu = h('div', { class: 'pv-th-menu', role: 'menu' });
   const first = h('div', { class: 'pv-th-first' });
-  // The feedback's upvote, its own box at the right of the comment (kept across renders).
-  const upBox = upvoteBox({ count: upvotes, upvoted, interactive: true });
-  upBox.classList.add('pv-th-up');
-  on(upBox, 'click', () => toggleUpvote());
+  // The feedback's upvote, its own box at the right of the comment (kept across renders): a button,
+  // or on your own feedback the same look as text that does nothing (made again when the thread's
+  // load says whose it is: upBoxFor).
+  const upBoxFor = (mine: boolean): HTMLElement => {
+    const b = upvoteBox({ count: upvotes, upvoted, interactive: true, mine });
+    b.classList.add('pv-th-up');
+    if (!mine) on(b, 'click', () => toggleUpvote());
+    return b;
+  };
+  let upBox = upBoxFor(thread ? thread.author === 'you' : pv?.mine === true);
   // A reaction the server refused for the comment's 20-emoji limit, said politely.
   const reactNote = h('p', { class: 'pv-th-rnote', role: 'status', 'aria-live': 'polite' });
   const statusSlot = h('div', { class: 'pv-th-state' });
   const list = h('ul', { class: 'pv-th-replies', 'aria-label': THREAD_TEXT.replies });
   const scroll = h('div', { class: 'pv-th-scroll' }, first, statusSlot, list, reactNote);
   const text = h('textarea', { class: 'pv-th-text', rows: 1, placeholder: THREAD_TEXT.reply, 'aria-label': THREAD_TEXT.reply });
-  // A reply that couldn't go when the sign-in ran out is back in the box (for the same person only).
-  text.value = keptReply(feedbackId, ctx.headers()) ?? '';
+  text.value = kept?.text ?? '';
   const attach = h('button', { type: 'button', class: 'pv-th-clip', 'aria-label': THREAD_TEXT.attach }, icon(CHIP_ICONS.images));
   const send = h('button', { type: 'button', class: 'pv-send pv-th-send', 'aria-label': THREAD_TEXT.sendReply, disabled: true }, icon(ICON_SEND));
   const field = h('div', { class: 'pv-th-field' }, text, attach, send);
@@ -260,6 +323,7 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   const errBox = h('div', { class: 'pv-th-err', role: 'alert' });
   let tray: ImageTray | null = null;
   const foot = h('div', { class: 'pv-th-foot', hidden: true });
+  const grab = phone ? h('div', { class: 'pv-grab', 'aria-hidden': 'true' }) : null;
   const box = h(
     'div',
     {
@@ -270,12 +334,13 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       'aria-label': THREAD_TEXT.label,
       'data-pintiv': 'thread',
     },
-    phone && h('div', { class: 'pv-grab', 'aria-hidden': 'true' }),
+    grab,
     top,
     scroll,
     foot,
   );
-  const scrim = phone ? h('div', { class: 'pv-scrim pv-dim', 'data-pintiv': 'thread-scrim' }) : null;
+  // On a phone the page stays undimmed above the sheet (a tap there still closes it).
+  const scrim = phone ? h('div', { class: 'pv-scrim', 'data-pintiv': 'thread-scrim' }) : null;
   if (o.canReply !== false) {
     try {
       tray = imageTray({
@@ -340,11 +405,6 @@ export function openThread(o: ThreadOptions): ThreadHandle {
   };
   /** Whether `id` can be deleted: your own feedback always (the server lets you, after the team acted too), a reply only while it can be edited. */
   const canDelete = (id: string): boolean => (id === feedbackId ? load === 'loaded' : canManage(id));
-  /**
-   * Archive: your own feedback, once its thread is in (no cut-off: the team keeps it as it is), and
-   * only while My feedback is on for you (its Archived list is the only way to get it back).
-   */
-  const canArchive = (): boolean => o.canArchive !== false && load === 'loaded' && thread?.author === 'you';
   const msgOf = (id: string): Msg | null => {
     if (!thread) return null;
     if (id === feedbackId) return { id, author: thread.author, as: 'comment', text: thread.comment, createdAt: thread.createdAt, editedAt: thread.editedAt, images: thread.images, byline: thread.byline };
@@ -363,31 +423,62 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     }
   };
 
-  // ⋯: your own comment's (in the header) is Archive, Edit and Delete (no Archive with My feedback
-  // off); your own replies' (on the row) Edit and Delete. Once the team acted on your feedback its ⋯
-  // has no Edit: the server refuses it (the thread's `editable` says so; from an older server, a
-  // team reply after it or a 409 does).
-  // Archive needs no question (Undo is on its toast); Delete, for good, asks first.
+  // ⋯: your own comment's (in the header) and your own replies' (on the row) are Edit and Delete.
+  // Once the team acted on your feedback its ⋯ has no Edit: the server refuses it (the thread's
+  // `editable` says so; from an older server, a team reply after it or a 409 does). Delete, for
+  // good, asks first. Someone else's (the feedback, or another app user's reply) is Report and Hide:
+  // their chunk fills the menu (moderation-split.ts); once it's gone for this person, `gone` takes it
+  // off the screen, and Undo (`back`) loads it again.
   const openMenu = (id: string, btn: HTMLElement): void => {
     closePicker(false);
     closeMenu(false);
     const item = (label: string, kind: MenuKind, ic: Icon): HTMLButtonElement => {
       const b = h('button', { type: 'button', class: kind === 'confirm' ? 'pv-th-mi pv-th-red' : 'pv-th-mi', role: 'menuitem', 'data-kind': kind }, icon(ic), label);
-      onEl(b, 'click', () => (kind === 'archive' ? settle('thread', archive()) : startMode(id, kind)));
+      onEl(b, 'click', () => startMode(id, kind));
       return b;
     };
     if (load !== 'loaded') return whenLoaded(() => openMenu(id, btn));
-    const items = [
-      id === feedbackId && canArchive() ? item(THREAD_TEXT.archive, 'archive', ICON_ARCHIVE) : null,
-      canEdit(id) ? item(THREAD_TEXT.edit, 'edit', ICON_EDIT) : null,
-      item(THREAD_TEXT.del, 'confirm', ICON_TRASH),
-    ].filter((b): b is HTMLButtonElement => b !== null);
+    const m = msgOf(id);
+    const other = m?.author !== 'you';
+    const items = other
+      ? []
+      : [canEdit(id) ? item(THREAD_TEXT.edit, 'edit', ICON_EDIT) : null, item(THREAD_TEXT.del, 'confirm', ICON_TRASH)].filter((b): b is HTMLButtonElement => b !== null);
     menu.replaceChildren(...items);
     menu.dataset.for = id;
     btn.setAttribute('aria-expanded', 'true');
     btn.parentElement?.append(menu);
     menuBtn = btn;
-    items[0]?.focus({ preventScroll: true });
+    if (!other) return items[0]?.focus({ preventScroll: true });
+    moderate({
+      ctx,
+      menu,
+      btn,
+      box,
+      layer: o.layer,
+      phone,
+      fid: apiId,
+      rid: id === feedbackId ? null : id,
+      name: m?.byline?.kind === 'identified' ? m.byline.name : null,
+      close: closeMenu,
+      place: placeNow,
+      gone: (how) => {
+        call(o.onMutated);
+        if (how === 1) return call(() => (o.onDeleted ? o.onDeleted(feedbackId) : o.onClose()));
+        call(o.onPins);
+        // A person's replies: the thread again; refused (they wrote the feedback too), it's gone whole.
+        if (how) return void startLoad().then((ok) => ok || closed || o.onClose());
+        if (thread) thread.replies = thread.replies.filter((r) => r.id !== id);
+        replyCount = thread ? thread.replies.length : replyCount;
+        emitChange();
+        renderMsgs();
+        focusBest();
+      },
+      back: () => {
+        call(o.onMutated);
+        call(o.onPins);
+        void startLoad();
+      },
+    });
   };
   function closeMenu(focusBack: boolean): void {
     if (!menuBtn) return;
@@ -618,7 +709,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       age && h('span', { class: 'pv-th-age' }, age),
     );
     // The comment's own ⋯ is the header's.
-    if (own && m.as === 'reply' && (canEdit(m.id) || canDelete(m.id))) who.append(moreBtn(m.id));
+    // Another app user's reply has one too (Report and Hide); the team's never.
+    if (m.as === 'reply' && (own ? canEdit(m.id) || canDelete(m.id) : m.author === 'tester')) who.append(moreBtn(m.id));
     // Everything under the name (the avatar's 24 px and the 8 px gap).
     const body = h('div', { class: 'pv-th-bd' });
     const el = h(m.as === 'comment' ? 'div' : 'li', { class: m.as === 'comment' ? 'pv-th-msg' : 'pv-th-msg pv-th-reply', 'data-id': m.id }, who, body);
@@ -667,8 +759,12 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     );
     list.replaceChildren(...(thread?.replies ?? []).map((r) => msgEl({ ...r, as: 'reply' })));
     list.hidden = list.childElementCount === 0;
-    // Your own feedback's ⋯ shows from the start (no jump when the thread comes in).
-    headMore.hidden = !(author() === 'you' && (load !== 'loaded' || canDelete(feedbackId)));
+    if (bell) {
+      const show = author() === 'you' && typeof thread?.updates === 'boolean';
+      if (show && bell.hidden) emit('updatesBellShown');
+      bell.hidden = !show;
+      bell.setAttribute('aria-pressed', String(thread?.updates === true));
+    }
     chipSlot.replaceChildren();
     const chip = statusChip(ctx.config?.statuses, thread ? thread.statusId : pv?.statusId);
     if (chip) chipSlot.append(chip);
@@ -701,6 +797,15 @@ export function openThread(o: ThreadOptions): ThreadHandle {
       if (hadFocus) (shown.length > 0 ? p.add : p.lineAdd).focus({ preventScroll: true });
       // A kept chip or ☺ that had focus was taken out and put back: the browser drops its focus.
       else if (focused instanceof HTMLElement && p.row.contains(focused) && !p.row.hidden && active() !== focused) focused.focus({ preventScroll: true });
+    }
+    // Whose the feedback is came with the thread: the box changes to match (a focused button gives its focus to the box).
+    const mine = author() === 'you';
+    if (mine !== upBox.hasAttribute('data-mine')) {
+      const was = upBox;
+      const had = active() === was;
+      upBox = upBoxFor(mine);
+      was.replaceWith(upBox);
+      if (had) focusBest();
     }
     setUpvoteBox(upBox, upvotes, upvoted);
     if (upBusy) upBox.setAttribute('aria-busy', 'true');
@@ -933,7 +1038,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
    * count at once, then the server's; rolled back when it refuses. One at a time.
    */
   function toggleUpvote(): void {
-    if (upBusy || closed) return;
+    // Never on your own feedback (a press before the load said whose it is does nothing either).
+    if (upBusy || closed || author() === 'you') return;
     if (load !== 'loaded') return whenLoaded(toggleUpvote);
     const before = { upvotes, upvoted };
     const want = !upvoted;
@@ -994,38 +1100,75 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     let ok: boolean;
     let refused = false;
     let signedOut = false;
+    // Gone already (a 409 for its key): the thread is loaded again to show it.
+    let reload = false;
+    // One key for every Send of this very reply (its text and images); another reply, another key.
+    // Sent by someone else signed in since it was written: theirs from now on, under a key of their own.
+    if (!ownBox()) writer = replyEpoch(ctx.headers());
+    const sig = sendSig(reply, blobs);
+    if (sendKey?.sig !== sig) sendKey = { key: idempotencyKey(), sig, sent: false };
+    const { key, sent } = sendKey;
+    sendKey.sent = true;
+    const epoch = replyEpoch(ctx.headers());
     changes++;
+    // The server's ID (a pin sent from this page has a local one until then): the notice opens by it.
+    let sid: string | null = null;
     try {
       const fid = o.serverId ? await apiId() : feedbackId;
-      const r = fid === null ? noId : await api.reply(ctx, fid, reply, blobs.length ? blobs : undefined);
-      ok = r.ok;
+      sid = fid;
+      const r = fid === null ? noId : await api.reply(ctx, fid, reply, blobs.length ? blobs : undefined, key);
+      // A retry the server already has: its reply back (201), or 409 idempotency_key_reused for a key
+      // this same person already sent with this same reply (its reply was made, then deleted). Any
+      // other 409 for the key isn't theirs: not sent, and the next Send goes under a new key.
+      const reused = !r.ok && r.status === 409 && r.code === 'idempotency_key_reused';
+      ok = r.ok || (reused && sent && replyEpoch(ctx.headers()) === epoch);
+      if (reused && !ok && sendKey?.key === key) sendKey = null;
       signedOut = !r.ok && r.status === 401;
       if (r.ok && thread) {
         const { imagesRefused, ...row } = r.value;
         refused = imagesRefused === true;
-        // Sent by this visitor: shown as "You", whatever the answer's author says.
-        thread.replies.push({ ...row, author: 'you' });
+        // Sent by this visitor: shown as "You", whatever the answer's author says; once, should a load have shown it already.
+        const fresh = !thread.replies.some((x) => x.id === row.id);
+        if (fresh) thread.replies.push({ ...row, author: 'you' });
         if (thread.replies.length > MAX_REPLIES) thread.replies.splice(0, thread.replies.length - MAX_REPLIES);
-        replyCount = Math.max(replyCount + 1, thread.replies.length);
-      }
+        replyCount = Math.max(replyCount + (fresh ? 1 : 0), thread.replies.length);
+      } else reload = ok;
     } catch {
       ok = false;
     }
     sending = false;
     changes++;
-    if (signedOut) {
-      // The sign-in ran out: the reply is kept for this thread (also once it's closed), and they're told.
-      keptReply(feedbackId, ctx.headers(), reply);
-      showPill('replyKept');
+    if (ok && sendKey?.key === key) sendKey = null;
+    // Another person, or reset() or feedback turned off since it went: nothing kept, nothing said.
+    const same = replyEpoch(ctx.headers()) === epoch;
+    if (same && !ok && (signedOut || closed)) {
+      // Not sent: kept for this thread (with its key, when it had no images), unless the box kept newer text as it closed.
+      const had = keptReply(feedbackId, ctx.headers());
+      const k = blobs.length || sendKey?.key !== key ? undefined : key;
+      if (!closed || !had) keptReply(feedbackId, ctx.headers(), reply, k, k && sig);
+      // Kept under the server's ID too, for a thread opened by it (the notice's Open, My feedback).
+      const mine = sid && sid !== feedbackId ? keptReply(feedbackId, ctx.headers()) : null;
+      if (sid && mine) keptReply(sid, ctx.headers(), mine.text, mine.key, mine.sig);
+      // The sign-in ran out (an open thread says so too), or it failed after the thread closed: they're
+      // told, and that it's kept only when it is. A person known only by their token (not a JWT) is
+      // someone else with the next token: never promised it for their next sign-in.
+      const told = signedOut && /^\d+ token /.test(epoch) ? 'replyNotSent' : signedOut ? 'replyKept' : 'replyFailed';
+      // Failed after it closed, and kept: the notice with Open (this thread) and ✕, until pressed.
+      showPill(keptReply(feedbackId, ctx.headers()) ? told : 'replyNotSent', 0, undefined, { id: feedbackId, serverId: sid, emit: (e) => emit(e) });
     }
     if (ok) {
-      // Sent: any copy kept from an earlier try is done with.
-      keptReply(feedbackId, ctx.headers(), null);
+      // Sent: a copy kept of it (the box as it closed) is done with; newer text typed since stays.
+      if (keptReply(feedbackId, ctx.headers())?.text.trim() === reply) keptReply(feedbackId, ctx.headers(), null);
+      if (sid && sid !== feedbackId && keptReply(sid, ctx.headers())?.text.trim() === reply) keptReply(sid, ctx.headers(), null);
+      // Its notice, if it still shows ("Your reply wasn't sent…"), is no longer true.
+      doneNotice(feedbackId);
+      if (sid) doneNotice(sid);
       emit('pinReplySent');
       emitChange();
       call(o.onMutated);
     }
     if (closed) return;
+    if (reload) refresh();
     if (ok) {
       text.value = '';
       growField(text);
@@ -1193,41 +1336,6 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     msgNode(id)?.querySelector<HTMLElement>('.pv-th-cancel')?.focus({ preventScroll: true });
   }
 
-  /**
-   * Archive (⋯ › Archive): one request, no question. Done: the thread closes and the lead takes the
-   * pin off the page with Undo on a toast. A failure stays in the thread, under the comment.
-   */
-  async function archive(): Promise<void> {
-    closeMenu(false);
-    if (busy || closed || !canArchive()) return;
-    busy = true;
-    opError = null;
-    headMore.setAttribute('aria-busy', 'true');
-    let r: { ok: true } | { ok: false; status: number; code?: string };
-    let fid: string | null = null;
-    try {
-      fid = o.serverId ? await apiId() : feedbackId;
-      r = fid === null ? noId : await api.archive(ctx, fid, true, 'menu');
-    } catch {
-      r = { ok: false, status: 0 };
-    }
-    busy = false;
-    headMore.removeAttribute('aria-busy');
-    if (r.ok) {
-      mode = null;
-      emit('feedbackArchived', { from: 'menu' });
-      call(o.onMutated);
-      if (o.onArchived) call(() => o.onArchived?.(fid ?? feedbackId));
-      else if (!closed) call(o.onClose);
-      return;
-    }
-    opError = { id: feedbackId, text: THREAD_TEXT.archiveFailed };
-    if (closed) return;
-    renderMsgs();
-    placeNow();
-    if (!headMore.hidden && headMore.isConnected) headMore.focus({ preventScroll: true });
-  }
-
   function focusBest(): void {
     if (closed) return;
     if (!foot.hidden && box.contains(text)) text.focus({ preventScroll: true });
@@ -1236,6 +1344,13 @@ export function openThread(o: ThreadOptions): ThreadHandle {
 
   // Wiring.
   on(closeBtn, 'click', () => o.onClose());
+  // On a phone a swipe down on the handle or the header closes the sheet, as × does.
+  if (phone)
+    sheetSwipe(box, [grab, top], guard('thread', () => {
+      if (closed) return;
+      emit('sheetSwipedDown', { sheet: 'thread' });
+      o.onClose();
+    }), (fn) => guard('thread', fn));
   on(headMore, 'click', () => (menuBtn === headMore ? closeMenu(true) : openMenu(feedbackId, headMore)));
   on(attach, 'click', () => tray?.openPicker());
   on(send, 'click', () => settle('thread', submit()));
@@ -1243,6 +1358,8 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     // The field grows with the text (up to 4 lines); at most MAX_REPLY code points.
     if (text.value.length > MAX_REPLY && Array.from(text.value).length > MAX_REPLY) text.value = Array.from(text.value).slice(0, MAX_REPLY).join('');
     growField(text);
+    // Typed by whoever is signed in now: theirs to keep.
+    if (!ownBox()) writer = replyEpoch(ctx.headers());
     if (replyFailed) {
       replyFailed = false;
       renderErr();
@@ -1341,9 +1458,15 @@ export function openThread(o: ThreadOptions): ThreadHandle {
     close(): void {
       if (closed) return;
       closed = true;
-      // A kept reply stays kept until it's sent: as the box holds it now (emptied: forgotten).
+      // The reply not sent yet is kept until it's sent, as the box holds it now (emptied: forgotten),
+      // with its key when that was made for this very text (the images aren't kept).
       try {
-        if (keptReply(feedbackId, ctx.headers()) !== null) keptReply(feedbackId, ctx.headers(), text.value.trim() ? text.value : null);
+        // Never under someone else signed in since it was written.
+        if (o.canReply !== false && ownBox()) {
+          const sig = sendSig(cleanReply(text.value), []);
+          const k = sendKey?.sig === sig ? sendKey.key : undefined;
+          keptReply(feedbackId, ctx.headers(), text.value.trim() ? text.value : null, k, k && sig);
+        }
       } catch {
         // nothing kept
       }

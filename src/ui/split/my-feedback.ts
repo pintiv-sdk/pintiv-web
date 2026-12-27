@@ -1,6 +1,6 @@
 // My feedback (the chooser's option and its list; the mobile SDKs' MyFeedback*): the person's own
-// feedback, newest first, with its status, the team's replies, a new-reply marker and the version
-// a fix shipped in. Opening an item marks it seen (POST .../seen) and hands it to the thread.
+// feedback, newest first, with its status, when it was sent and its new replies. Opening an item
+// marks it seen (POST .../seen) and hands it to the thread.
 // Status chips are chip.ts's (CHIP_CSS). An error in a listener or an async path goes to
 // diagnostics.ts (never the page), a failed request or read of this browser's storage just shows
 // nothing new; at most 100 items; superseded loads are aborted.
@@ -10,24 +10,29 @@
 // its age, its comment and Discard (which asks first). They update as the outbox sends or drops
 // them; the server's list then goes under "Sent".
 //
-// Archived: the list ends with "Archived (n) ›" when the person archived any of their feedback
-// (GET .../me/feedback?archived=true, loaded beside the list). It opens My feedback › Archived in
-// place: the plan's period ("Kept here 90 days…"), and each item with its archive date, the day it
-// leaves the list and Restore (DELETE .../archive), which puts it back in the list and its pin on
-// the page.
+// Each item: its status chip (or "Fixed Dec 18" once it's fixed; "Released Dec 18" for an idea) and
+// when it was sent ("2 days ago" under a week, then "Dec 12"); its words; then one more line at most:
+// "1 new reply" / "3 new replies", else "Does it work for you?" on a fixed one, else the team's
+// newest reply, quoted (servers that don't send it: no line). Every item opens its thread.
+//
+// Hidden people (the people this person hid) is the last row while someone is in it: GET
+// hidden-people on open, and only then its chunk (split/moderation.ts) draws the row and its list.
+//
+// What the person archived before (archiving from the web has stopped) shows here again: the list
+// loads GET .../me/feedback?archived=true beside the plain one (which leaves it out) and merges it
+// in, newest first, at most 100.
 //
 // A chunk of its own (pintiv-my-feedback.js; split.ts), loaded the first time the chooser's My
 // feedback option is clicked: it imports nothing at run time, and gets the UI's helpers from use().
-import type { Icon } from '../../shared/svg.ts';
-import type { ArchivedItem, ArchivedList, MyFeedbackItem, Result } from '../api.ts';
+import type { MyFeedbackItem, Result } from '../api.ts';
 import type { Kit } from '../my-feedback-split.ts';
 import type { MyFeedbackView, OpenArgs, WaitingCard } from '../my-feedback.ts';
 
 export type { MyFeedbackView, OpenArgs, WaitingCard, WaitingSource } from '../my-feedback.ts';
 
 let api: Kit['api'];
-let ARCHIVE_TEXT: Kit['ARCHIVE_TEXT'];
 let shortDate: Kit['shortDate'];
+let relativeAge: Kit['relativeAge'];
 let statusChip: Kit['statusChip'];
 let fail: Kit['fail'];
 let guard: Kit['guard'];
@@ -44,10 +49,12 @@ let MAX_ITEMS: Kit['MAX_ITEMS'];
 let MY_FEEDBACK_TEXT: Kit['MY_FEEDBACK_TEXT'];
 let sortNewestFirst: Kit['sortNewestFirst'];
 let markSeenInOption: Kit['markSeenInOption'];
+let request: Kit['request'];
+let loadModeration: Kit['loadModeration'];
 
 /** Wires the UI's helpers in (split.ts calls it once the chunk has loaded, before anything else). */
 export function use(k: Kit): void {
-  ({ api, ARCHIVE_TEXT, shortDate, statusChip, fail, guard, settle, h, icon, trapFocus, ICON_CHEVRON, ICON_CLOSE, ICON_CLOUD_OFF, OFFLINE_TEXT, savedAge, MAX_ITEMS, MY_FEEDBACK_TEXT, sortNewestFirst, markSeenInOption } = k);
+  ({ api, shortDate, relativeAge, statusChip, fail, guard, settle, h, icon, trapFocus, ICON_CHEVRON, ICON_CLOSE, ICON_CLOUD_OFF, OFFLINE_TEXT, savedAge, MAX_ITEMS, MY_FEEDBACK_TEXT, sortNewestFirst, markSeenInOption, request, loadModeration } = k);
 }
 
 /**
@@ -56,18 +63,28 @@ export function use(k: Kit): void {
  * mark there, in order.
  */
 export const CSS = `/*@my-feedback*/
-.pv-mf-head{align-items:center;justify-content:flex-start;margin-bottom:12px}/*@my-feedback*/
-.pv-mf-list{list-style:none;margin:0;padding:0;display:grid;gap:10px}/*@my-feedback*/
+.pv-mf-head{align-items:center;justify-content:flex-start;margin-bottom:12px}
+.pv-mf-title{font-size:20px;font-weight:600;line-height:29px}
+.pv-mf-back,.pv-mf-x{background:none;height:29px;color:var(--pv-muted)}
+.pv-mf-back{color:var(--pv-ink);margin:0 -12px}
+.pv-mf-x{margin-right:-10px}
+.pv-mf-x svg{width:12px;height:12px}
+.pv-mf-pop{width:392px;padding:22px 20px;border:1px solid var(--pv-line)}
+.pv-mf-sheet{padding:10px 18px calc(30px + env(safe-area-inset-bottom))}
+.pv-mf-grab{height:5px;border-radius:9px;margin:0 auto 12px}/*@my-feedback*/
+.pv-mf-list{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.pv-mf-rows{gap:12px}/*@my-feedback*/
 .pv-mf-top{display:flex;align-items:center;gap:8px}
-.pv-mf-new{margin-left:auto;display:flex;align-items:center;gap:6px;color:var(--pv-link);font-size:12px;font-weight:600}
-.pv-mf-new i{width:8px;height:8px;border-radius:50%;background:var(--pv-blue)}
-.pv-mf-text{font-size:15px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.pv-mf-chip{font-size:13px;line-height:18px;border-radius:7px}
+.pv-mf-fix{--pv-chip-bg:var(--pv-soft);--pv-chip-fg:var(--pv-link);--pv-chip-bgd:var(--pv-soft);--pv-chip-fgd:var(--pv-link)}
+.pv-mf-date{color:var(--pv-muted);font-size:14px;line-height:20px}
+.pv-mf-text{font-size:16px;font-weight:500;line-height:22px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
 .pv-mf-none{color:var(--pv-muted)}
-.pv-mf-fixed{display:flex;align-items:center;gap:5px;font-size:13px;font-weight:500}/*@my-feedback*/
-.pv-mf-replies{color:var(--pv-muted);font-size:12.5px}
+.pv-mf-more{color:var(--pv-link);font-size:14px;font-weight:600;line-height:20px}
+.pv-mf-quote{color:var(--pv-muted);word-break:break-word}
 .pv-mf-msg{text-align:center;color:var(--pv-muted);padding:24px 12px}
 .pv-mf-msg b{display:block;color:var(--pv-ink);font-weight:600}
-.pv-mf-waiting[hidden],.pv-mf-waiting[data-away],.pv-mf-server[hidden],.pv-mf-archview[hidden]{display:none}
+.pv-mf-waiting[hidden],.pv-mf-waiting[data-away],.pv-mf-server[hidden]{display:none}
 .pv-mf-sec{margin:4px 0 10px;font-size:14px;font-weight:500;color:var(--pv-muted)}
 .pv-mf-sec:focus{outline:none}.pv-mf-sec:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-mf-waiting .pv-mf-sec:last-child{margin-top:16px}
@@ -89,23 +106,50 @@ export const CSS = `/*@my-feedback*/
 .pv-mf-cbtn[disabled]{opacity:.6;cursor:default}
 .pv-mf-msg p{margin:6px 0 10px}`;
 
-const ICON_CHECK: Icon = [12, 12, '0 0 24 24', [
-  'path',
-  { d: 'M4 12.5l5 5L20 6.5', fill: 'none', stroke: 'currentColor', 'stroke-width': 3, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
-]];
+/** The list's own words. */
+export const ROW_TEXT = {
+  /** The chip in place of the status once it's fixed: "Fixed Dec 18". */
+  fixed: (date: string): string => `Fixed ${date}`,
+  /** The same for an idea (ideas are released, never fixed): "Released Dec 18". */
+  released: (date: string): string => `Released ${date}`,
+  /** A fixed one's last line (it opens the thread). */
+  doesItWork: 'Does it work for you?',
+} as const;
 
-/** "1 reply from the team", "3 replies from the team"; '' for none. */
-export function teamRepliesText(count: number): string {
+const WEEK_MS = 7 * 86_400_000;
+
+/** "1 new reply", "3 new replies"; '' for none. */
+export function newRepliesText(count: number): string {
   const n = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
-  return n === 0 ? '' : n === 1 ? '1 reply from the team' : `${n} replies from the team`;
+  return n === 0 ? '' : n === 1 ? '1 new reply' : `${n} new replies`;
 }
 
-/** "Fixed in 2.4.2" whenever a fix shipped (the mobile rule: any status), else null. */
-export function fixedInText(shippedVersion: string | null | undefined): string | null {
-  const v = typeof shippedVersion === 'string' ? shippedVersion.trim() : '';
-  return v ? `Fixed in ${v}` : null;
+/** When it was sent: "just now" to "6 days ago" under a week, then "Dec 12"; '' for a date that isn't one. */
+export function sentWhen(iso: string, now: number = Date.now()): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '';
+  return now - t < WEEK_MS ? (relativeAge(iso, now) ?? '') : shortDate(iso);
 }
 
+/**
+ * An item's last line: its new replies ("1 new reply", with newReplyCount when the server sends it),
+ * else "Does it work for you?" once it's fixed, else none ('').
+ */
+export function lastLine(item: Pick<MyFeedbackItem, 'hasNewReply' | 'newReplyCount' | 'fixedAt'>): string {
+  if (item.hasNewReply) return newRepliesText(Math.max(1, item.newReplyCount));
+  return item.fixedAt ? ROW_TEXT.doesItWork : '';
+}
+
+/** The team's newest reply, quoted ("“Machines do this themselves.”"), when the server sent it; '' otherwise. */
+export function quoteLine(item: Pick<MyFeedbackItem, 'lastTeamReply'>): string {
+  return item.lastTeamReply ? `“${item.lastTeamReply}”` : '';
+}
+
+/** Two lists in one: each id once (the first list's copy), newest first, at most 100. */
+export function mergeItems(a: readonly MyFeedbackItem[], b: readonly MyFeedbackItem[]): MyFeedbackItem[] {
+  const seen = new Set<string>();
+  return sortNewestFirst([...a, ...b].filter((i) => !seen.has(i.id) && !!seen.add(i.id)));
+}
 
 export function openMyFeedback(args: OpenArgs): MyFeedbackView {
   const { ctx, layer, phone } = args;
@@ -125,32 +169,27 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
 
   const waitBox = h('div', { class: 'pv-mf-waiting', 'data-pintiv': 'waiting', hidden: true });
   const serverBox = h('div', { class: 'pv-mf-server' });
-  // "Archived (n) ›", after the list; and My feedback › Archived, drawn in place of the list.
-  const archLink = h('button', { type: 'button', class: 'pv-mf-archlink', 'aria-label': ARCHIVE_TEXT.archived, 'data-pintiv': 'archived-link', hidden: true });
-  const archView = h('div', { class: 'pv-mf-archview', 'data-pintiv': 'archived', hidden: true });
-  const body = h('div', { class: 'pv-mf-body' }, waitBox, serverBox, archLink, archView);
-  const titleEl = h('h2', { class: 'pv-title', id: 'pv-mf-title' }, MY_FEEDBACK_TEXT.title);
+  const hiddenBox = h('div', { class: 'pv-mf-hidden' });
+  const body = h('div', { class: 'pv-mf-body' }, waitBox, serverBox, hiddenBox);
+  const titleEl = h('h2', { class: 'pv-title pv-mf-title', id: 'pv-mf-title' }, MY_FEEDBACK_TEXT.title);
   const back = h('button', { type: 'button', class: 'pv-x pv-mf-back', 'aria-label': MY_FEEDBACK_TEXT.back }, icon(ICON_CHEVRON));
-  // In My feedback › Archived, back is to the list; else to the chooser.
-  back.addEventListener('click', () => call(() => (inArchive ? showList(true) : args.onBack())));
-  const closeBtn = h('button', { type: 'button', class: 'pv-x', 'aria-label': MY_FEEDBACK_TEXT.close }, icon(ICON_CLOSE));
+  back.addEventListener('click', () => call(args.onBack));
+  // ✕ at the top right, on a phone's sheet too (no Close link under the list).
+  const closeBtn = h('button', { type: 'button', class: 'pv-x pv-mf-x', 'aria-label': MY_FEEDBACK_TEXT.close }, icon(ICON_CLOSE));
   closeBtn.addEventListener('click', () => call(args.onClose));
-  const closeLink = phone ? h('button', { type: 'button', class: 'pv-close-link' }, MY_FEEDBACK_TEXT.close) : null;
-  closeLink?.addEventListener('click', () => call(args.onClose));
   const pop = h(
     'div',
     {
-      class: phone ? 'pv-pop pv-sheet pv-mf' : 'pv-pop pv-mf',
+      class: phone ? 'pv-pop pv-sheet pv-mf pv-mf-sheet' : 'pv-pop pv-mf pv-mf-pop',
       role: 'dialog',
       tabindex: -1,
       'aria-modal': 'true',
       'aria-labelledby': 'pv-mf-title',
       'data-pintiv': 'my-feedback',
     },
-    phone && h('div', { class: 'pv-grab', 'aria-hidden': 'true' }),
-    h('div', { class: 'pv-head pv-mf-head' }, back, titleEl, !phone && closeBtn),
+    phone && h('div', { class: 'pv-grab pv-mf-grab', 'aria-hidden': 'true' }),
+    h('div', { class: 'pv-head pv-mf-head' }, back, titleEl, closeBtn),
     body,
-    closeLink,
   );
   pop.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
@@ -171,21 +210,27 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
 
   const row = (item: MyFeedbackItem): HTMLLIElement => {
     let chip: HTMLElement | null = null;
-    try {
-      chip = statusChip(ctx.config.statuses, item.statusId);
-    } catch {
-      // no chip
+    const fixedOn = item.fixedAt ? shortDate(item.fixedAt) : '';
+    if (fixedOn) chip = h('span', { class: 'pv-chip pv-mf-fix' }, (item.type === 'idea' ? ROW_TEXT.released : ROW_TEXT.fixed)(fixedOn));
+    else {
+      try {
+        chip = statusChip(ctx.config.statuses, item.statusId);
+      } catch {
+        // no chip
+      }
     }
-    const marker = item.hasNewReply ? h('span', { class: 'pv-mf-new' }, h('i', { 'aria-hidden': 'true' }), MY_FEEDBACK_TEXT.newReply) : null;
-    const fixed = fixedInText(item.shippedVersion);
-    const replies = teamRepliesText(item.teamReplies);
+    chip?.classList.add('pv-mf-chip');
+    const when = sentWhen(item.createdAt);
+    const more = lastLine(item);
+    // At most one line under the words: the quote only when there's nothing above it to say.
+    const quote = more ? '' : quoteLine(item);
     const btn = h(
       'button',
       { type: 'button', class: 'pv-mf-item', 'data-id': item.id },
-      (chip || marker) && h('span', { class: 'pv-mf-top' }, chip, marker),
+      (chip || when) && h('span', { class: 'pv-mf-top' }, chip, when && h('span', { class: 'pv-mf-date' }, when)),
       h('span', { class: item.preview ? 'pv-mf-text' : 'pv-mf-text pv-mf-none' }, item.preview || MY_FEEDBACK_TEXT.noText),
-      fixed && h('span', { class: 'pv-mf-fixed' }, icon(ICON_CHECK), fixed),
-      replies && h('span', { class: 'pv-mf-replies' }, replies),
+      more && h('span', { class: 'pv-mf-more' }, more),
+      quote && h('span', { class: 'pv-mf-more pv-mf-quote' }, quote),
     );
     btn.addEventListener('click', () => call(() => openItem(item.id)));
     btn.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
@@ -202,7 +247,11 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       message(MY_FEEDBACK_TEXT.emptyTitle, MY_FEEDBACK_TEXT.emptyMessage, false);
       return;
     }
-    serverBox.replaceChildren(h('ul', { class: 'pv-mf-list' }, ...items.map(row)));
+    // The focus stays on the item it was on, as a merge draws the list again.
+    const root = pop.getRootNode() as Document | ShadowRoot;
+    const focused = root.activeElement instanceof HTMLElement && serverBox.contains(root.activeElement) ? root.activeElement.dataset.id : undefined;
+    serverBox.replaceChildren(h('ul', { class: 'pv-mf-list pv-mf-rows' }, ...items.map(row)));
+    if (focused) Array.from(serverBox.querySelectorAll<HTMLElement>('.pv-mf-item')).find((b) => b.dataset.id === focused)?.focus();
   };
 
   // The waiting reports, one card per key, kept across re-renders (its thumbnail is decoded
@@ -341,83 +390,15 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       .catch(() => undefined);
   }
 
-  // My feedback › Archived: its list (null until it loads, or after a failure: then no link).
-  let archived: ArchivedList | null = null;
+  // What the person archived before: listed with the rest (the plain list is null until it's in).
+  let base: MyFeedbackItem[] | null = null;
+  let archived: MyFeedbackItem[] = [];
   let archCtrl: AbortController | null = null;
-  let inArchive = false;
-  /** Bumped when the person changes: a Restore answer from before is the previous person's. */
-  let who = 0;
-  const restoring = new Set<string>();
-  const restoreFailed = new Set<string>();
-
-  const renderArchLink = (): void => {
-    const n = archived?.items.length ?? 0;
-    archLink.hidden = n === 0 || inArchive;
-    if (n === 0) return;
-    archLink.setAttribute('aria-label', ARCHIVE_TEXT.linkLabel(n));
-    archLink.replaceChildren(h('span', {}, ARCHIVE_TEXT.link(n)), icon(ICON_CHEVRON));
+  const merged = (): void => {
+    if (!base) return;
+    items = mergeItems(base, archived);
+    render();
   };
-
-  const archRow = (item: ArchivedItem): HTMLLIElement => {
-    const busy = restoring.has(item.id);
-    // aria-disabled, not disabled, while it works: a disabled button would drop the focus to the page.
-    const restore = h(
-      'button',
-      { type: 'button', class: 'pv-linkbtn pv-mf-restore', 'aria-label': ARCHIVE_TEXT.restoreLabel, 'data-pintiv': 'restore' },
-      ARCHIVE_TEXT.restore,
-    );
-    if (busy) {
-      restore.setAttribute('aria-disabled', 'true');
-      restore.setAttribute('aria-busy', 'true');
-    }
-    restore.addEventListener('click', () => call(() => restoreItem(item.id)));
-    const date = shortDate(item.archivedAt);
-    const until = shortDate(item.listUntil);
-    return h(
-      'li',
-      { class: 'pv-mf-arch', 'data-id': item.id },
-      h('span', { class: 'pv-mf-top' }, h('span', { class: 'pv-mf-achip' }, ARCHIVE_TEXT.archived), date && h('span', { class: 'pv-mf-adate' }, date)),
-      h('span', { class: item.preview ? 'pv-mf-text' : 'pv-mf-text pv-mf-none' }, item.preview || MY_FEEDBACK_TEXT.noText),
-      h('span', { class: 'pv-mf-afoot' }, h('span', {}, until ? ARCHIVE_TEXT.onListUntil(until) : ''), restore),
-      restoreFailed.has(item.id) && h('p', { class: 'pv-th-operr pv-mf-aerr', role: 'alert' }, ARCHIVE_TEXT.restoreFailed),
-    );
-  };
-
-  const renderArchive = (): void => {
-    const list = archived;
-    if (!list) return;
-    const note = list.keptDays !== null ? [h('p', { class: 'pv-mf-anote' }, ARCHIVE_TEXT.note(list.keptDays))] : [];
-    archView.replaceChildren(
-      ...note,
-      list.items.length ? h('ul', { class: 'pv-mf-list' }, ...list.items.map(archRow)) : h('div', { class: 'pv-mf-msg', role: 'status' }, h('p', {}, ARCHIVE_TEXT.empty)),
-    );
-  };
-
-  function showArchive(): void {
-    if (closed || !archived?.items.length) return;
-    inArchive = true;
-    restoreFailed.clear();
-    titleEl.textContent = ARCHIVE_TEXT.archived;
-    waitBox.dataset.away = 'true';
-    serverBox.hidden = true;
-    archLink.hidden = true;
-    renderArchive();
-    archView.hidden = false;
-    back.focus();
-  }
-
-  /** Back to the list from My feedback › Archived; `focusLink`: the focus goes to "Archived (n) ›" (or back). */
-  function showList(focusLink: boolean): void {
-    if (!inArchive) return;
-    inArchive = false;
-    titleEl.textContent = MY_FEEDBACK_TEXT.title;
-    delete waitBox.dataset.away;
-    serverBox.hidden = false;
-    archView.hidden = true;
-    archView.replaceChildren();
-    renderArchLink();
-    if (focusLink) (archLink.hidden ? back : archLink).focus();
-  }
 
   function loadArchived(): void {
     if (closed) return;
@@ -428,72 +409,25 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
       .then((r) => {
         if (c.signal.aborted || closed) return;
         archCtrl = null;
-        // A failure (or Archived off on an older server) just shows no link.
-        archived = r.ok ? r.value : null;
-        if (inArchive) {
-          if (archived?.items.length) renderArchive();
-          else showList(true);
-        }
-        renderArchLink();
+        // A failure (or an older server) just adds nothing.
+        archived = r.ok ? r.value : [];
+        merged();
       })
       .catch((err: unknown) => fail('sheet', err));
   }
 
-  const restoreButton = (id: string): HTMLElement | null =>
-    Array.from(archView.querySelectorAll<HTMLElement>('.pv-mf-arch'))
-      .find((e) => e.dataset.id === id)
-      ?.querySelector<HTMLElement>('.pv-mf-restore') ?? null;
-
-  /** Restore (DELETE .../archive): back in the list and its pin back on the page; a failure says so under it. */
-  function restoreItem(id: string): void {
-    if (closed || restoring.has(id) || !archived?.items.some((i) => i.id === id)) return;
-    restoring.add(id);
-    restoreFailed.delete(id);
-    const root = pop.getRootNode() as Document | ShadowRoot;
-    const hadFocus = !!root.activeElement && archView.contains(root.activeElement);
-    renderArchive();
-    // The focus stays on this item's Restore (drawn again as busy).
-    if (hadFocus) restoreButton(id)?.focus();
-    const gen = who;
-    api
-      .archive(ctx, id, false, 'my_feedback')
-      .then((r) => {
-        // The previous person's (identify() or reset() since): nothing of it shows or counts here.
-        if (gen !== who) return;
-        restoring.delete(id);
-        if (r.ok) {
-          ctx.emit('feedbackRestored', { from: 'my_feedback' });
-          try {
-            args.onRestored?.(id);
-          } catch (err) {
-            fail('sheet', err);
-          }
-        } else restoreFailed.add(id);
-        if (closed) return;
-        if (r.ok && archived) {
-          const i = archived.items.findIndex((x) => x.id === id);
-          archived = { ...archived, items: archived.items.filter((x) => x.id !== id) };
-          // The list has it again; "Archived (n) ›" counts one less (also when the person already went back).
-          load();
-          renderArchLink();
-          if (!inArchive) return;
-          if (!archived.items.length) return showList(true);
-          renderArchive();
-          // The focus goes to the next item's Restore (or the one before), not the page.
-          const rows = archView.querySelectorAll<HTMLElement>('.pv-mf-restore');
-          (rows[Math.max(0, Math.min(i, rows.length - 1))] ?? back).focus();
-          return;
-        }
-        if (!inArchive) return;
-        renderArchive();
-        restoreButton(id)?.focus();
+  // Hidden people's row: drawn by its chunk once someone is in it (a failure, or nobody: no row).
+  let hiddenGen = 0;
+  function loadHidden(): void {
+    const gen = ++hiddenGen;
+    hiddenBox.replaceChildren();
+    request(ctx, 'GET', '/v1/sdk/hidden-people', (j) => (Array.isArray((j as { people?: unknown } | null)?.people) ? j : null))
+      .then((r) => (r.ok && (r.value as { people: unknown[] }).people.length ? loadModeration().then((m) => [m, r.value] as const) : null))
+      .then((got) => {
+        if (got?.[0] && !closed && gen === hiddenGen) got[0].hiddenRow({ ctx, mount: hiddenBox, pop, people: got[1] });
       })
-      .catch((err: unknown) => {
-        restoring.delete(id);
-        fail('sheet', err);
-      });
+      .catch((err: unknown) => fail('sheet', err));
   }
-  archLink.addEventListener('click', () => call(showArchive));
 
   const openItem = (id: string): void => {
     const item = items.find((i) => i.id === id);
@@ -509,7 +443,10 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
             seenSent.delete(id);
             return;
           }
-          items = items.map((i) => (i.id === id ? { ...i, hasNewReply: false } : i));
+          const unseen = (l: MyFeedbackItem[]): MyFeedbackItem[] => l.map((i) => (i.id === id ? { ...i, hasNewReply: false, newReplyCount: 0 } : i));
+          items = unseen(items);
+          if (base) base = unseen(base);
+          archived = unseen(archived);
           markSeenInOption(id);
           if (closed) return;
           const old = Array.from(body.querySelectorAll<HTMLElement>('.pv-mf-item')).find((b) => b.dataset.id === id);
@@ -527,10 +464,9 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
   };
 
   const apply = (r: Result<MyFeedbackItem[]>): void => {
-    if (r.ok) {
-      items = sortNewestFirst(r.value);
-      render();
-    } else message(null, r.featureOff ? MY_FEEDBACK_TEXT.off : MY_FEEDBACK_TEXT.failed, !r.featureOff);
+    base = r.ok ? r.value : null;
+    if (r.ok) merged();
+    else message(null, r.featureOff ? MY_FEEDBACK_TEXT.off : MY_FEEDBACK_TEXT.failed, !r.featureOff);
   };
 
   function load(): void {
@@ -551,10 +487,11 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
   }
 
   layer.append(scrim, pop);
-  cleanups.push(trapFocus(pop, () => args.extraFocus?.() ?? []));
+  cleanups.push(trapFocus(pop));
   if (args.initial) apply({ ok: true, value: args.initial });
   else load();
   loadArchived();
+  loadHidden();
   if (args.waiting) {
     loadWaiting();
     let sentSince = false;
@@ -607,14 +544,12 @@ export function openMyFeedback(args: OpenArgs): MyFeedbackView {
         waitGen++;
         renderWaiting([], false);
         items = [];
-        archived = null;
-        who++;
-        restoring.clear();
-        showList(false);
-        renderArchLink();
+        base = null;
+        archived = [];
         load();
         loadArchived();
         loadWaiting();
+        loadHidden();
         if (hadFocus) back.focus();
       }),
   };

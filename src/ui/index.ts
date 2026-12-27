@@ -44,8 +44,7 @@ import { filterButton, FILTERS_CSS, scopeToggle } from './filters-ui.ts';
 import { loadFilters as loadFiltersPanel } from './filters-split.ts';
 import type { openFilters as OpenFilters } from './split/filters.ts';
 import { fillSplitCss, onSplitCss, SPLIT_TEXT } from './split.ts';
-import { ARCHIVE_CSS, archivedToast, type ArchivedToast } from './archive.ts';
-import { chooserOption, MY_FEEDBACK_CSS, MY_FEEDBACK_TEXT, type ChooserOption, type MyFeedbackView, type WaitingCard, type WaitingSource } from './my-feedback.ts';
+import { chooserOption, MY_FEEDBACK_CSS, MY_FEEDBACK_TEXT, type MyFeedbackView, type WaitingCard, type WaitingSource } from './my-feedback.ts';
 import { loadMyFeedback } from './my-feedback-split.ts';
 import type { openMyFeedback as OpenMyFeedback } from './split/my-feedback.ts';
 import { PINS_CSS, PinsLayer } from './pins-layer.ts';
@@ -60,11 +59,12 @@ import { captureFullPage, captureViewport, watchPasswords, dropRegionAt, layoutF
 import { fullShot, type DropAt, type ShotMeta } from './full-shot.ts';
 import { applyScroll, keyScroll, onScrollbar, scrollerAt, wheelPx } from './scroll.ts';
 import { browserOffline, itemSize, keptHeaders, offlineResult, outbox, refusal, whoOf, type DeliverResult, type OutboxChange, type OutboxItem } from './outbox.ts';
-import { OFFLINE_CSS, OFFLINE_TEXT, offlineNote, pageVisible, showPill, syncOfflineNote } from './offline.ts';
+import { hideNotice, noticeHooks, OFFLINE_CSS, OFFLINE_TEXT, offlineNote, pageVisible, pintivRoot, showPill, syncOfflineNote } from './offline.ts';
 import { halt as stopRequests, resume } from './halt.ts';
 import { OUTBOX_HINT } from '../shared/outbox-keys.ts';
 import { CARD_CSS, pinCard, placeCard, type LocalState } from './pin-card.ts';
-import { appUpdates, siteName, UPDATES_CSS, UPDATES_TEXT, updatesPopover } from './updates.ts';
+import { forgetModeration } from './moderation-split.ts';
+import { appUpdates, UPDATES_CSS, UPDATES_TEXT, updatesHooks } from './updates.ts';
 import { h, icon, isPhone, reducedMotion, trapFocus } from './dom.ts';
 import {
   ICON_BULB, ICON_CHEVRON, ICON_CLOSE, ICON_INFO, ICON_LINK, ICON_OUT, ICON_PIN_TILE, ICON_SUPPORT, LOGO_PIN, PIN_BACKING, PIN_MARK,
@@ -76,7 +76,7 @@ import { UI_CSS } from './styles.ts';
 import { brandCss, brandingOf, forceTheme, referralUrlOf, type BrandTheme } from './brand.ts';
 import { DOCK_CSS, keyboardDock, pageSpacer, revealLast, sheetMaxHeight, type KeyboardDock, type PageSpacer } from './dock.ts';
 import {
-  chip, CHIP_ICONS, FIELD_CSS, FIELD_TEXT, fieldParts, growField, isSendKey, removeConfirm, sentToast, sentWithPopover, shotReview,
+  chip, CHIP_ICONS, FIELD_CSS, FIELD_TEXT, fieldParts, growField, isSendKey, sentToast, sentWithPopover, TOAST_TEXT,
   tokenOf, UNDO_MS, type Chip, type Popover, type Toast,
 } from './field.ts';
 import { imageTray, IMAGES_CSS, revoke as revokeImage, wireDropAndPaste, type ImageTray, type PreparedImage } from './images.ts';
@@ -112,6 +112,30 @@ export const PAGE_CSS = '*,*::before,*::after{cursor:crosshair!important}iframe,
 const PAGE_CANCELLED: ReadonlySet<string> = new Set(['mousedown', 'click', 'auxclick', 'dblclick', 'selectstart', 'dragstart']);
 /** How long the "Sent" toast shows: Undo's window. */
 export const SENT_NOTE_MS = UNDO_MS;
+/** The Sent notice with the updates offer stays this long. */
+export const OFFER_NOTE_MS = 8000;
+/** localStorage: the updates offer ignored in a row, and until when it isn't offered. */
+export const OFFER_KEY = 'pintiv-updates-offer';
+/** Whether the updates offer may show: not within 30 days of its third ignore in a row. */
+export function offerAllowed(now = Date.now()): boolean {
+  try {
+    const v = JSON.parse(localStorage.getItem(OFFER_KEY) ?? '{}') as { until?: unknown };
+    return !(typeof v.until === 'number' && v.until > now);
+  } catch {
+    return true;
+  }
+}
+/** The offer taken (the count starts again) or ignored (3 in a row: not offered for 30 days). */
+export function offerSeen(taken: boolean, now = Date.now()): void {
+  try {
+    if (taken) return localStorage.removeItem(OFFER_KEY);
+    const v = JSON.parse(localStorage.getItem(OFFER_KEY) ?? '{}') as { n?: unknown };
+    const n = (typeof v.n === 'number' && v.n >= 0 ? v.n : 0) + 1;
+    localStorage.setItem(OFFER_KEY, JSON.stringify(n >= 3 ? { n: 0, until: now + 30 * 86_400_000 } : { n }));
+  } catch {
+    // not kept: offered again next time
+  }
+}
 /** How long past UNDO_MS a held send stays marked held in the outbox (the commit clears it sooner). */
 const HOLD_MARGIN_MS = 1000;
 /** A send another tab or page is sending: how often this page looks whether it went. */
@@ -155,8 +179,8 @@ export const SEND_TEXT = {
 } as const;
 /** The Screenshot and Images switches' names. */
 export const SHOT_TEXT = {
-  removedLabel: 'Screenshot removed. Add it back',
-  addedBack: 'Screenshot added back',
+  removed: 'Screenshot off',
+  addedBack: 'Screenshot on',
   imagesLabel: (n: number): string => (n > 0 ? `${FIELD_TEXT.imagesLabel}, ${n} of 3 attached` : FIELD_TEXT.imagesLabel),
 } as const;
 /** The tint over the page in pin mode: the accent's channels (pintiv's blue without one) at `alpha`. */
@@ -197,7 +221,7 @@ const splitCss: string[] = [];
  */
 export const ALL_CSS = (chunks: readonly string[] = splitCss): string =>
   fillSplitCss(
-    UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + UPDATES_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS + ARCHIVE_CSS + MOVE_CSS + TOOLS_CSS + SAMPLES_CSS,
+    UI_CSS + PINS_CSS + FILTERS_CSS + CHIP_CSS + THREAD_CSS + UPVOTE_CSS + SIMILAR_CSS + DRAW_CSS + MY_FEEDBACK_CSS + CARD_CSS + FIELD_CSS + UPDATES_CSS + IMAGES_CSS + OFFLINE_CSS + DOCK_CSS + MOVE_CSS + TOOLS_CSS + SAMPLES_CSS,
     chunks,
   );
 /** The UI's sheet for each theme, built on the first open with it. */
@@ -249,6 +273,11 @@ function applyBranding(root: ShadowRoot, config: SdkConfig): void {
  */
 export function configChanged(config: SdkConfig): void {
   try {
+    // Feedback turned off while closed: the replies kept for its threads go (an open session lets them go as it ends).
+    if (!session && !config.enabled) {
+      forgetReplies();
+      dropNotice();
+    }
     const c = uiConfig(config);
     if (brandRoot) applyBranding(brandRoot, c);
     session?.configChanged(c);
@@ -257,6 +286,23 @@ export function configChanged(config: SdkConfig): void {
   }
 }
 let session: Session | null = null;
+/** A thread to open once pintiv opens: the reply notice's Open, pressed with pintiv closed. */
+let pendingThread: { id: string; serverId: string } | null = null;
+noticeHooks.open = (id, serverId) => {
+  if (session) return session.openThreadById(id, serverId);
+  const want = (pendingThread = { id, serverId });
+  // Open pintiv as its button does (the core starts it, and start() opens the thread). An open that
+  // doesn't come (feedback off, not allowed) leaves nothing waiting for a later one.
+  safe(() => pintivRoot()?.querySelector<HTMLButtonElement>('[data-pintiv=button]')?.click());
+  setTimeout(() => void (pendingThread === want && (pendingThread = null)), 3000);
+};
+/** The reply notice and an Open waiting for pintiv: someone else signed in, reset(), or feedback turned off. */
+function dropNotice(): void {
+  pendingThread = null;
+  hideNotice();
+}
+/** The last open's headers (who is signed in now): identify() forgets the replies kept for anyone else. */
+let headersNow: (() => Record<string, string>) | null = null;
 
 // pintiv's own errors (src/ui/diagnostics.ts): the core calls report() after one.
 // pintiv's own error, from the core. It never lifts the halt of isEnabled = false: the core's
@@ -289,6 +335,7 @@ export function open(ctx: CoreContext): void {
     askPutOff();
     // From the first open on, a password field a show-password toggle turns into text stays covered.
     watchPasswords();
+    headersNow = () => ctx.headers();
     if (session) return;
     // The config's UI-only fields, read now (the page-load part keeps them as sent).
     session = new Session({
@@ -320,6 +367,11 @@ export function close(halt = false): void {
   } catch (err) {
     session = null;
     fail('sheet', err);
+  }
+  // Turned off: the replies kept for its threads go too (after the end: an open thread keeps its box's as it closes).
+  if (halt === true) {
+    forgetReplies();
+    dropNotice();
   }
 }
 
@@ -380,8 +432,9 @@ export async function clearOutbox(): Promise<void> {
   } catch {
     // nothing queued
   }
-  // Replies kept after a sign-in ran out were the previous person's.
+  // Replies kept after a sign-in ran out were the previous person's, and so is the notice for one.
   forgetReplies();
+  dropNotice();
   try {
     await outbox().clear();
   } catch {
@@ -392,8 +445,10 @@ export async function clearOutbox(): Promise<void> {
 /** identify() or reset() changed who is signed in: what's open and per person follows at once. */
 export function identityChanged(): void {
   try {
-    // The ask was the previous person's.
+    // The ask was the previous person's, and so are the replies kept for anyone but who is signed in now.
     askForget();
+    if (headersNow) forgetReplies(headersNow());
+    dropNotice();
     session?.identityChanged();
   } catch (err) {
     fail('identity', err);
@@ -593,6 +648,12 @@ class Session {
   private composerCleanup: (() => void) | null = null;
   /** The open field's Updates switch looks again at who is covered (identify() changed the person). */
   private composerIdentity: (() => void) | null = null;
+  /** Whether this person gets update emails already (null: asking, or couldn't tell; undefined: not asked). */
+  private getsUpdates: boolean | null | undefined = undefined;
+  /** The next held send carries the updates offer. */
+  private nextOffer = false;
+  /** The Sent notice's updates offer, while it shows. */
+  private offer: { job: SendJob; taken: boolean } | null = null;
   /** The open field holds something (a comment, images, images being prepared). */
   private composerBusy: (() => boolean) | null = null;
   /** A feature the config turned off, waiting for the person to finish typing (turnedOff). */
@@ -668,8 +729,6 @@ class Session {
   private sentToast: Toast | null = null;
   /** Watches the toasts and pills at the bottom come and go, for the "↓ N below" marker. */
   private notesWatch: MutationObserver | null = null;
-  /** The toast after Archive, with Undo (one at a time: a newer archive replaces it). */
-  private archToast: ArchivedToast | null = null;
   /** Moving your own pin (pin-move.ts): the "Pin moved" toast with Undo, the tip, a drag under way, the keys' move. */
   #moveToast: Toast | null = null;
   /** The pins layer's peek (a pin under the mouse or focused, or none), kept to run again (rePeek). */
@@ -693,9 +752,7 @@ class Session {
   #samplesAsk = 0;
   /** The open comment box's pin moved (before Send): its element, anchor and field follow. */
   #redrop: ((q: Point, live: boolean) => void) | null = null;
-  /** The chooser's My feedback option (its list is handed to My feedback): loaded again after an Undo. */
-  private chooserOpt: ChooserOption | null = null;
-  /** Counts identify() and reset(): an archive or Undo answered after one is the previous person's. */
+  /** Counts identify() and reset(): an answer after one is the previous person's. */
   private who = 0;
   private composerDraw: Chip | null = null;
   /** When a pointer last pressed in pintiv's layer (its focus isn't the keyboard's). */
@@ -802,6 +859,8 @@ class Session {
 
   start(): void {
     const { root } = this.ctx;
+    // The thread's bell turned update emails on: this person gets them now (no offer after Send).
+    updatesHooks.on = () => void (this.getsUpdates = true);
     // Branding, from this open's config.
     applyBranding(root, this.ctx.config);
     root.append(this.layer);
@@ -840,8 +899,26 @@ class Session {
     const plan = (this.plan = planOpen(this.ctx.launch, this.ctx.config, this.on('pins')));
     // eslint-disable-next-line no-console
     if (this.ctx.launch.button?.invalid && localHost(location.hostname)) safe(() => console.warn(PLACEMENT_WARNING));
-    if (plan.kind === 'choose') this.showChooser(plan.options, plan.title, plan.subtitle);
+    const kept = pendingThread;
+    pendingThread = null;
+    // The reply notice's Open: pin mode, with that thread open over it.
+    if (kept) this.go(this.startPinMode(true).then(() => this.openThreadById(kept.id, kept.serverId)), true, 'pins');
+    else if (plan.kind === 'choose') this.showChooser(plan.options, plan.title, plan.subtitle);
     else this.go(this.startPinMode(plan.kind === 'direct'), true, 'pins');
+  }
+
+  /**
+   * The reply notice's Open: the thread beside its pin when the pin is on this page (a pin sent from
+   * here goes by its local ID), else by the server's ID in the middle of the window. What's open
+   * (a comment being written, a card, the drawing) closes first, as for any pin.
+   */
+  openThreadById(id: string, serverId: string): void {
+    const pin = this.pinList.find((p) => p.id === id || p.id === serverId) ?? this.jobs.find((j) => j.pin.id === id)?.pin;
+    if (pin) return this.openPin(pin);
+    this.closeCard();
+    if (this.composer) this.closeComposer();
+    this.closeDrawing();
+    this.openListThread({ id: serverId, preview: '', statusId: null, shippedVersion: null, teamReplies: 0, hasNewReply: false, newReplyCount: 0, fixedAt: null, createdAt: '' });
   }
 
   /** Puts the chooser and My feedback above the button at `position` (also when it moves while open). */
@@ -860,6 +937,7 @@ class Session {
   }
 
   end(): void {
+    updatesHooks.on = null;
     if (this.ended) return;
     // The step and screens it closed at, for pintiv's counts (`closed`), before the held send goes.
     safe(() => usageIfAny()?.closed(this.usageFlow()));
@@ -883,12 +961,14 @@ class Session {
     // Sends under way go on in the background (kept in the outbox until the server has them); the
     // full-page render is freed once they're done with it.
     this.dropFull();
-    for (const c of [() => this.#moveToast?.close(), () => this.#splitNote?.close(), () => this.archToast?.close(), () => this.thread?.close(), () => this.filtersPanel?.close(), () => this.drawing?.close(), () => this.myFeedback?.close(), () => this.pins?.destroy(), () => this.tools?.destroy()]) safe(c);
+    for (const c of [() => this.#moveToast?.close(), () => this.#splitNote?.close(), () => this.thread?.close(), () => this.filtersPanel?.close(), () => this.drawing?.close(), () => this.myFeedback?.close(), () => this.pins?.destroy(), () => this.tools?.destroy()]) safe(c);
     this.tools = null;
-    this.archToast = null;
     this.#moveToast = null;
     this.#moveTip = null;
     this.thread = null;
+    // Ended with feedback off in the config in use (now, or after the person stopped typing, or closed
+    // first): the replies kept for its threads go (after the thread kept its box's as it closed).
+    if (!this.ctx.config.enabled) forgetReplies();
     this.filtersPanel = null;
     this.drawing = null;
     this.myFeedback = null;
@@ -963,17 +1043,16 @@ class Session {
   /** Someone else is signed in now: an open My feedback drops the previous person's cards at once. */
   identityChanged(): void {
     this.who++;
-    // The Archived toast's Undo is the previous person's: it goes (the focus on it moves on).
-    const hadFocus = safe(() => this.archToast?.hasFocus()) === true;
-    safe(() => this.archToast?.close());
-    this.archToast = null;
-    // The "Pin moved" toast's Undo is the previous person's too.
+    // Whether this person gets updates already: asked again for whoever it is now.
+    this.getsUpdates = undefined;
+    // The "Pin moved" toast's Undo is the previous person's.
     safe(() => this.#moveToast?.close());
     this.#moveToast = null;
     safe(() => this.#splitNote?.close());
     this.#splitNote = null;
+    // Report, Hide and Hidden people's pages and Undo notice were the previous person's.
+    safe(forgetModeration);
     safe(() => this.myFeedback?.whoChanged());
-    if (hadFocus) safe(() => this.focusAfterToast(null));
     safe(() => this.composerIdentity?.());
   }
 
@@ -1043,16 +1122,6 @@ class Session {
   }
 
   /**
-   * Whether ⋯ on your own feedback offers Archive: only with My feedback on for this visitor in the
-   * config, as My feedback › Archived is the only way to get archived feedback back. Also off once
-   * the chooser's My feedback list came back 403 feature_off (best effort: read as the thread opens;
-   * a direct launch never asks). The archive routes stay as they are on the server.
-   */
-  private canArchive(): boolean {
-    return this.on('myFeedback') && !(this.chooserOpt?.featureOff() ?? false);
-  }
-
-  /**
    * Whether this visitor may reply in a thread: with Pins,
    * Similar or My feedback on. With all three off (your own pins still show) the thread is
    * read-only: no reply box, rather than an error after the server's 403.
@@ -1114,7 +1183,6 @@ class Session {
       if (o.kind === 'capture' && this.on('myFeedback') && !list.querySelector('[data-kind=myFeedback]')) {
         const opt = safe(() => chooserOption({ ctx, onOpen: () => this.showMyFeedback(opt?.items() ?? null) }));
         if (opt) {
-          this.chooserOpt = opt;
           list.append(opt.el);
           this.cleanups.push(() => safe(() => opt.dispose()));
         }
@@ -1192,14 +1260,7 @@ class Session {
       phone,
       initial,
       waiting: this.waitingSource(),
-      // Tab reaches the Archived toast's Undo too.
-      extraFocus: () => {
-        const undo = this.archToast?.el.querySelector<HTMLElement>('[data-pintiv=archive-undo]');
-        return undo ? [undo] : [];
-      },
       onOpenItem: (item) => this.openListThread(item),
-      // Restored from My feedback › Archived: its pin is back on the page.
-      onRestored: () => this.go(this.loadPins(), false, 'pins'),
       onBack: () => {
         this.myFeedback?.close();
         this.myFeedback = null;
@@ -1263,8 +1324,7 @@ class Session {
   private openListThreadWith(openThread: OpenThread, item: MyFeedbackItem): void {
     const list = this.myFeedback?.el ?? null;
     this.thread?.close();
-    const who = this.who;
-    const handle: ThreadHandle = (this.thread = openThread({
+    this.thread = openThread({
       ctx: this.ctx,
       layer: this.layer,
       phone: this.phone,
@@ -1272,7 +1332,7 @@ class Session {
       preview: { upvotes: 0, upvoted: false, statusId: item.statusId, version: null, preview: item.preview, mine: true },
       place: (box) => centerBox(box),
       canReply: this.canReply(),
-      canArchive: this.canArchive(),
+      updatesBell: this.coveredNow(),
       // On a phone the sheet and its reply field ride on the keyboard (no pin here).
       ...(this.phone ? { onMount: (box: HTMLElement, parts: { scroll: HTMLElement }) => this.dockThread(box, parts.scroll, null) } : {}),
       onClose: () => {
@@ -1283,85 +1343,13 @@ class Session {
           (items.find((b) => b.dataset.id === item.id) ?? items[0])?.focus();
         }
       },
-      // Archived from the list: back to the list, which loads again without it (and with "Archived (n) ›").
-      // Its thread may have closed already (or another item's opened) while the request was on its way.
-      onArchived: (id) => {
-        if (this.thread === handle) {
-          this.closeThread();
-          if (list) list.hidden = false;
-          list?.focus({ preventScroll: true });
-        }
-        safe(() => this.myFeedback?.refresh());
-        this.archivedNow(id, who);
-      },
-    }));
+    });
     if (list) list.hidden = true;
   }
 
-  /**
-   * Archive went through: "Archived. It's in My feedback › Archived." with Undo for UNDO_MS. Undo
-   * restores it (DELETE .../archive): the pin comes back, and My feedback's list has it again.
-   */
-  private archivedNow(id: string, who: number): void {
-    // Answered after identify() or reset(): the previous person's archive, no toast for this one.
-    if (this.ended || who !== this.who) return;
-    safe(() => this.archToast?.close());
-    this.archToast = null;
-    const toast: ArchivedToast | null = safe(() =>
-      archivedToast({
-        layer: this.layer,
-        onUndo: () =>
-          this.go(
-            api.archive(this.ctx, id, false, 'toast').then(async (r) => {
-              if (this.ended || who !== this.who) return;
-              // A newer archive replaced this toast meanwhile: a done Undo still counts and shows.
-              const current = this.archToast === toast;
-              if (!r.ok) return current ? toast?.failed() : undefined;
-              const hadFocus = current && (toast?.hasFocus() ?? false);
-              if (current) {
-                toast?.close();
-                this.archToast = null;
-              }
-              this.ctx.emit('feedbackRestored', { from: 'toast' });
-              safe(() => this.myFeedback?.refresh());
-              if (this.chooserOpt?.el.isConnected) safe(() => this.chooserOpt?.refresh());
-              // The focus was on Undo: it goes back where the person was (the list, or the pin once it's back).
-              if (hadFocus) this.focusAfterToast(null);
-              await this.loadPins();
-              if (hadFocus && !this.ended) this.focusAfterToast(id);
-            }),
-            false,
-            'pins',
-          ),
-        onExpire: (hadFocus) => {
-          if (this.archToast === toast) this.archToast = null;
-          if (hadFocus) safe(() => this.focusAfterToast(null));
-        },
-      }),
-    );
-    this.archToast = toast;
-  }
-
-  /** What stays in the layer as the chooser and My feedback take turns: the live region, and the Archived toast (its Undo lasts its 5 seconds). */
+  /** What stays in the layer as the chooser and My feedback take turns: the live region. */
   private keptInLayer(): HTMLElement[] {
-    const toast = this.archToast?.el;
-    return [...(this.live ? [this.live] : []), ...(toast?.isConnected ? [toast] : [])];
-  }
-
-  /** After the Archived toast with the focus on it: My feedback's list when it's open, else the pin `id` (when it's on the page) or pin mode's stage. */
-  private focusAfterToast(id: string | null): void {
-    if (this.ended) return;
-    const list = this.myFeedback?.el;
-    if (list?.isConnected && !list.hidden) return list.focus({ preventScroll: true });
-    const pinBtn = id && this.stage ? Array.from(this.stage.querySelectorAll<HTMLElement>('[data-pin]')).find((b) => b.dataset.pin === id && !b.hidden) : null;
-    // Neither (the chooser, after My feedback went back to it): its first option.
-    const option = this.stage ? null : this.layer.querySelector<HTMLElement>('.pv-opt');
-    this.quietFocus = true;
-    try {
-      (pinBtn ?? this.stage ?? option)?.focus({ preventScroll: true });
-    } finally {
-      this.quietFocus = false;
-    }
+    return this.live ? [this.live] : [];
   }
 
   private closeThread(): void {
@@ -2818,7 +2806,6 @@ class Session {
     const ids = this.stepIds();
     // The tip above the bar says where this pin is and how to step (computers: a phone has no arrow keys).
     if (!this.phone) safe(() => this.tools?.setTip(stepHint(ids.indexOf(pin.id) + 1, ids.length)));
-    const who = this.who;
     this.thread = openThread({
       ctx,
       layer: this.layer,
@@ -2838,8 +2825,9 @@ class Session {
       },
       onStep: (dir) => safe(() => this.stepPin(dir)),
       canReply: this.canReply(),
-      canArchive: this.canArchive(),
+      updatesBell: this.coveredNow(),
       onClose: () => this.closeThread(),
+      onPins: () => this.go(this.loadPins(), false, 'pins'),
       // The hover card's kept copy of this thread is stale.
       onMutated: () => {
         this.preview.drop(pin.id);
@@ -2852,17 +2840,6 @@ class Session {
         this.jobs = this.jobs.filter((j) => j !== job && j.serverId !== id && j.serverId !== pin.id);
         safe(() => this.drawPins());
         this.go(this.loadPins(), false, 'pins');
-      },
-      // Archived (for this person only): the pin leaves the page at once, with Undo on a toast. Its
-      // thread may have closed already (or another pin's opened) while the request was on its way.
-      // A pin sent from this page whose server copy isn't listed yet goes too (its local job).
-      onArchived: (id) => {
-        if (this.threadPin === pin.id || this.threadPin === id) this.closeThread();
-        this.pinList = this.pinList.filter((p) => p.id !== pin.id && p.id !== id);
-        this.jobs = this.jobs.filter((j) => j.serverId !== pin.id && j.serverId !== id && j !== job);
-        safe(() => this.drawPins());
-        this.go(this.loadPins(), false, 'pins');
-        this.archivedNow(id, who);
       },
       onChange: (st) => {
         pin.upvotes = st.upvotes;
@@ -3373,7 +3350,7 @@ class Session {
   /** The toasts and pills at the bottom that the "↓ N below" marker keeps clear of. */
   private bottomNotes(): HTMLElement[] {
     const pill = this.ctx.root.querySelector<HTMLElement>('.pv-opill');
-    return [this.sentToast?.el, this.#moveToast?.el, this.#splitNote?.el, this.archToast?.el, pill]
+    return [this.sentToast?.el, this.#moveToast?.el, this.#splitNote?.el, pill]
       .filter((e): e is HTMLElement => !!e?.isConnected && !e.hidden);
   }
 
@@ -3597,7 +3574,6 @@ class Session {
       ? { ...resume.drop, pinEl: parts.pinEl, outlineEl: parts.outlineEl, boxEl: parts.boxEl, sent: false }
       : { el, fx: parts.fx, fy: parts.fy, p0: p, box0: box, scroll0: this.pageScroll(), pinEl: parts.pinEl, outlineEl: parts.outlineEl, boxEl: parts.boxEl, capP, sent: false, drawn: parts.drawn === true };
     this.dropState = drop;
-    let cap: Capture | null = null;
     let removed = resume ? resume.snap.removed : false;
     let updates: boolean | null = resume ? resume.snap.updates : null;
     const ua = resume ? resume.snap.ua : parseUserAgent(navigator.userAgent, navigator.maxTouchPoints);
@@ -3644,116 +3620,51 @@ class Session {
     if (tray) f.trayBox.append(tray.el);
     // "Powered by pintiv" stays where the comment is written, unless the project turned it off.
     if (ctx.config.poweredBy) box_.append(h('div', { class: 'pv-fpowered' }, powered(referralUrlOf(ctx.config.branding))));
-    // The field's switches: Screenshot (always on: its review), Images, Draw, Updates.
+    // The field's switches: Screenshot (a click turns it off, another back on, for this comment only), Images, Draw, Updates.
     const shotChip = chip({
       icon: CHIP_ICONS.shot,
       text: shots ? FIELD_TEXT.screenshot : FIELD_TEXT.noScreenshot,
-      label: shots ? FIELD_TEXT.screenshotLabel : FIELD_TEXT.noScreenshot,
+      label: shots ? FIELD_TEXT.screenshot : FIELD_TEXT.noScreenshot,
+      toggle: true,
       on: shots && !removed,
       data: 'chip-screenshot',
-      onClick: () => openReview(),
+      onClick: () => toggleShot(),
     });
     if (!shots) shotChip.el.disabled = true;
     const renderShot = (): void => {
       shotChip.set(shots && !removed);
-      shotChip.label(shots && !removed ? FIELD_TEXT.screenshot : FIELD_TEXT.removedShot);
-      // Removed: activating it adds it back, and its name says so.
-      shotChip.el.setAttribute('aria-label', !shots ? FIELD_TEXT.noScreenshot : removed ? SHOT_TEXT.removedLabel : FIELD_TEXT.screenshotLabel);
+      shotChip.label(shots ? FIELD_TEXT.screenshot : FIELD_TEXT.noScreenshot);
     };
     const imagesChip = chip({ icon: CHIP_ICONS.images, text: FIELD_TEXT.images(0), label: FIELD_TEXT.imagesLabel, data: 'chip-images', onClick: () => tray?.openPicker() });
     const drawChip = this.canDraw
       ? chip({ icon: CHIP_ICONS.draw, text: FIELD_TEXT.draw, label: FIELD_TEXT.drawLabel, toggle: true, on: this.drawModel.marks.length > 0, data: 'chip-draw', onClick: () => this.toggleDrawing() })
       : null;
-    // Updates: only someone identified can get them by email (anonymous visitors get none). When
-    // the site's own identity covers them (the config's `updates`, for this person), they start on
-    // and go to that email: clicking the switch while on says where (the popover), and the popover
-    // turns them off for this feedback; the switch turns them back on. No sign-in either way.
-    // Who is covered is asked again on each click and when identify() changes the person (the
-    // newest config, the token now): never someone else's email.
+    // Updates: no switch on the sheet. Someone identified gets them as before; someone the site's
+    // own identity gives pintiv an email for (the config's `updates`, for this person) and who gets
+    // none yet is offered them after Send instead (the Sent notice's Get updates). Who is covered is
+    // asked again when identify() changes the person (the newest config, the token now).
     const identified = tokenOf(safe(() => ctx.headers())) !== null;
-    const coverNow = (): { email: string } | null =>
-      safe(() => appUpdates(ctx.latest?.() ?? ctx.config, tokenOf(ctx.headers()))) ?? null;
+    const coverNow = (): boolean => this.coveredNow();
     let covered = coverNow();
     if (identified && updates === null) updates = true;
-    let updatesPop: Popover | null = null;
-    const renderUpdates = (): void => {
-      if (!updatesChip) return;
-      const on = updates === true;
-      updatesChip.set(on);
-      updatesChip.label(covered && on ? UPDATES_TEXT.onCovered : FIELD_TEXT.updates, covered ? UPDATES_TEXT.coveredLabel : FIELD_TEXT.updatesLabel);
-      updatesChip.el.dataset.covered = String(covered !== null);
-      // A popup only while a click opens one (covered and on).
-      if (covered && on) {
-        updatesChip.el.setAttribute('aria-haspopup', 'true');
-        updatesChip.el.setAttribute('aria-expanded', String(updatesPop !== null));
-      } else {
-        updatesChip.el.removeAttribute('aria-haspopup');
-        updatesChip.el.removeAttribute('aria-expanded');
-      }
-    };
-    const setUpdates = (on: boolean): void => {
-      updates = on;
-      renderUpdates();
-      ctx.emit('updatesToggled', { on, via: covered ? 'app' : 'pintiv' });
-      if (covered) this.announce(on ? UPDATES_TEXT.on : UPDATES_TEXT.off);
-    };
-    const openUpdates = (): void => {
-      const c = covered;
-      if (!c || !updatesChip) return;
-      closePop();
-      const p = updatesPopover({
-        anchor: updatesChip.el,
-        layer: this.layer,
-        email: c.email,
-        site: siteName(),
-        phone,
-        onTurnOff: () => {
-          setUpdates(false);
-          if (!phone) updatesChip.el.focus({ preventScroll: true });
-        },
-        onClose: () => {
-          if (pop === p) pop = null;
-          if (updatesPop === p) updatesPop = null;
-        },
-      });
-      pop = p;
-      updatesPop = p;
-      // On a phone the field keeps the focus (and the keyboard): the popover's words are said.
-      if (phone) this.announce(p.el.getAttribute('aria-label') ?? '');
-      ctx.emit('updatesPopoverShown');
-    };
-    /** The person may have changed (identify()), or a newer config come: covered again, or not. */
+    // Whether this person gets updates already (any of their feedback has them on): asked once.
+    if (covered) this.loadGetsUpdates();
     const recover = (): void => {
-      const now = coverNow();
-      if (now?.email === covered?.email) return;
-      if (updatesPop) closePop();
-      covered = now;
-      renderUpdates();
+      covered = coverNow();
+      if (covered) this.loadGetsUpdates();
     };
-    const updatesChip = identified
-      ? chip({ icon: CHIP_ICONS.updates, text: FIELD_TEXT.updates, label: FIELD_TEXT.updatesLabel, toggle: true, on: updates === true, data: 'chip-updates', onClick: () => {
-          recover();
-          if (covered && updates === true) {
-            // On: the popover says where they go (a second click closes it).
-            if (updatesPop) closePop();
-            else openUpdates();
-            return;
-          }
-          setUpdates(!(updates ?? true));
-        } })
-      : null;
-    renderUpdates();
     this.composerIdentity = recover;
     const dirty = (this.composerBusy = () => !!(text.value.trim() || tray?.count() || preparing()));
-    f.switches.append(...[shotChip.el, tray ? imagesChip.el : null, drawChip?.el ?? null, updatesChip?.el ?? null].filter((e): e is HTMLButtonElement => e !== null));
+    // On a phone Images comes first, then Screenshot (the sheet's row of links).
+    const images = tray ? imagesChip.el : null;
+    f.switches.append(...[phone ? images : shotChip.el, phone ? shotChip.el : images, drawChip?.el ?? null].filter((e): e is HTMLButtonElement => e !== null));
     // "↵ to send" at the row's end (computers: a phone's keyboard has its own Send).
     if (!phone) f.switches.append(f.enterHint);
     this.composerDraw = drawChip;
     renderShot();
     capP.then(guard('sheet', (c: Capture | null) => {
-      cap = c;
       if (this.composer !== box_) return;
-      // The capture failed (or the page moved first): no screenshot to review.
+      // The capture failed (or the page moved first): no screenshot to send.
       if (!c && shots) {
         shotChip.el.disabled = true;
         shotChip.set(false);
@@ -3775,50 +3686,14 @@ class Session {
       }
       pop = sentWithPopover({ anchor: f.more, layer: this.layer, items: sentWith, onClose: () => void (pop = null) });
     };
-    // The screenshot review (Hide, Draw), Remove at the bottom, and Remove asks first.
-    const openReview = (): void => {
+    // Screenshot: off sends the comment without it, on puts it back. No question either way.
+    const toggleShot = (): void => {
       closePop();
-      if (!shots) return;
-      if (removed) {
-        // "Screenshot removed. Add it back": it's back, and that's said.
-        removed = false;
-        renderShot();
-        this.announce(SHOT_TEXT.addedBack);
-        return;
-      }
-      ctx.emit('screenshotReviewed');
-      pop = shotReview({
-        layer: this.layer,
-        anchor: box_,
-        thumb: cap ? thumbnail(cap, 308) : null,
-        onHide: () => this.hidePart(),
-        onDraw: this.canDraw ? () => this.toggleDrawing() : null,
-        onRemove: () => askRemove(),
-        onClose: () => {
-          pop = null;
-          shotChip.el.focus({ preventScroll: true });
-        },
-      });
-    };
-    const askRemove = (): void => {
-      ctx.emit('screenshotRemoveAsked');
-      pop = removeConfirm({
-        layer: this.layer,
-        anchor: phone ? null : box_.getBoundingClientRect(),
-        onChoose: (c) => {
-          pop = null;
-          if (c === 'remove') {
-            removed = true;
-            ctx.emit('screenshotRemoved');
-            renderShot();
-            text.focus({ preventScroll: true });
-          } else {
-            ctx.emit('screenshotRemoveCancelled', { via: c === 'hide_part' ? 'hide_part' : 'keep' });
-            if (c === 'hide_part') this.hidePart();
-            else shotChip.el.focus({ preventScroll: true });
-          }
-        },
-      });
+      if (!shots || shotChip.el.disabled) return;
+      removed = !removed;
+      renderShot();
+      ctx.emit(removed ? 'screenshotRemoved' : 'screenshotAddedBack');
+      this.announce(removed ? SHOT_TEXT.removed : SHOT_TEXT.addedBack);
     };
     // Similar feedback: one line with its upvote, once there's a match (from 12 characters).
     const similar = safe(() => createSimilar({ ctx, screen: () => this.screenName(), container: f.similarBox, onResize: () => place() }));
@@ -3866,6 +3741,17 @@ class Session {
         at.regions = safe(() => markRegions(marks, ctx.host, pageTop)) ?? [];
       }
       const images = tray?.images() ?? [];
+      // Updates offered after Send: covered, none yet, online, not asked off. The comment then goes
+      // without them, and Get updates turns them on for it.
+      // Someone known to get none yet (My feedback says so, or the plan has none) goes without, and
+      // is offered them when it may. Not known yet (still asking, or the answer failed): no offer,
+      // and the comment goes as before, so someone who gets emails already keeps them.
+      this.nextOffer = false;
+      if (!resume && covered && this.getsUpdates !== null && this.getsUpdates !== undefined) {
+        const none = this.getsUpdates === false;
+        this.nextOffer = none && !browserOffline() && offerAllowed();
+        updates = !none;
+      }
       const snap: SendSnap = {
         comment,
         p: own,
@@ -4005,8 +3891,6 @@ class Session {
       const pt = this.dropPoint(drop);
       const r = drop.el?.isConnected && drop.outlineEl ? drop.el.getBoundingClientRect() : null;
       positionComposer(box_, pt, r, this.barH, drop.drawn === true);
-      // The Updates popover follows its switch (the field follows its pin as the page scrolls).
-      if (updatesPop) updatesPop.place?.();
     };
     this.placeComposer = place;
     // The pin moves before Send (computers): dragged, it carries the field and the element's outline;
@@ -4256,7 +4140,8 @@ class Session {
     this.held = held;
     // Prepared and kept in the outbox now (the outbox's unsent store covers the hold); sent on commit only.
     this.go(this.runJob(job, s, gate));
-    this.showSent(named);
+    this.showSent(named, this.nextOffer ? job : null);
+    this.nextOffer = false;
     // Focus goes back to the pin (the field's own, now yours).
     this.focusPin(job.pin.id);
     // With the samples on, the first Send gets the sample 🔥 and reply (on screen only; the
@@ -4297,7 +4182,9 @@ class Session {
     // The toast closing with the focus on it (Undo, ✕): the focus goes to the sent pin, not the page.
     const hadFocus = !this.ended && this.toastHasFocus();
     // The toast goes with the hold: the upload runs out of sight (nothing changes when pintiv answers).
-    this.closeSentToast();
+    // With the updates offer it stays its time, without Undo.
+    if (this.offer && this.sentToast) this.sentToast.el.querySelector('.pv-tundo:not(.pv-offer-b)')?.remove();
+    else this.closeSentToast();
     const { ctx } = this;
     const s = held.snap;
     // The thumbnails' object URLs: the blobs go on in the send.
@@ -4381,6 +4268,8 @@ class Session {
       this.sentNote = null;
     }
     this.sentToast = null;
+    // Undo closes the updates offer with its notice (nothing sent, nothing to turn on).
+    this.offer = null;
     clearTimeout(this.noteTimer);
     // Nothing is sent: its job takes it out of the outbox and lets its lease go.
     held.decide(false);
@@ -4426,14 +4315,14 @@ class Session {
    * was): online drawn as the design (no ✕); offline, the saved line with Undo and ✕. The upload and
    * its retries then run out of sight. Done stays the pintiv button's.
    */
-  private showSent(named: string | null = null): void {
+  private showSent(named: string | null = null, offerFor: SendJob | null = null): void {
     this.closeSentToast();
     const offline = browserOffline();
     this.sentToast = safe(() =>
       sentToast({
         layer: this.layer,
         online: !offline,
-        ...(offline ? {} : { flow: true }),
+        ...(offline ? {} : { flow: true, ...(this.phone ? { text: TOAST_TEXT.sentPhone } : {}) }),
         onUndo: () => this.undo(),
         // ✕: Undo is gone, so the held send goes now; focus back on that pin.
         onDismiss: () => {
@@ -4446,20 +4335,99 @@ class Session {
       }),
     );
     this.sentNote = this.sentToast?.el ?? null;
+    const toastEl = this.sentNote;
+    if (offerFor && toastEl) safe(() => this.addOffer(toastEl, offerFor));
     if (this.live) {
       this.live.textContent = '';
       const on = named ? SEND_TEXT.noteOn(named) : null;
       this.live.textContent = offline ? (on ? `${OFFLINE_TEXT.saved} ${on}` : OFFLINE_TEXT.saved) : on ? `${SEND_TEXT.note}: ${on}` : SEND_TEXT.note;
+      // The offer is said too (it's there about 8 seconds).
+      if (this.offer) this.live.textContent += `. ${UPDATES_TEXT.offer}`;
     }
     // The tip gives way to the toast (it sits where the toast does).
     safe(() => this.fadeTip(true));
     this.pins?.schedule();
-    this.noteTimer = window.setTimeout(guard('sheet', () => this.closeSentToast()), SENT_NOTE_MS);
+    this.noteTimer = window.setTimeout(guard('sheet', () => this.closeSentToast()), this.offer ? OFFER_NOTE_MS : SENT_NOTE_MS);
+  }
+
+  /**
+   * The Sent notice's second line: "Want to hear back?" with Get updates, which turns update
+   * emails on for this comment (once it's in: `PUT …/updates`) and says so. Doing nothing lets it
+   * go with the notice: ignored 3 times, it isn't offered for 30 days.
+   */
+  private addOffer(toast: HTMLElement, job: SendJob): void {
+    const { ctx } = this;
+    const take = h('button', { type: 'button', class: 'pv-tundo pv-offer-b', 'data-pintiv': 'updates-offer-take' }, UPDATES_TEXT.take);
+    const row = h('div', { class: 'pv-offer', 'data-pintiv': 'updates-offer' }, h('span', {}, UPDATES_TEXT.offer), take);
+    toast.dataset.offer = 'true';
+    toast.append(row);
+    const offer: { job: SendJob; taken: boolean } = (this.offer = { job, taken: false });
+    ctx.emit('updatesOfferShown');
+    take.addEventListener('click', guard('sheet', () => {
+      if (offer.taken) return;
+      offer.taken = true;
+      ctx.emit('updatesOfferTaken');
+      // The button goes with its line: the focus, when it was there, goes back to the pin.
+      const had = (take.getRootNode() as ShadowRoot | Document).activeElement === take;
+      const say = (t: string): void => {
+        row.replaceChildren(h('span', { role: 'status' }, t));
+        this.announce(t);
+      };
+      say(UPDATES_TEXT.taken);
+      if (had) this.focusPin(job.pin.id);
+      void this.waitId(job, true)
+        .then((id) => (id ? api.setUpdates(ctx, id, true) : null))
+        .then((r) => {
+          if (r?.ok) {
+            // Taken: the count starts again, and they get updates now (no offer next time).
+            offerSeen(true);
+            this.getsUpdates = true;
+            return;
+          }
+          // Undone (nothing was sent): nothing failed.
+          if (job.over) return;
+          ctx.emit('updatesOfferFailed');
+          if (row.isConnected) say(UPDATES_TEXT.failed);
+        })
+        .catch(() => undefined);
+    }));
+  }
+
+  /** The site gives pintiv this person's email for updates (the newest config, the token now). */
+  private coveredNow(): boolean {
+    return (safe(() => appUpdates(this.ctx.latest?.() ?? this.ctx.config, tokenOf(this.ctx.headers()))) ?? null) !== null;
+  }
+
+  /** Whether this person gets update emails already (any of their feedback has them on): asked once a session. */
+  private loadGetsUpdates(): void {
+    if (this.getsUpdates !== undefined) return;
+    this.getsUpdates = null;
+    const who = this.who;
+    const mine = (): boolean => who === this.who && this.getsUpdates === null;
+    void (async () => {
+      const r = await api.myFeedback(this.ctx);
+      // An answer for someone else (identify() since) is dropped.
+      if (!mine()) return;
+      // The plan has no My feedback (403 feature_off): none known, so they're offered them.
+      // Failed: not known this time, asked again the next time the field opens.
+      if (!r.ok) return void (this.getsUpdates = r.featureOff ? false : undefined);
+      if (r.value.some((i) => i.updates === true)) return void (this.getsUpdates = true);
+      // None on the list: what they archived before counts too (My feedback lists it again).
+      const a = await api.archivedFeedback(this.ctx);
+      if (mine()) this.getsUpdates = a.ok ? a.value.some((i) => i.updates === true) : undefined;
+    })().catch(() => void (mine() && (this.getsUpdates = undefined)));
   }
 
   /** The send toast goes (Undo, its time, a new pin, the end), whoever's it was. */
   private closeSentToast(): void {
     clearTimeout(this.noteTimer);
+    // An offer left alone went with its notice: ignored.
+    const o = this.offer;
+    this.offer = null;
+    if (o && !o.taken) {
+      offerSeen(false);
+      this.ctx.emit('updatesOfferIgnored');
+    }
     this.sentToast?.close();
     this.sentToast = null;
     if (this.sentNote) {
@@ -5286,21 +5254,6 @@ function centerBox(box: HTMLElement): void {
   const ht = box.offsetHeight || 240;
   box.style.left = `${Math.max(8, Math.round((innerWidth - w) / 2))}px`;
   box.style.top = `${Math.max(8, Math.round((innerHeight - ht) / 2))}px`;
-}
-
-function thumbnail(cap: Capture, width = 104): HTMLCanvasElement {
-  const c = h('canvas', { class: 'pv-thumb', 'aria-hidden': 'true' });
-  c.width = width;
-  // The screenshot review shows it whole, at its own shape; the small one is cropped.
-  c.height = width > 104 ? Math.max(1, Math.round((width * cap.canvas.height) / Math.max(1, cap.canvas.width))) : 68;
-  const g = c.getContext('2d');
-  if (g) {
-    const s = Math.max(c.width / cap.canvas.width, c.height / cap.canvas.height);
-    const w = cap.canvas.width * s;
-    const hh = cap.canvas.height * s;
-    g.drawImage(cap.canvas, (c.width - w) / 2, (c.height - hh) / 2, w, hh);
-  }
-  return c;
 }
 
 /** How far the dropped pin reaches above its point: its 32 px and its 2 px edge (styles.ts's .pv-pin). */

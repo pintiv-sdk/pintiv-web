@@ -3,6 +3,8 @@
 // - The one-line field beside the pin: it grows to 4 lines, then scrolls; Send (↑) sits
 //   inside it. Once there's text, a row of small switches shows: Screenshot, Images, Draw,
 //   Updates. "Sent with it" moved under ⋯ beside the field, and the hint into the bar.
+// - On a phone: a sheet on the keyboard with a grab handle, the field, then the switches as text
+//   links (Images first) with a Send button at the row's end.
 // - The screenshot is always on, not a switch: its chip opens the review (Hide, Draw), with
 //   Remove at the bottom; Remove asks first, and Keep it is the default (Enter and Esc keep it).
 // - Send: the field closes at once and a dark toast at the bottom centre says "Sent", with
@@ -12,7 +14,7 @@
 // be tested on their own. Nothing here throws into the page: every handler is wrapped, and what one
 // throws goes to diagnostics.ts.
 import { guard } from './diagnostics.ts';
-import { h, icon, trapFocus } from './dom.ts';
+import { h, icon } from './dom.ts';
 import { ICON_CLOSE, ICON_SEND } from './icons.ts';
 import { ICON_CLOUD_OFF, OFFLINE_TEXT } from './offline.ts';
 import type { Icon } from '../shared/svg.ts';
@@ -29,9 +31,7 @@ export const FIELD_TEXT = {
   label: 'Your feedback',
   send: 'Send',
   screenshot: 'Screenshot',
-  screenshotLabel: 'Review the screenshot',
   noScreenshot: 'No screenshot',
-  removedShot: 'No screenshot',
   images: (n: number): string => (n > 0 ? `Images ${n}/3` : 'Images'),
   imagesLabel: 'Add images',
   draw: 'Draw',
@@ -40,21 +40,6 @@ export const FIELD_TEXT = {
   updatesLabel: 'Get updates on this by email',
   more: 'Sent with it',
   sentWith: 'Sent with it',
-  // The screenshot review.
-  reviewTitle: 'Screenshot',
-  reviewLabel: 'The screenshot sent with your comment',
-  hide: 'Hide',
-  hideLabel: 'Hide part of the screenshot',
-  remove: 'Remove',
-  removeLabel: 'Remove the screenshot',
-  closeReview: 'Close the screenshot review',
-  // The remove-screenshot confirm, the design's text.
-  confirmTitle: 'Send without the screenshot?',
-  confirmBody:
-    'The team won’t see the screen you’re commenting on, which makes it much harder to fix. To keep something private, hide just that part.',
-  removeAnyway: 'Remove anyway',
-  hidePart: 'Hide part',
-  keep: 'Keep it',
   // The tools row's end: Enter sends (Shift+Enter adds a line).
   enterHint: '↵ to send',
 } as const;
@@ -65,6 +50,8 @@ export const FIELD_TEXT = {
  */
 export const TOAST_TEXT = {
   sent: 'Sent',
+  /** On a phone: a tap on the page drops the next pin. */
+  sentPhone: 'Sent. Tap anywhere for another.',
   undo: 'Undo',
   undoLabel: 'Undo: reopen your comment',
   dismiss: 'Dismiss',
@@ -195,7 +182,8 @@ export function fieldParts(o: { phone: boolean; hasImages: () => boolean; onMore
     'aria-describedby': 'pv-field-hint',
     enterkeyhint: 'send',
   });
-  const send = h('button', { type: 'button', class: 'pv-send pv-fsend', 'aria-label': FIELD_TEXT.send, disabled: true, 'data-pintiv': 'send' }, icon(ICON_SEND));
+  // On a phone, Send is a button with its word, at the end of the switches' row under the field.
+  const send = h('button', { type: 'button', class: 'pv-send pv-fsend', 'aria-label': FIELD_TEXT.send, disabled: true, 'data-pintiv': 'send' }, o.phone ? FIELD_TEXT.send : icon(ICON_SEND));
   const more = h('button', { type: 'button', class: 'pv-fmore', 'aria-label': FIELD_TEXT.sentWith, 'aria-haspopup': 'dialog', 'aria-expanded': 'false', 'data-pintiv': 'field-more' }, icon(ICON_MORE));
   more.addEventListener('click', guard('sheet', () => o.onMore()));
   const trayBox = h('div', { class: 'pv-ftray' });
@@ -205,7 +193,7 @@ export function fieldParts(o: { phone: boolean; hasImages: () => boolean; onMore
   const el = h(
     'div',
     {
-      // On a phone, the dock that rides on the keyboard (dock.ts): no sheet, no grab handle.
+      // On a phone, the sheet that rides on the keyboard (dock.ts), with a grab handle.
       class: o.phone ? 'pv-composer pv-field pv-dock' : 'pv-composer pv-field',
       role: 'dialog',
       tabindex: -1,
@@ -213,9 +201,10 @@ export function fieldParts(o: { phone: boolean; hasImages: () => boolean; onMore
       'aria-label': 'Add a comment',
       'data-pintiv': 'composer',
     },
-    h('div', { class: 'pv-frow' }, text, more, send),
+    o.phone && h('div', { class: 'pv-grab', 'aria-hidden': 'true' }),
+    h('div', { class: 'pv-frow' }, text, more, !o.phone && send),
     trayBox,
-    switches,
+    o.phone ? h('div', { class: 'pv-ftools' }, switches, send) : switches,
     err,
     similarBox,
     h('span', { id: 'pv-field-hint', class: 'pv-sr' }, 'Enter to send, Shift+Enter for a new line, Escape to cancel.'),
@@ -296,125 +285,6 @@ export function sentWithPopover(o: { anchor: HTMLElement; layer: HTMLElement; it
   }));
   el.focus({ preventScroll: true });
   return { el, close, place: guard('sheet', place) };
-}
-
-/**
- * The screenshot's review, opened from the Screenshot chip: the screenshot with Hide and
- * Draw, and Remove at the bottom. `thumb` is a canvas of the drop's viewport capture (or null while
- * it's taken).
- */
-export function shotReview(o: {
-  layer: HTMLElement;
-  anchor: HTMLElement;
-  thumb: HTMLCanvasElement | null;
-  onHide: () => void;
-  onDraw: (() => void) | null;
-  onRemove: () => void;
-  onClose: () => void;
-}): Popover {
-  const close = h('button', { type: 'button', class: 'pv-x pv-rx', 'aria-label': FIELD_TEXT.closeReview }, icon(ICON_CLOSE));
-  const hide = h('button', { type: 'button', class: 'pv-rbtn', 'aria-label': FIELD_TEXT.hideLabel, 'data-pintiv': 'review-hide' }, FIELD_TEXT.hide);
-  const draw = o.onDraw ? h('button', { type: 'button', class: 'pv-rbtn', 'aria-label': FIELD_TEXT.drawLabel, 'data-pintiv': 'review-draw' }, FIELD_TEXT.draw) : null;
-  const remove = h('button', { type: 'button', class: 'pv-rremove', 'aria-label': FIELD_TEXT.removeLabel, 'data-pintiv': 'review-remove' }, FIELD_TEXT.remove);
-  const shot = o.thumb ?? h('div', { class: 'pv-rshot pv-rwait', 'aria-hidden': 'true' });
-  shot.classList.add('pv-rshot');
-  const el = h('div', { class: 'pv-review', role: 'dialog', 'aria-modal': 'true', 'aria-label': FIELD_TEXT.reviewLabel, 'data-pintiv': 'review' },
-    h('div', { class: 'pv-rhead' }, h('b', {}, FIELD_TEXT.reviewTitle), close),
-    shot,
-    h('div', { class: 'pv-rtools' }, hide, draw),
-    remove);
-  let closed = false;
-  const untrap = trapFocus(el);
-  const done = (): void => {
-    if (closed) return;
-    closed = true;
-    untrap();
-    el.remove();
-  };
-  const shut = (): void => {
-    if (closed) return;
-    done();
-    o.onClose();
-  };
-  close.addEventListener('click', guard('sheet', shut));
-  hide.addEventListener('click', guard('sheet', () => {
-    done();
-    o.onHide();
-  }));
-  draw?.addEventListener('click', guard('sheet', () => {
-    done();
-    o.onDraw?.();
-  }));
-  remove.addEventListener('click', guard('sheet', () => {
-    done();
-    o.onRemove();
-  }));
-  el.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
-    if (e.key !== 'Escape') return;
-    e.preventDefault();
-    e.stopPropagation();
-    shut();
-  }));
-  o.layer.append(el);
-  placeNear(el, o.anchor.getBoundingClientRect());
-  hide.focus({ preventScroll: true });
-  return { el, close: shut };
-}
-
-/** What the confirm's person chose. */
-export type ConfirmChoice = 'remove' | 'hide_part' | 'keep';
-
-/**
- * The remove-screenshot question: "Send without the screenshot?" Remove anyway (red text, left),
- * Hide part, and Keep it (the brand button, far right, the default: focused, and Enter and Esc
- * keep it).
- */
-export function removeConfirm(o: { layer: HTMLElement; anchor: DOMRect | null; onChoose: (c: ConfirmChoice) => void }): Popover {
-  const remove = h('button', { type: 'button', class: 'pv-cremove', 'data-pintiv': 'confirm-remove' }, FIELD_TEXT.removeAnyway);
-  const hide = h('button', { type: 'button', class: 'pv-chide', 'data-pintiv': 'confirm-hide' }, FIELD_TEXT.hidePart);
-  const keep = h('button', { type: 'button', class: 'pv-ckeep', 'data-pintiv': 'confirm-keep' }, FIELD_TEXT.keep);
-  const el = h('div', {
-    class: 'pv-confirm',
-    role: 'alertdialog',
-    'aria-modal': 'true',
-    'aria-labelledby': 'pv-confirm-t',
-    'aria-describedby': 'pv-confirm-b',
-    'data-pintiv': 'confirm',
-  },
-  h('p', { class: 'pv-confirm-t', id: 'pv-confirm-t' }, FIELD_TEXT.confirmTitle),
-  h('p', { class: 'pv-confirm-b', id: 'pv-confirm-b' }, FIELD_TEXT.confirmBody),
-  h('div', { class: 'pv-confirm-btns' }, remove, h('span', { class: 'pv-confirm-gap' }), hide, keep));
-  const scrim = h('div', { class: 'pv-scrim pv-cscrim', 'data-pintiv': 'confirm-scrim' });
-  let closed = false;
-  const untrap = trapFocus(el);
-  const choose = (c: ConfirmChoice): void => {
-    if (closed) return;
-    closed = true;
-    untrap();
-    el.remove();
-    scrim.remove();
-    o.onChoose(c);
-  };
-  remove.addEventListener('click', guard('sheet', () => choose('remove')));
-  hide.addEventListener('click', guard('sheet', () => choose('hide_part')));
-  keep.addEventListener('click', guard('sheet', () => choose('keep')));
-  // Clicking outside is Keep it too: nothing is lost by accident.
-  scrim.addEventListener('click', guard('sheet', () => choose('keep')));
-  el.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
-    if (e.isComposing) return;
-    // Esc keeps it; Enter keeps it unless another button has the focus (then that button's own).
-    const focused = (el.getRootNode() as Document | ShadowRoot).activeElement;
-    if (e.key === 'Escape' || (e.key === 'Enter' && (focused === keep || !el.contains(focused) || focused === el))) {
-      e.preventDefault();
-      e.stopPropagation();
-      choose('keep');
-    }
-  }));
-  o.layer.append(scrim, el);
-  if (o.anchor) placeNear(el, o.anchor);
-  else el.classList.add('pv-centered');
-  keep.focus({ preventScroll: true });
-  return { el, close: () => choose('keep') };
 }
 
 /** Places a popover under `r` (above when there's no room), kept on screen. */
@@ -499,33 +369,19 @@ export const FIELD_CSS = `
 .pv-chip2:hover{background:var(--pv-soft)}
 .pv-chip2[data-on=true]{background:var(--pv-soft);color:var(--pv-link)}
 .pv-layer .pv-chip2[data-on=true]{color:var(--pv-link)}
-.pv-chip2:focus-visible,.pv-fmore:focus-visible,.pv-rbtn:focus-visible,.pv-rremove:focus-visible,.pv-cremove:focus-visible,.pv-chide:focus-visible,.pv-ckeep:focus-visible,.pv-tundo:focus-visible,.pv-tx:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
+.pv-chip2[data-pintiv=chip-screenshot][data-on=false]:not(:disabled) span:last-child{text-decoration:line-through}
+.pv-chip2:focus-visible,.pv-fmore:focus-visible,.pv-cremove:focus-visible,.pv-ckeep:focus-visible,.pv-tundo:focus-visible,.pv-tx:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-field .pv-err{margin:0 16px 10px}
 .pv-fsim .pv-sim{padding:10px 12px 10px 18px}
 .pv-fsim .pv-sim-title,.pv-fsim .pv-sim-meta,.pv-fsim .pv-sim-item~.pv-sim-item{display:none}
 .pv-fsim .pv-sim-text{font-weight:400;font-size:13px;color:var(--pv-muted);-webkit-line-clamp:1;line-clamp:1}
 .pv-fsim .pv-sim-text::before{content:"Similar: "}
-.pv-fpop,.pv-review,.pv-confirm{position:fixed;background:var(--pv-surface);color:var(--pv-ink);border-radius:16px;box-shadow:var(--pv-shadow);pointer-events:auto;z-index:6;animation:pv-pop .14s ease-out}
+.pv-fpop{position:fixed;background:var(--pv-surface);color:var(--pv-ink);border-radius:16px;box-shadow:var(--pv-shadow);pointer-events:auto;z-index:6;animation:pv-pop .14s ease-out}
 .pv-fpop{padding:12px 16px;max-width:300px;font-size:13px;color:var(--pv-muted)}
 .pv-fpop-t{margin:0 0 6px;font-weight:600;color:var(--pv-ink)}
 .pv-fpop ul{margin:0;padding:0 0 0 16px}
-.pv-review{width:340px;max-width:calc(100vw - 16px);padding:12px 16px 14px}
-.pv-rhead{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-.pv-rx{width:28px;height:28px}
-.pv-rshot{display:block;width:100%;height:auto;max-height:200px;object-fit:contain;border-radius:8px;border:1px solid var(--pv-line);background:var(--pv-line)}
-.pv-rwait{height:160px}
-.pv-rtools{display:flex;gap:8px;margin:10px 0}
-.pv-rbtn,.pv-chide{all:unset;box-sizing:border-box;height:36px;padding:0 14px;border-radius:10px;background:var(--pv-tile);font-weight:500;cursor:pointer;line-height:36px}
-.pv-rremove,.pv-cremove{all:unset;box-sizing:border-box;cursor:pointer;color:#c4231c;font-weight:500;height:36px;line-height:36px;padding:0 10px;border-radius:10px}
-.pv-rremove{display:block;width:100%;text-align:center;border-top:1px solid var(--pv-line);border-radius:0;padding-top:4px}
-.pv-layer .pv-rremove,.pv-layer .pv-cremove{color:#c4231c}
-.pv-cscrim{background:rgba(4,8,56,.18);z-index:6}
-.pv-confirm{width:420px;max-width:calc(100vw - 16px);padding:20px 20px 16px;z-index:7}
-.pv-confirm.pv-centered{left:50%;top:50%;transform:translate(-50%,-50%)}
-.pv-confirm-t{margin:0 0 10px;font-size:17px;font-weight:650}
-.pv-confirm-b{margin:0 0 16px;color:var(--pv-muted);font-size:14px;line-height:1.45}
-.pv-confirm-btns{display:flex;align-items:center;gap:8px}
-.pv-confirm-gap{flex:1}
+.pv-cremove{all:unset;box-sizing:border-box;cursor:pointer;color:#c4231c;font-weight:500;height:36px;line-height:36px;padding:0 10px;border-radius:10px}
+.pv-layer .pv-cremove{color:#c4231c}
 .pv-ckeep{all:unset;box-sizing:border-box;height:40px;padding:0 16px;border-radius:10px;background:var(--pv-blue);color:var(--pv-on,#fff);font-weight:600;cursor:pointer;line-height:40px}
 .pv-layer .pv-ckeep{color:var(--pv-on,#fff)}
 .pv-sent{position:fixed;left:0;right:0;bottom:64px;margin:0 auto;width:max-content;max-width:calc(100vw - 16px);display:flex;align-items:center;gap:8px;padding:6px 8px 6px 18px;border-radius:12px;background:#040838;color:#fff;font-weight:500;box-shadow:var(--pv-shadow);pointer-events:auto;z-index:6;animation:pv-pop .16s ease-out}
@@ -539,6 +395,7 @@ export const FIELD_CSS = `
 .pv-sent[data-flow] .pv-tundo{position:relative;height:25px;padding:4px 10px;border-radius:7px;font-size:13px;font-weight:500;line-height:17px}
 .pv-sent[data-flow] .pv-tundo::after{content:"";position:absolute;inset:-8px -10px -8px -6px}
 .pv-layer .pv-sent,.pv-layer .pv-tundo,.pv-layer .pv-tx{color:#fff}
-@media (prefers-color-scheme:dark){.pv-fsend[disabled]{background:#4a4860}.pv-layer .pv-rremove,.pv-layer .pv-cremove{color:#ff8a80}}
+@media (max-width:600px) and (pointer:coarse){.pv-sent[data-flow]{gap:10px;min-height:48px;padding:10px 14px;border-radius:10px;background:#07093a;font-size:15px;line-height:22px}.pv-sent[data-flow] .pv-tundo{height:auto;min-height:28px;padding:4px 10px;background:#2b2e63;font-size:14px;font-weight:600;line-height:20px}}
+@media (prefers-color-scheme:dark){.pv-fsend[disabled]{background:#4a4860}.pv-layer .pv-cremove{color:#ff8a80}}
 .pv-fpop:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 `;

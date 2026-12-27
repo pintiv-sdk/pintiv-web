@@ -58,7 +58,18 @@ export function trapFocus(box: HTMLElement, extra: () => HTMLElement[] = () => [
     // The innermost trap decides; an outer one (pin mode's) must not move focus again.
     e.stopPropagation();
     // getClientRects, not offsetParent: fixed-position items (the stage) have no offsetParent.
-    const own = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => !el.hidden && el.getClientRects().length > 0);
+    // A radio group is one stop (its checked radio, else its first), as the browser's Tab has it; an
+    // element kept in place but invisible (visibility: hidden) is none.
+    const groups = new Set<string>();
+    const radios = Array.from(box.querySelectorAll<HTMLInputElement>('input[type=radio]'));
+    const own = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => {
+      if (el.hidden || el.getClientRects().length === 0 || getComputedStyle(el).visibility === 'hidden') return false;
+      if (!(el instanceof HTMLInputElement) || el.type !== 'radio' || !el.name) return true;
+      const checked = radios.find((r) => r.name === el.name && r.checked);
+      if (checked ? checked !== el : groups.has(el.name)) return false;
+      groups.add(el.name);
+      return true;
+    });
     const items = [...own, ...outside()];
     const first = items[0];
     const last = items[items.length - 1];

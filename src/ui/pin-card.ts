@@ -95,9 +95,8 @@ function message(author: Author, as: 'comment' | 'reply', text: string, createdA
 export function cardMessages(o: CardOptions): HTMLElement[] {
   const now = o.now ?? Date.now();
   const t = o.thread ?? null;
-  // Your own feedback's card has no upvote box (an upvote on your own adds nothing); others' keep theirs.
-  const mine = t ? t.author === 'you' : o.pin.mine;
-  const up = mine ? null : upvoteBox({ count: t ? t.upvotes : o.pin.upvotes, upvoted: t ? t.upvoted : o.pin.upvoted, interactive: false });
+  // The upvote box on every card; on your own feedback it reads as text and never shows as upvoted.
+  const up = upvoteBox({ count: t ? t.upvotes : o.pin.upvotes, upvoted: t ? t.upvoted : o.pin.upvoted, interactive: false, mine: t ? t.author === 'you' : o.pin.mine });
   const own: Author = o.pin.mine ? 'you' : 'tester';
   const first = message(t ? t.author : own, 'comment', t ? t.comment : o.pin.preview, t ? t.createdAt : o.pin.createdAt, now, t ? t.reactions : o.pin.reactions, up, t ? t.byline : o.pin.byline);
   return [first, ...(t?.replies ?? []).map((r) => message(r.author, 'reply', r.text, r.createdAt, now, r.reactions, null, r.byline))];

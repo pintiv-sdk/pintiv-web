@@ -3,6 +3,82 @@
 All notable changes to the pintiv web SDK (`@pintiv/web` on npm). Versions follow
 [Semantic Versioning](https://semver.org); before 1.0.0, a minor version may change the public API.
 
+## [0.8.1] - 2026-12-27
+
+### Added
+
+- Report and Hide on someone else's feedback or reply (the thread's ⋯): "What's wrong with it?"
+  with four reasons, then "Reported. You won't see it again." with Undo; "Hide everything from
+  <name>?" ("this person" without a name), then the same notice with Undo. What's reported or hidden
+  goes for that person at once. My feedback's last row, "Hidden people" with how many, lists them,
+  each with Show again. It loads from `pintiv-moderation.js` the first time it's needed. Counts
+  only: `reportStarted`, `feedbackReported` (`on`, `reason`), `reportUndone`, `reportFailed`,
+  `hidePersonStarted`, `personHidden`, `personHideUndone`, `personHideFailed`, `hiddenPeopleShown`
+  and `hiddenPeopleOpened` (`count`), `personShownAgain`, `personShowAgainFailed`.
+- Updates offered after Send, for someone your site's identity token gives an email for and who gets
+  none yet: the Sent notice becomes a card with "Want to hear back?" and Get updates, which turns
+  update emails on for that comment ("You'll get updates by email."). About 8 seconds, never
+  offline or on a reply; ignored 3 times in a row, not offered for 30 days. While pintiv can't tell
+  whether they get updates already, it doesn't offer. The thread of their own feedback has a bell
+  to turn them on or off. Counts only: `updatesOfferShown`, `updatesOfferTaken`,
+  `updatesOfferIgnored`, `updatesOfferFailed`, `updatesBellShown`, `updatesBellToggled` (`on`),
+  `updatesBellFailed`.
+
+### Changed
+
+- The comment field has no Updates switch any more (and no "Updates go to …" popover):
+  `updatesToggled` and `updatesPopoverShown` are no longer sent.
+- No Archive on people's own feedback: the thread's ⋯ has Edit and Delete only, and My feedback
+  has no Archived list, Restore or "Archived" toast. Anything archived with an older version shows
+  in My feedback again, with the rest. `feedbackArchived` and `feedbackRestored` are no longer sent.
+- My feedback's items show the status (or "Fixed Dec 18" once it's fixed, "Released Dec 18" for
+  an idea) and when they were sent, then one line at most: "1 new reply", "Does it work for you?"
+  for a fixed one, or else the team's latest reply, quoted (from servers that send it). On a phone,
+  its sheet closes with ✕ at the top right.
+- The comment field's Screenshot is a switch: one click turns it off (the word stays, struck
+  through) and one click turns it back on, for that comment only. "Send without the screenshot?"
+  and the screenshot review are gone, with `screenshotReviewed`, `screenshotRemoveAsked` and
+  `screenshotRemoveCancelled`; turning it back on sends `screenshotAddedBack`.
+- Types: the events no longer sent (`screenshotReviewed`, `screenshotRemoveAsked`,
+  `screenshotRemoveCancelled`, `updatesToggled`, `updatesPopoverShown`, `feedbackArchived`,
+  `feedbackRestored`) keep their names in `PintivEvent`, and their old `from` and `via` values stay,
+  so code that names them still compiles.
+- A reply that fails after its thread closed shows a notice above the pintiv button, with Open
+  (that thread, opening pintiv first when it's closed) and ✕, until one is pressed
+  (`replyNoticeShown`, `replyNoticeOpened`, `replyNoticeClosed`).
+- "Is this fixed for you?" asks "The team changed this in 3.3. Does it work for you?" with "Yes, it
+  works" and "Not yet" only; ✕, Esc or a click outside still mean "not now", as before. "Not yet"
+  asks "What's missing?", and Yes thanks with "Thanks! The team will see that it works."
+- "Not yet" shows the screen that goes with the reply under "Attach this screen" ("This is what
+  the team gets"), with "Hide something": pin mode's drawing with Hide picked, Done back to the
+  preview with the boxes on it. The boxes are burned into the image before upload, and only that
+  copy is sent or kept (`reporterAskPreviewShown`, `reporterAskHideOpened`, `reporterAskAreaHidden`
+  with `count`, `reporterAskPreviewFailed`). It loads from `pintiv-ask-preview.js` the first time.
+- Your own feedback's upvote box shows in its thread and on its hover card, with other people's
+  count (0 until someone upvotes), never as upvoted, and isn't a button: a click does nothing.
+- On a phone: the comment sheet has a grab handle, a taller field and text links (Images,
+  Screenshot, Draw) with a Send button; the Sent toast reads "Sent. Tap anywhere for another.";
+  a thread's sheet leaves the page undimmed and closes with a swipe down (`sheetSwipedDown`).
+- A reply that didn't send says "Couldn't send. Try again." in red under the field, as designed.
+
+### Fixed
+
+- A reply is posted once. Each reply carries one `Idempotency-Key`, made at its first Send and
+  sent again with every Send of the same text and images (a new one when they change), so a reply
+  sent again after a lost connection is never posted twice. The answer to "Is this fixed for you?"
+  does the same, also when it's sent later from the saved queue. A key the server already has
+  (`409 idempotency_key_reused`) counts as sent, never as "Try again", but only for a key the same
+  person already sent with that same reply; for anyone else it's a failure, and the next Send gets
+  a new key.
+- A reply typed and not sent is kept, in memory only, for its thread and its person: closing the
+  thread, opening another pin or pressing Esc doesn't lose it, and it's back when the thread opens
+  again. A reply that fails after its thread closed says so ("Your reply wasn't sent. It's kept in
+  its thread to send again.") and stays in its thread's box. Kept replies are forgotten on
+  `reset()`, when someone else signs in, and when feedback is turned off (`isEnabled = false`, or
+  the project's settings). A person whose identity token pintiv can't read (not a JWT, or no `sub`)
+  is told apart by the token itself: their text is kept while the token stays the same, and each
+  other token is another person.
+
 ## [0.8.0] - 2026-12-25
 
 ### Privacy and consent

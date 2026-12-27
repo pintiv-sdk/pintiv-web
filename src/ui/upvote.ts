@@ -2,6 +2,9 @@
 // comment). Yours is outlined and tinted in brand; otherwise grey. It's the feedback's upvote (the
 // server's `upvotes`), never an emoji chip: a 👍 reaction is a chip of its own, a separate count. The thread's box is a
 // button; the hover card, the similar-feedback line and My feedback show the same look read-only.
+// On your own feedback the box is always there, in the not-upvoted look (never yours, whatever the
+// server says), with the server's count as it is; it isn't a button: plain text for screen readers
+// ("0 upvotes"), not focusable, and nothing happens on a tap.
 import type { Icon } from '../shared/svg.ts';
 import { h, icon } from './dom.ts';
 
@@ -26,26 +29,35 @@ export interface UpvoteBoxOptions {
   interactive: boolean;
   /** A smaller, inline version (one line: chevron then count) for lists. */
   compact?: boolean;
+  /** Your own feedback: read as text, never upvoted, never a button (`interactive` and `upvoted` ignored). */
+  mine?: boolean;
 }
 
 /** The box. Interactive: a <button> with aria-pressed; the caller wires the click. */
 export function upvoteBox(o: UpvoteBoxOptions): HTMLElement {
   const count = n0(o.count);
-  const cls = `pv-up${o.compact ? ' pv-up-sm' : ''}${o.upvoted ? ' pv-up-on' : ''}`;
-  const kids = [icon(ICON_CHEVRON, 'pv-ic pv-up-ch'), h('span', { class: 'pv-up-n' }, String(count))] as const;
+  const mine = o.mine === true;
+  const cls = `pv-up${o.compact ? ' pv-up-sm' : ''}${o.upvoted && !mine ? ' pv-up-on' : ''}`;
+  const kids = [icon(ICON_CHEVRON, 'pv-ic pv-up-ch'), h('span', { class: 'pv-up-n', 'aria-hidden': mine && 'true' }, String(count))] as const;
+  // Your own: the count as text for screen readers ("0 upvotes"), the figure shown hidden from them.
+  if (mine) return h('span', { class: cls, 'data-pintiv': 'upvote', 'data-mine': true }, ...kids, h('span', { class: 'pv-sr' }, UPVOTE_TEXT.votes(count)));
   if (o.interactive) {
     return h('button', { type: 'button', class: cls, 'aria-pressed': o.upvoted ? 'true' : 'false', 'aria-label': upvoteLabel(count, o.upvoted), 'data-pintiv': 'upvote' }, ...kids);
   }
   return h('span', { class: cls, role: 'img', 'aria-label': UPVOTE_TEXT.votes(count), 'data-pintiv': 'upvote' }, ...kids);
 }
 
-/** Updates a box in place (the count and whether it's yours). */
+/** Updates a box in place (the count and whether it's yours; on your own feedback's box, never upvoted). */
 export function setUpvoteBox(el: HTMLElement, count: number, upvoted: boolean): void {
   const c = n0(count);
-  el.classList.toggle('pv-up-on', upvoted);
+  const mine = el.hasAttribute('data-mine');
+  el.classList.toggle('pv-up-on', upvoted && !mine);
   const n = el.querySelector('.pv-up-n');
   if (n) n.textContent = String(c);
-  if (el instanceof HTMLButtonElement) {
+  if (mine) {
+    const sr = el.querySelector('.pv-sr');
+    if (sr) sr.textContent = UPVOTE_TEXT.votes(c);
+  } else if (el instanceof HTMLButtonElement) {
     el.setAttribute('aria-pressed', upvoted ? 'true' : 'false');
     el.setAttribute('aria-label', upvoteLabel(c, upvoted));
   } else {

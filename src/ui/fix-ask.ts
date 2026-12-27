@@ -1,8 +1,10 @@
 // "Is this fixed for you?" on the web: when the config serves an ask (`fixAsk`: a fix to one of
 // this person's own reports shipped, and they run that version), a card above the pintiv button asks
-// once: "Yes, it's fixed", "Still happening" or "Not now" (its ✕, Esc and a tap outside count as Not
-// now). Still happening turns the card into a short reply: optional text, and "Attach this
-// screen" (on by default: the viewport, masked as every screenshot is, Hide in screenshots included).
+// once: "Yes, it works" or "Not yet" (no Not now button: its ✕, Esc and a tap outside count as Not
+// now). Not yet turns the card into a short reply: optional text, and "Attach this
+// screen" (on by default: the viewport, masked as every screenshot is, Hide in screenshots included),
+// the screen shown under it before it's sent, with "Hide something" to cover parts of it
+// (split/ask-preview.ts, its own chunk: the boxes are burned into the pixels before upload).
 // Yes shows a thanks toast for 3 seconds.
 //
 // When: the card waits for the next moment it may show (checked every second, this page only):
@@ -25,10 +27,14 @@
 // reports: never in My feedback's "Waiting to send", the saved-report counts or the sent pill.
 //
 // Nothing here logs or counts the comment, the reply or the screenshot: the counts are
-// reporterAskShown, reporterAskAnswered (`answer`) and reporterAskDismissed.
+// reporterAskShown, reporterAskAnswered (`answer`) and reporterAskDismissed; the preview's are
+// reporterAskPreviewShown, reporterAskHideOpened, reporterAskAreaHidden (`count`) and
+// reporterAskPreviewFailed.
 import type { AskLink } from '../shared/types.ts';
 import { sheet } from '../shared/mark.ts';
 import { call, parseMyFeedback } from './api.ts';
+import { loadAskPreview } from './ask-preview-split.ts';
+import type { Preview } from './split/ask-preview.ts';
 import { brandingOf, forceTheme, schemed, schemeVars } from './brand.ts';
 import { captureViewport, releaseCanvas, toJpeg } from './capture.ts';
 import { guard, settle } from './diagnostics.ts';
@@ -36,24 +42,23 @@ import { h } from './dom.ts';
 import { HARD_CAP_BYTES } from './images.ts';
 import { pageVisible, pintivRoot, showPill } from './offline.ts';
 import { ANSWER_KEY, itemSize, offlineResult, outbox, whoOf, type OutboxItem } from './outbox.ts';
-import { IMAGE_CODES } from './submit.ts';
+import { IMAGE_CODES, idempotencyKey } from './submit.ts';
 import { tokenSub } from './updates.ts';
 
 /** The card's words (word for word; the web card names the version the fix shipped in, as the ask does). */
 export const ASK_TEXT = {
   title: 'Your feedback',
-  stillTitle: 'Still happening',
   sent: (date: string): string => `You sent this ${date}`,
-  question: (version: string): string => `The team fixed this in ${version}. Is it fixed for you?`,
-  yes: 'Yes, it’s fixed',
-  still: 'Still happening',
-  notNow: 'Not now',
+  question: (version: string): string => `The team changed this in ${version}. Does it work for you?`,
+  yes: 'Yes, it works',
+  /** The second answer, and the title of the reply it opens. */
+  still: 'Not yet',
   close: 'Close',
-  whatsWrong: 'What’s still wrong?',
+  whatsWrong: 'What’s missing?',
   attach: (version: string): string => `Attach this screen (${version})`,
   send: 'Send to the team',
   footnote: 'Your reply goes to your feedback’s thread. The team can answer you there.',
-  thanks: 'Thanks! The team will see that it’s fixed.',
+  thanks: 'Thanks! The team will see that it works.',
 } as const;
 
 /** How long the thanks toast shows. */
@@ -414,6 +419,8 @@ export async function keepAndSend(link: AskLink, ask: FixAsk, meta: Record<strin
     size: itemSize(meta, image),
     who: await whoOf(projectKey, headers),
     ask: ask.id,
+    // A new key for each answer (one without the screen is another answer): the same on every try of it.
+    answerKey: idempotencyKey(),
   };
   // Leased first (as a report's send is), so another tab's flush doesn't take it between keep and send.
   if (!o.lease(item.key)) return 'failed';
@@ -449,15 +456,13 @@ export const ASK_CSS = `
 .pv-ask-c{margin:0;font-size:14px;font-weight:500;line-height:20px;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;line-clamp:3;overflow:hidden}
 .pv-ask-m{margin:2px 0 0;color:var(--pv-muted);font-size:12px;line-height:17px}
 .pv-ask-m:empty{display:none}
-.pv-ask-ask{margin:0;font-size:17px;font-weight:600;line-height:24px}
-.pv-ask-row{display:flex;flex-wrap:wrap;gap:8px}
-.pv-ask-b{all:unset;box-sizing:border-box;flex:1 1 130px;min-height:47px;padding:13px 12px;white-space:nowrap;border-radius:12px;text-align:center;cursor:pointer;font-size:15px;font-weight:600;line-height:21px}
+.pv-ask-ask{margin:0;font-size:18px;font-weight:600;line-height:25px}
+.pv-ask-row{display:flex;flex-direction:column;gap:8px}
+.pv-ask-b{all:unset;box-sizing:border-box;min-height:47px;padding:13px 12px;white-space:nowrap;border-radius:12px;text-align:center;cursor:pointer;font-size:15px;font-weight:600;line-height:21px}
 .pv-ask-yes{background:var(--pv-blue);color:var(--pv-on)}
 .pv-ask-yes:hover{background:var(--pv-hover,#1d03c9);color:var(--pv-onh,var(--pv-on))}
 .pv-ask-still{background:var(--pv-surface);color:var(--pv-ink);border:1px solid var(--pv-line)}
-.pv-ask-still:hover,.pv-ask-no:hover{background:var(--pv-quote)}
-.pv-ask-no{flex:none;width:100%;margin-top:-6px;color:var(--pv-muted)}
-.pv-ask-send{flex:none;width:100%}
+.pv-ask-still:hover{background:var(--pv-quote)}
 .pv-ask-b[disabled]{opacity:.6;cursor:default}
 .pv-ask-b:focus-visible,.pv-ask-x:focus-visible,.pv-ask-a input:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
 .pv-ask-l{margin:0;font-size:14px;font-weight:600;line-height:20px}
@@ -465,7 +470,7 @@ export const ASK_CSS = `
 .pv-ask-text:focus{outline:none;border-color:var(--pv-blue)}
 .pv-ask-a{display:flex;align-items:center;gap:10px;font-size:14px;line-height:20px;cursor:pointer}
 .pv-ask-a input{flex:none;width:20px;height:20px;margin:0;accent-color:var(--pv-blue);cursor:pointer}
-.pv-ask-f{margin:-4px 0 0;color:var(--pv-muted);font-size:12px;line-height:17px}
+.pv-ask-f{margin:0;color:var(--pv-muted);font-size:12px;line-height:17px}
 .pv-ask-toast{position:fixed;z-index:2147483647;left:50%;bottom:96px;transform:translateX(-50%);box-sizing:border-box;display:flex;align-items:center;gap:10px;max-width:calc(100vw - 32px);padding:12px 16px 12px 14px;border-radius:16px;background:#040838;color:#fff;font-weight:500;line-height:20px;box-shadow:0 8px 24px rgba(4,8,56,.24);animation:pv-ask-in .2s ease-out}
 .pv-ask-toast .pv-ask-dot{--pv-on:#fff}
 @keyframes pv-ask-in{from{opacity:0;transform:translateY(8px)}}
@@ -622,6 +627,8 @@ class Card {
   private poll: ReturnType<typeof setInterval> | null = null;
   /** Stops the card's loads (My feedback, the thumbnail) when it goes. */
   private readonly ctrl = new AbortController();
+  /** The Not yet step's screen preview, once its chunk is in. */
+  private preview: Preview | null = null;
 
   constructor(root: ShadowRoot, w: Waiting) {
     this.root = root;
@@ -668,32 +675,40 @@ class Card {
     return x;
   }
 
-  /** The ask: the question and the three answers. */
+  /** The ask: the question and its two answers, one above the other (Not now is the ✕, Esc or a tap outside). */
   private askView(): void {
     const yes = h('button', { type: 'button', class: 'pv-ask-b pv-ask-yes', 'data-pintiv': 'ask-yes' }, ASK_TEXT.yes);
     const still = h('button', { type: 'button', class: 'pv-ask-b pv-ask-still', 'data-pintiv': 'ask-still' }, ASK_TEXT.still);
-    const no = h('button', { type: 'button', class: 'pv-ask-b pv-ask-no', 'data-pintiv': 'ask-not-now' }, ASK_TEXT.notNow);
     yes.addEventListener('click', guard('sheet', () => this.answer('fixed')));
     still.addEventListener('click', guard('sheet', () => this.stillView()));
-    no.addEventListener('click', guard('sheet', () => this.answer('not_now')));
-    this.body.replaceChildren(h('p', { class: 'pv-ask-ask', id: 'pv-ask-q' }, ASK_TEXT.question(this.ask.version)), h('div', { class: 'pv-ask-row' }, yes, still), no);
+    this.body.replaceChildren(h('p', { class: 'pv-ask-ask', id: 'pv-ask-q' }, ASK_TEXT.question(this.ask.version)), h('div', { class: 'pv-ask-row' }, yes, still));
     this.el.setAttribute('aria-describedby', 'pv-ask-q');
   }
 
   /** The short reply, the screen attached by default. */
   private stillView(): void {
-    this.title.textContent = ASK_TEXT.stillTitle;
+    this.title.textContent = ASK_TEXT.still;
     const text = h('textarea', { id: 'pv-ask-text', class: 'pv-ask-text', maxlength: MAX_TEXT, rows: 2, 'data-pintiv': 'ask-text' });
     const box = h('input', { type: 'checkbox', checked: true, 'data-pintiv': 'ask-attach' });
-    const send = h('button', { type: 'button', class: 'pv-ask-b pv-ask-yes pv-ask-send', 'data-pintiv': 'ask-send' }, ASK_TEXT.send);
+    const send = h('button', { type: 'button', class: 'pv-ask-b pv-ask-yes', 'data-pintiv': 'ask-send' }, ASK_TEXT.send);
+    // The screen's preview under the checkbox, once its chunk is in.
+    const ready = loadAskPreview().then((m) => {
+      if (this.done) return;
+      if (!m) return this.link.emit('reporterAskPreviewFailed');
+      this.preview = m.preview({ root: this.root, card: this.el, box, link: this.link, capture: () => this.capture() });
+    });
+    settle('sheet', ready);
     send.addEventListener(
       'click',
       guard('sheet', () => {
         if (this.done || send.disabled) return;
         send.disabled = true;
         void (async () => {
-          const image = box.checked ? await this.screen() : null;
-          this.answer('still_happening', text.value, image);
+          // The screen as previewed, its boxes burned in (null: it can't be made, the reply goes
+          // without it); with no preview (its chunk didn't load, no screen taken), one taken now.
+          await ready;
+          const shown = box.checked ? await this.preview?.image(this.max()) : null;
+          this.answer('still_happening', text.value, shown === undefined ? await this.screen() : shown);
         })().catch(() => this.answer('still_happening', text.value));
       }),
     );
@@ -709,19 +724,26 @@ class Card {
     text.focus();
   }
 
+  /** The viewport as it is (pintiv's own layer left out), masked as every capture is (the site's `mask`, Hide in screenshots, the config's level). */
+  private capture(): ReturnType<typeof captureViewport> {
+    return captureViewport({ exclude: this.root.host, mask: this.link.mask() ?? [], hiding: this.link.cfg()?.screenshotHiding });
+  }
+
+  /** The answer route takes one image of at most 2 MB (a reply's limit, HARD_CAP_BYTES). */
+  private max(): number {
+    const max = Number(this.link.cfg()?.maxUploadBytes);
+    return max > 0 ? Math.min(max, HARD_CAP_BYTES) : HARD_CAP_BYTES;
+  }
+
   /**
-   * The current screen for Still happening: the viewport as it is (pintiv's own layer left out),
-   * masked as every capture is (the site's `mask`, Hide in screenshots, the config's level), as a
-   * JPEG within the answer route's 2 MB. Null when it can't be taken: the answer goes without it.
+   * The current screen for Not yet (capture()), as a JPEG within max(). Null when it can't be
+   * taken: the answer goes without it.
    */
   private async screen(): Promise<Blob | null> {
-    const cfg = this.link.cfg();
-    const cap = await captureViewport({ exclude: this.root.host, mask: this.link.mask() ?? [], hiding: cfg?.screenshotHiding });
+    const cap = await this.capture();
     if (!cap) return null;
     try {
-      // The answer route takes one image of at most 2 MB (a reply's limit, HARD_CAP_BYTES).
-      const max = Number(cfg?.maxUploadBytes);
-      return await toJpeg(cap.canvas, max > 0 ? Math.min(max, HARD_CAP_BYTES) : HARD_CAP_BYTES);
+      return await toJpeg(cap.canvas, this.max());
     } finally {
       releaseCanvas(cap.canvas);
     }
@@ -823,9 +845,9 @@ class Card {
       target.addEventListener(type, g, capture);
       this.offs.push(() => target.removeEventListener(type, g, capture));
     };
-    // A tap or click outside the card (the pintiv button too): Not now.
+    // A tap or click outside the card (the pintiv button too): Not now; never while it has stepped aside for Hide something.
     on<PointerEvent>(document, 'pointerdown', (e) => {
-      if (!e.composedPath().includes(this.el)) this.answer('not_now');
+      if (!this.el.hidden && !e.composedPath().includes(this.el)) this.answer('not_now');
     }, true);
     on<KeyboardEvent>(this.el, 'keydown', (e) => {
       if (e.key !== 'Escape') return;
@@ -849,7 +871,7 @@ class Card {
     );
   }
 
-  /** The person answered (Not now, ✕, Esc and a tap outside are `not_now`): the card goes, and the answer is kept and sent. */
+  /** The person answered (✕, Esc and a tap outside are `not_now`): the card goes, and the answer is kept and sent. */
   answer(answer: Answer, text?: string, image: Blob | null = null): void {
     if (this.done) return;
     const link = this.link;
@@ -860,7 +882,7 @@ class Card {
     if (answer === 'fixed') showToast(this.root);
     void keepAndSend(link, ask, answerMeta(answer, text), image)
       .then((r) => {
-        // Still happening with no connection: the reply waits on this device, as a report does.
+        // Not yet with no connection: the reply waits on this device, as a report does.
         if (r === 'saved' && answer === 'still_happening') showPill('saved', 0, this.root);
       })
       .catch(() => undefined);
@@ -871,6 +893,7 @@ class Card {
     if (this.done) return;
     this.done = true;
     this.ctrl.abort();
+    this.preview?.stop();
     if (current === this) current = null;
     if (this.poll !== null) clearInterval(this.poll);
     for (const off of this.offs.splice(0)) off();

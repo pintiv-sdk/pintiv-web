@@ -95,7 +95,9 @@ export async function sendSubmission(
  * The answer to "Is this fixed for you?" (POST /v1/sdk/fix-asks/{askId}/answer; ui/fix-ask.ts), with
  * sendSubmission's tries: `meta` is `{ answer, text? }`, sent as JSON, or as a multipart body (the
  * parts `answer`, `text` and `image`) with the attached screen. Idempotent per ask on the server, so
- * a try again is safe. A malformed ask ID is never sent (404, as the server would answer).
+ * a try again is safe; `key`, its Idempotency-Key (the same on each try of the same answer), makes a
+ * retry the server already has its replay, never a second reply. A malformed ask ID is never sent
+ * (404, as the server would answer).
  */
 export function sendAnswer(
   apiBase: string,
@@ -105,13 +107,16 @@ export function sendAnswer(
   image: Blob | null,
   backoff: (attempt: number) => number = (a) => 1000 * 3 ** a,
   stop: () => boolean = () => false,
+  key?: string,
 ): Promise<SendResult> {
   if (!UUID.test(askId)) return Promise.resolve({ ok: false, status: 404, id: null, code: 'not_found' });
   const answer = meta.answer;
   const text = typeof meta.text === 'string' && meta.text ? meta.text : undefined;
+  // A key as the API takes it (a stored one could be anything): else none, as before keys.
+  const keyed = typeof key === 'string' && /^[\w.-]{1,128}$/.test(key) ? { ...headers, 'Idempotency-Key': key } : headers;
   return post(
     `${apiBase}/v1/sdk/fix-asks/${askId.toLowerCase()}/answer`,
-    image ? headers : { ...headers, 'Content-Type': 'application/json' },
+    image ? keyed : { ...keyed, 'Content-Type': 'application/json' },
     () => {
       if (!image) return JSON.stringify({ answer, ...(text ? { text } : {}) });
       const body = new FormData();

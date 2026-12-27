@@ -63,6 +63,14 @@ or `keyboard`); `pintivButtonMoved` (`side`, `by`); and, for Sample feedback wit
 `sandboxSamplesShown`, `sandboxSampleOpened` (`sample`: `1` to `3`) and `sandboxSampleReplyShown`.
 `pinsScopeChanged` and `pinsFiltersApplied` carry `from` (`bar`, or `top_right` on a phone). None
 carries feedback, its ID or a position.
+From 0.8.1: `screenshotAddedBack` (the Screenshot switch turned back on), `replyNoticeShown`,
+`replyNoticeOpened` and `replyNoticeClosed` (a reply that failed after its thread closed) and
+`sheetSwipedDown` (`sheet`: `thread`, a phone's thread sheet swiped closed) are added, with the
+Report and Hide events and the updates offer's and bell's (see "What 0.8.1 changes" below and the
+CHANGELOG), and `reporterAskAreaHidden` (`count`) and `reporterAskPreviewFailed` for "Is this fixed
+for you?"; `feedbackArchived`, `feedbackRestored`, `screenshotReviewed`, `screenshotRemoveAsked`,
+`screenshotRemoveCancelled`, `updatesToggled` and `updatesPopoverShown` are no longer sent (their
+names stay in the `PintivEvent` type, so code that names them still compiles).
 
 Added in 0.6.0, for "Is this fixed for you?" (below): `reporterAskShown` (the card showed),
 `reporterAskAnswered` (`answer`: `fixed` or `still_happening`) and `reporterAskDismissed` (Not now,
@@ -90,6 +98,28 @@ pintiv by itself:
 
 `data-position="bottom-left"`, `data-offset-x` and `data-offset-y` on the tag place the button, as
 `position` does. The calls below are then on `window.pintiv`.
+
+## What 0.8.1 changes for your site
+
+Nothing to change in your code: no option or call was removed or renamed, the events no longer sent
+keep their names in the `PintivEvent` type (so TypeScript that names them still compiles), and the
+script tag stays the same. What people see, and the events (`onEvent`) that changed:
+
+- **Report and Hide** on someone else's feedback or reply, and **Hidden people** in My feedback, each
+  with Undo or Show again. They load from `pintiv-moderation.js` the first time they're needed.
+- **Updates after Send:** the comment field has no Updates switch; someone your identity token gives
+  an email for, and who gets none yet, is offered them on the Sent notice ("Want to hear back?"), and
+  their own thread has a bell. `updatesToggled` and `updatesPopoverShown` are no longer sent.
+- **The Screenshot switch** turns off and on with one click, with no question; **"Is this fixed for
+  you?"** asks "The team changed this in X. Does it work for you?", and its "Not yet" shows the screen
+  that goes with the reply, with Hide something (`pintiv-ask-preview.js`).
+- **No Archive** on people's own feedback; anything archived before shows in My feedback again.
+  `feedbackArchived` and `feedbackRestored` are no longer sent.
+- **On a phone's browser:** the comment and thread sheets as designed, and a thread's sheet closes
+  with a swipe down.
+
+If your site's Content-Security-Policy lists pintiv's script files one by one, add
+`pintiv-moderation.js` and `pintiv-ask-preview.js` beside the others (or allow the folder).
 
 ## What 0.8.0 changes for your site
 
@@ -183,17 +213,17 @@ your server to the new one first, then choose Remove old secret.
   avatar of its initial, as the project's Names on pins setting shapes it ("Sam R." by default,
   the full name, or "App user" when it's off). The server works the name out; the SDK shows it as
   it comes. The person sees their own as "You", and the team's replies show the team's name.
-- **`email`**: the comment field's Updates switch starts on, and the team's replies and status
-  changes go to that email, with no sign-in. A click on the switch shows "Updates go to <email>"
-  and "From your <site> account. Click to turn off." ("Tap" on phones; <site> is the page's host
-  name without `www.`); a click on
-  that turns updates off for this feedback, and the switch turns them back on. Put an `email` in
-  the token only when your site has verified that the person owns it. Without one, the switch
-  works as before.
+- **`email`**: the team's replies and status changes can go to that email, with no sign-in.
+  Someone who gets none yet sees "Want to hear back?" with Get updates on the Sent notice; Get
+  updates turns them on for that comment ("You'll get updates by email."). Someone who gets them
+  already keeps getting them. The thread of their own feedback has a bell to turn them on or off.
+  Put an `email` in the token only when your site has verified that the person owns it. Without
+  one, there's no offer and no bell.
 
 Other people never see the email, and neither the name nor the email goes into an event
-(`updatesPopoverShown`, `updatesToggled` with `on` and `via`: `app` or `pintiv`), a log or the
-browser's storage.
+(`updatesOfferShown`, `updatesOfferTaken`, `updatesOfferIgnored`, `updatesOfferFailed`,
+`updatesBellShown`, `updatesBellToggled` with `on`, `updatesBellFailed`), a log or the browser's
+storage.
 
 Call `pintiv.reset()` when the user signs out. It forgets the identity token and where their update
 emails go, deletes the unsent feedback pintiv keeps for this site, and gives the browser a new
@@ -245,12 +275,11 @@ stop(); // no more calls
 
 When your team ships a fix for feedback someone sent (from this browser, or as the same signed-in
 user) and they run that version, a card above the pintiv button asks them once: their own comment,
-its thumbnail and date, "The team fixed this in {version}. Is it fixed for you?", and "Yes, it's
-fixed", "Still happening" and "Not now" (its ✕, Esc, a click outside or opening feedback are Not
-now too). Never in
+its thumbnail and date, "The team changed this in {version}. Does it work for you?", and "Yes, it
+works" and "Not yet" (its ✕, Esc, a click outside or opening feedback mean not now). Never in
 the page's first 5 seconds, never while feedback is open and never over another pintiv screen.
-"Yes" and "Still happening" go to the feedback's thread as their reply; "Not now" only puts the ask
-off. "Still happening" can add a few words and, unless they untick "Attach this screen
+"Yes, it works" and "Not yet" go to the feedback's thread as their reply; not now only puts the ask
+off. "Not yet" asks "What's missing?" for a few words and, unless they untick "Attach this screen
 ({version})", a screenshot of the page as it is, masked as every screenshot is, with pintiv's card
 left out. With no connection, an answer waits and goes later, as feedback does.
 
@@ -571,7 +600,7 @@ img-src 'self' data: blob: https://api.pintiv.com
   the same origin covers them: `pintiv-ui.js` (the first time someone opens feedback), the parts
   loaded the first time each is used (`pintiv-picker.js`, `pintiv-my-feedback.js`,
   `pintiv-samples.js`, `pintiv-filters.js`, `pintiv-drawing.js`, `pintiv-thread.js` and
-  `pintiv-images.js`) and
+  `pintiv-images.js`, `pintiv-moderation.js`, `pintiv-ask-preview.js`) and
   `pintiv-stuck.js` (Where users may get stuck) and `pintiv-live.js` (hearing dashboard changes
   within seconds). A policy that lists files rather than the origin
   needs all of them. With the npm package, your own bundle's origin, already allowed.

@@ -1,25 +1,23 @@
-// The field's Updates switch for a person the site identified with an email: the server says (the
-// config's `updates`, `{via: 'app', email}`) that the team's replies and status changes go to the
-// email in the site's own identity token, so Updates starts on and nothing asks the person to sign
-// in. Clicking the switch while it's on shows a small dark popover above it: "Updates go to
-// <email>" and "From your <site> account. Click to turn off." ("Tap" on phones). Clicking the
-// popover turns updates off for this feedback; clicking the switch again turns them back on.
+// Update emails for someone the site identified with an email: the server says (the config's
+// `updates`, `{via: 'app', email}`) that the team's replies and status changes can go to the email
+// in the site's own identity token. The comment field has no switch for them: someone who gets
+// none yet is offered them after Send (the Sent notice's "Want to hear back?" with Get updates),
+// and the thread of their own feedback has a bell to turn them on or off.
 //
-// The email shows only to the person it's for (the config that said so was asked for with their
-// own token, and a different person's token, or none, hides it), never in an event, a log or
-// storage. Nothing here throws into the page: pintiv's own errors go to diagnostics.ts.
+// The email is never shown, sent in an event, logged or stored here: only whether there is one,
+// for the person the config was asked for. Nothing here throws into the page.
 import type { SdkConfig } from '../shared/types.ts';
-import { fail, guard } from './diagnostics.ts';
-import { h } from './dom.ts';
-import { visibleBottom, type Popover } from './field.ts';
 
 export const UPDATES_TEXT = {
-  goTo: (email: string): string => `Updates go to ${email}`,
-  from: (site: string, phone: boolean): string => `From your ${site} account. ${phone ? 'Tap' : 'Click'} to turn off.`,
-  /** The switch's words while on and covered (the design's check). */
-  onCovered: 'Updates ✓',
-  /** The switch's spoken name while the site's identity covers the person. */
-  coveredLabel: 'Updates by email to your account',
+  /** The Sent notice's offer, for someone the site gives pintiv an email for. */
+  offer: 'Want to hear back?',
+  take: 'Get updates',
+  taken: "You'll get updates by email.",
+  failed: "Couldn't turn on updates.",
+  /** The bell's request failed. */
+  bellFailed: "Couldn't change updates.",
+  /** The thread's bell (your own feedback). */
+  bell: 'Updates by email',
   on: 'Updates on',
   off: 'Updates off',
 } as const;
@@ -63,131 +61,22 @@ export function appUpdates(config: Pick<SdkConfig, 'updates' | 'updatesFor'> | n
   }
 }
 
-/** The site's name for "From your … account": its host name, without a leading `www.`. */
-export function siteName(hostname: string = location.hostname): string {
-  const host = typeof hostname === 'string' ? hostname.replace(/^www\./i, '') : '';
-  return host.length > 0 ? Array.from(host).slice(0, 64).join('') : 'this site';
-}
-
-/** The popover's top-left and its arrow's x (from its left edge), above the switch, else under it. */
-export function placeUpdatesPopover(
-  anchor: { left: number; right: number; top: number; bottom: number },
-  size: { w: number; h: number },
-  win: { w: number; bottom: number },
-  gap = 10,
-): { left: number; top: number; arrowX: number; below: boolean } {
-  const cx = (anchor.left + anchor.right) / 2;
-  const left = Math.round(Math.min(Math.max(8, cx - size.w / 2), Math.max(8, win.w - size.w - 8)));
-  const above = anchor.top - gap - size.h;
-  const below = above < 8 && anchor.bottom + gap + size.h <= win.bottom - 8;
-  const top = Math.round(below ? anchor.bottom + gap : Math.max(8, above));
-  // The arrow points at the switch's centre, kept off the popover's rounded corners.
-  const arrowX = Math.round(Math.min(Math.max(16, cx - left), Math.max(16, size.w - 16)));
-  return { left, top, arrowX, below };
-}
+/** The Sent notice's offer line: under "Sent" and Undo, a hairline above it. */
+/** Update emails turned on by the thread's bell (the session no longer offers them): set by index.ts. */
+export const updatesHooks: { on: (() => void) | null } = { on: null };
 
 /**
- * The popover: one button (so the keyboard reaches it: Enter or Space turns updates off), with the
- * email and where it comes from. It closes on Esc, on a click anywhere else, and once used.
+ * The Sent notice with the offer: one card in the theme's own colours (white, dark text, in a light
+ * theme), "Sent" and Undo (the brand's text, at the right edge), a line, then "Want to hear back?"
+ * and Get updates. 361 wide (the window's width less 16 on a narrower one), 18 px corners, 16/18
+ * padding, 14 between its rows. The plain Sent notice, with no offer, stays as it is.
  */
-export function updatesPopover(o: {
-  anchor: HTMLElement;
-  layer: HTMLElement;
-  email: string;
-  site: string;
-  phone: boolean;
-  onTurnOff: () => void;
-  onClose: () => void;
-}): Popover {
-  const title = UPDATES_TEXT.goTo(o.email);
-  const sub = UPDATES_TEXT.from(o.site, o.phone);
-  const arrow = h('span', { class: 'pv-upop-arrow', 'aria-hidden': 'true' });
-  const el = h(
-    'button',
-    { type: 'button', class: 'pv-upop', 'data-pintiv': 'updates-popover', 'aria-label': `${title}. ${sub}` },
-    h('span', { class: 'pv-upop-t' }, title),
-    h('span', { class: 'pv-upop-s' }, sub),
-    arrow,
-  );
-  const place = (): void => {
-    const r = o.anchor.getBoundingClientRect();
-    const p = placeUpdatesPopover(r, { w: el.offsetWidth || 300, h: el.offsetHeight || 57 }, { w: innerWidth, bottom: visibleBottom() });
-    el.style.left = `${p.left}px`;
-    el.style.top = `${p.top}px`;
-    el.dataset.below = String(p.below);
-    arrow.style.left = `${p.arrowX}px`;
-  };
-  let closed = false;
-  const onDown = guard('sheet', (e: Event): void => {
-    try {
-      const path = e.composedPath();
-      // The switch's own click toggles the popover (the session's handler): not a click elsewhere.
-      if (!path.includes(el) && !path.includes(o.anchor)) close();
-    } catch {
-      close();
-    }
-  });
-  const close = (): void => {
-    if (closed) return;
-    closed = true;
-    el.remove();
-    o.anchor.setAttribute('aria-expanded', 'false');
-    try {
-      document.removeEventListener('pointerdown', onDown, true);
-    } catch {
-      // nothing to remove
-    }
-    try {
-      o.onClose();
-    } catch (err) {
-      fail('sheet', err);
-    }
-  };
-  el.addEventListener('click', guard('sheet', (e: MouseEvent) => {
-    e.stopPropagation();
-    close();
-    o.onTurnOff();
-  }));
-  el.addEventListener('keydown', guard('sheet', (e: KeyboardEvent) => {
-    if (e.key !== 'Escape') return;
-    e.preventDefault();
-    e.stopPropagation();
-    close();
-    o.anchor.focus({ preventScroll: true });
-  }));
-  o.layer.append(el);
-  try {
-    place();
-  } catch {
-    // placed by the stylesheet's defaults
-  }
-  o.anchor.setAttribute('aria-expanded', 'true');
-  document.addEventListener('pointerdown', onDown, true);
-  // On a desktop the popover takes focus (a keyboard or screen reader reaches it at once); on a
-  // phone the field keeps it, so the keyboard stays up, as the design shows.
-  if (!o.phone) el.focus({ preventScroll: true });
-  return {
-    el,
-    close,
-    place: () => {
-      try {
-        place();
-      } catch {
-        // stays where it is
-      }
-    },
-  };
-}
-
-/** The popover: #0B0E2A, 12 px corners, 12/10 px padding; the email 13/500 white, the line under it 12/400 #B8BCD6. */
 export const UPDATES_CSS = `
-.pv-upop{all:unset;box-sizing:border-box;position:fixed;z-index:7;display:flex;flex-direction:column;gap:4px;max-width:min(300px,calc(100vw - 16px));padding:10px 12px;border-radius:12px;background:#0b0e2a;color:#fff;box-shadow:0 12px 32px rgba(5,8,56,.22);cursor:pointer;pointer-events:auto;text-align:left;animation:pv-pop .12s ease-out}
-.pv-layer .pv-upop{color:#fff}
-.pv-layer .pv-chip2[data-covered=true][data-on=true]{box-shadow:inset 0 0 0 1px var(--pv-link)}
-.pv-upop-t{font-size:13px;line-height:17px;font-weight:500;overflow-wrap:anywhere}
-.pv-upop-s{font-size:12px;line-height:16px;font-weight:400;color:#b8bcd6}
-.pv-upop-arrow{position:absolute;top:100%;width:0;height:0;margin-left:-7px;border:7px solid transparent;border-top:8px solid #0b0e2a;border-bottom:0}
-.pv-upop[data-below=true] .pv-upop-arrow{top:auto;bottom:100%;border-top:0;border-bottom:8px solid #0b0e2a}
-.pv-upop:focus-visible{outline:3px solid var(--pv-ring,#9d8cff);outline-offset:2px}
-@media (prefers-reduced-motion:reduce){.pv-upop{animation:none}}
+.pv-layer .pv-sent[data-offer]{flex-wrap:wrap;row-gap:14px;column-gap:12px;width:361px;max-width:calc(100vw - 16px);box-sizing:border-box;padding:16px 18px;border-radius:18px;background:var(--pv-surface);color:var(--pv-ink);font-size:15px;line-height:22px;font-weight:600;box-shadow:0 8px 28px rgba(4,8,56,.18)}
+.pv-layer .pv-sent[data-offer] .pv-sent-t{flex:1;margin:0}
+.pv-layer .pv-sent[data-offer] .pv-tundo:not(.pv-offer-b){height:auto;min-height:0;margin-left:auto;padding:0;border-radius:4px;background:none;color:var(--pv-link);font-size:15px;line-height:22px;font-weight:600}
+.pv-layer .pv-sent[data-offer] .pv-tundo:focus-visible{outline-color:var(--pv-link)}
+@media (prefers-color-scheme:dark){.pv-layer .pv-sent[data-offer]{box-shadow:var(--pv-shadow)}}
+.pv-offer{flex-basis:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:14px;border-top:1px solid var(--pv-line);font-weight:400}
+.pv-sent .pv-offer-b,.pv-layer .pv-sent .pv-offer-b{min-height:40px;height:auto;padding:9px 14px;border-radius:10px;background:var(--pv-soft);color:var(--pv-link);font-size:15px;font-weight:600;line-height:22px}
 `;

@@ -16,16 +16,17 @@ const PROP_NAMES: Record<string, string> = {
   charsBucket: '1-19 20-49 50-99 100-199 200+',
   screenshot: 'kept removed none',
   on: 'feedback reply team_reply',
-  from: 'pin_mode chip picker frequent search box similar menu toast my_feedback bar top_right',
+  from: 'pin_mode chip picker frequent search box similar bar top_right',
   source: 'picker paste drop',
-  via: 'keep hide_part button label shortcut done esc app pintiv',
+  via: 'button label shortcut done esc',
   state: 'on off',
-  reason: 'age limit signOut refused old retries lost',
+  reason: 'age limit signOut refused old retries lost spam abusive private_information something_else',
   when: 'before_send after_send',
   side: 'left right',
   by: 'drag keyboard',
   answer: 'fixed still_happening',
   axis: 'x y',
+  sheet: 'thread',
 };
 
 /** An event's properties, kept to counts, yes/no, fixed names and one emoji (never text): anything else is dropped. */

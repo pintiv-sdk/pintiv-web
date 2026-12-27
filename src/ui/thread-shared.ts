@@ -2,7 +2,7 @@
 // the bylines and avatars (the hover card and the samples show them too), the bar's step hint, ☺,
 // the options and handle types, and its CSS, in the on-open stylesheet but for the rules only the
 // thread's own elements use. The thread itself (openThread: the card or sheet, replies, reactions,
-// ⋯ › Edit, Delete and Archive) is a chunk of its own, split/thread.ts (pintiv-thread.js), loaded
+// ⋯ › Edit and Delete) is a chunk of its own, split/thread.ts (pintiv-thread.js), loaded
 // the first time a thread opens (thread-split.ts), with those rules (its CSS).
 import type { CoreContext, SdkConfig } from '../shared/types.ts';
 import type { Icon } from '../shared/svg.ts';
@@ -20,41 +20,65 @@ export const MAX_COMMENT = 5000;
 
 /** Replies kept, by feedback, at most this many. */
 const MAX_KEPT_REPLIES = 20;
-/** feedback ID → [the person it was written by, the text]. */
-const keptReplies = new Map<string, [string, string]>();
+/**
+ * A reply not sent yet, kept for its thread: who wrote it, the text, and the Idempotency-Key it was
+ * last sent with and what that key was made for (the thread's own fingerprint of the text and
+ * images), so sending the same text again reuses the key.
+ */
+export interface KeptReply {
+  who: string;
+  text: string;
+  key?: string | undefined;
+  sig?: string | undefined;
+}
+/** The person and the feedback ID → the reply kept. */
+const keptReplies = new Map<string, KeptReply>();
+/** Bumped when every kept reply is forgotten (reset(), feedback turned off). */
+let keptEpoch = 0;
 
 /**
- * Who is signed in, by the identity token's `sub` (in memory only, never stored): null when nobody
- * is, or when it can't be told (then nothing kept is ever put back).
+ * Who is writing (in memory only, never stored): '' for an anonymous visitor (no Authorization), the
+ * identity token's `sub` when it can be read, else the token itself (a token that isn't a JWT, or has
+ * no `sub`): then each other token is another person, and what's kept lasts as long as the token.
+ * Null only when the headers can't be read at all (then nothing is kept for them).
  */
 function personOf(headers: Record<string, string>): string | null {
+  let auth: string | undefined;
   try {
-    const auth = Object.entries(headers).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
-    const part = auth?.replace(/^Bearer\s+/i, '').split('.')[1];
-    if (!part) return null;
-    const sub: unknown = (JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/'))) as { sub?: unknown }).sub;
-    return typeof sub === 'string' && sub ? sub : null;
+    auth = Object.entries(headers).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
+    if (!auth) return '';
+    const part = auth.replace(/^Bearer\s+/i, '').split('.')[1];
+    const sub: unknown = part && (JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/'))) as { sub?: unknown }).sub;
+    if (typeof sub === 'string' && sub) return `sub ${sub}`;
   } catch {
-    return null;
+    // not a JWT: the token itself, below
   }
+  return typeof auth === 'string' ? `token ${auth}` : null;
 }
 
 /**
- * A reply that couldn't go because the person's sign-in ran out (a 401): kept in memory (never
- * stored), by its feedback and the person who wrote it, and put back in that thread's box when it
- * opens again for the same person (signed in again with a fresh token). At most MAX_KEPT_REPLIES,
- * the oldest dropped first; reset() forgets them all (forgetReplies). `text` null forgets it (sent,
- * or emptied). Without `text`: the kept text, only for the person `headers` say is signed in now.
+ * Who is writing now, and since which forget: a send whose answer comes under another one (reset(),
+ * feedback turned off, someone else signed in) keeps nothing and says nothing.
  */
-export function keptReply(feedbackId: string, headers: Record<string, string>, text?: string | null): string | null {
+export const replyEpoch = (headers: Record<string, string>): string => `${keptEpoch} ${personOf(headers)}`;
+
+/**
+ * A reply not sent yet (the thread closed with text in its box, the send failed, or the sign-in ran
+ * out): kept in memory (never stored), by its feedback and the person who wrote it, and put back in
+ * that thread's box when it opens again for the same person. At most MAX_KEPT_REPLIES, the oldest
+ * dropped first; reset(), another person and feedback turned off forget them (forgetReplies).
+ * `text` null forgets it (sent, or emptied). Without `text`: what's kept, only for the person
+ * `headers` say is writing now.
+ */
+export function keptReply(feedbackId: string, headers: Record<string, string>, text?: string | null, key?: string, sig?: string): KeptReply | null {
   try {
     const who = personOf(headers);
-    if (text === undefined) {
-      const kept = keptReplies.get(feedbackId);
-      return kept && who !== null && kept[0] === who ? kept[1] : null;
-    }
-    keptReplies.delete(feedbackId);
-    if (text && who !== null) keptReplies.set(feedbackId, [who, text]);
+    if (who === null) return null;
+    // One per person and feedback: someone else's box never touches it.
+    const at = `${who}\n${feedbackId}`;
+    if (text === undefined) return keptReplies.get(at) ?? null;
+    keptReplies.delete(at);
+    if (text) keptReplies.set(at, { who, text, key, sig });
     for (const k of keptReplies.keys()) if (keptReplies.size > MAX_KEPT_REPLIES) keptReplies.delete(k);
   } catch {
     // nothing kept
@@ -62,9 +86,18 @@ export function keptReply(feedbackId: string, headers: Record<string, string>, t
   return null;
 }
 
-/** reset(): every kept reply was the previous person's. */
-export function forgetReplies(): void {
-  keptReplies.clear();
+/**
+ * reset() and feedback turned off: every kept reply goes. With `headers` (identify()): only those of
+ * anyone but the person they say is signed in now (the same person signed in again keeps theirs);
+ * nothing when they say nobody is.
+ */
+export function forgetReplies(headers?: Record<string, string>): void {
+  if (!headers) keptEpoch++;
+  const who = headers ? personOf(headers) : null;
+  // Signed out (no identity now): nobody else is signed in, so what was kept stays for whoever signs in
+  // next to find, only if it's theirs (a reply kept after a 401 waits for the same person's new sign-in).
+  if (who === '') return;
+  for (const [k, v] of keptReplies) if (who === null || v.who !== who) keptReplies.delete(k);
 }
 
 export const THREAD_TEXT = {
@@ -97,8 +130,6 @@ export const THREAD_TEXT = {
   editClosed: "The team has replied, so this can't be changed now.",
   saveFailed: "Couldn't save. Try again.",
   deleteFailed: "Couldn't delete. Try again.",
-  archive: 'Archive',
-  archiveFailed: "Couldn't archive. Try again.",
   addReaction: 'Add reaction',
   reactions: 'Reactions',
   reactionLimit: REACTION_TEXT.limit,
@@ -261,20 +292,12 @@ export interface ThreadOptions {
    * all off for them: the reply field is left out (the server would refuse a reply with a 403).
    */
   canReply?: boolean;
-  /**
-   * Whether ⋯ on your own feedback offers Archive (default true). False when My feedback is off for
-   * this visitor: the archived list (My feedback › Archived) is the only way back, so with it off
-   * Archive is left out; Edit and Delete stay.
-   */
-  canArchive?: boolean;
+  /** The site gives pintiv this person's email: their own feedback's thread has the updates bell. */
+  updatesBell?: boolean;
+  /** Pins on screen to load again: someone's feedback was reported or hidden, or that was undone. */
+  onPins?: () => void;
   /** Your feedback was deleted (the lead closes the thread and drops the pin); else onClose. */
   onDeleted?: (feedbackId: string) => void;
-  /**
-   * Your feedback was archived (server-confirmed; hidden for you only): the lead closes the thread,
-   * takes the pin off the page and offers Undo. Else onClose. Called even when the thread was closed
-   * while the request was on its way (the archive happened all the same).
-   */
-  onArchived?: (feedbackId: string) => void;
   /** The team's name for its replies (and its avatar's initial); else "The team". */
   teamName?: string | null;
   /**
@@ -304,7 +327,7 @@ export const ICON_SMILE: Icon = [14, 14, '0 0 24 24',
  * Each thread mark is where a run of the thread chunk's own rules goes (split.ts).
  */
 export const THREAD_CSS = `
-.pv-th{--pv-th-bg:#f6f7fb;--pv-th-chip:#f1f2f7;--pv-th-hover:#f7f7fb;--pv-th-hover2:#ecedf3;display:flex;flex-direction:column;width:360px;max-width:92vw;max-height:calc(100vh - 80px);border:1px solid var(--pv-line);border-radius:14px}
+.pv-th{--pv-th-bg:#f5f6fb;--pv-th-chip:#f1f2f7;--pv-th-hover:#f7f7fb;--pv-th-hover2:#ecedf3;display:flex;flex-direction:column;width:360px;max-width:92vw;max-height:calc(100vh - 80px);border:1px solid var(--pv-line);border-radius:14px}
 .pv-th.pv-sheet{width:auto;max-width:none;max-height:85vh;border-radius:24px 24px 0 0}
 .pv-th p{margin:0}
 .pv-th-top{position:relative;z-index:2;display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--pv-line);flex:none}
@@ -331,6 +354,7 @@ export const THREAD_CSS = `
 .pv-th-who{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;color:var(--pv-muted)}
 .pv-th-who b{font-size:13px;font-weight:600;color:var(--pv-ink);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv-th-who .pv-th-mw{margin-left:auto}
+.pv-th-bell[aria-pressed=true]{color:var(--pv-link)}
 .pv-th-msg .pv-th-who .pv-th-more{opacity:0}
 .pv-th-msg:hover .pv-th-more,.pv-th-msg .pv-th-more:focus-visible,.pv-th-msg .pv-th-more[aria-expanded=true]{opacity:1}
 @media (hover:none){.pv-th-msg .pv-th-who .pv-th-more{opacity:1}}
@@ -361,8 +385,10 @@ export const THREAD_CSS = `
 .pv-th:focus-visible{outline-offset:-3px}
 /* Touch (the phone sheet, a coarse pointer): every control is 32 px at least. */
 .pv-th.pv-sheet .pv-th-re,.pv-th.pv-sheet .pv-th-add{min-width:32px;height:32px;border-radius:16px;justify-content:center}.pv-th.pv-sheet .pv-th-x,.pv-th.pv-sheet .pv-th-more,.pv-th.pv-sheet .pv-th-clip,.pv-th.pv-sheet .pv-th-send{width:32px;height:32px}
+.pv-layer .pv-th-retry{color:#c2191f;font-size:14px;font-weight:500;line-height:20px}.pv-th.pv-sheet .pv-th-field{padding:8px 8px 8px 14px}.pv-th.pv-sheet .pv-th-text{font-size:16px}
+.pv-th.pv-sheet .pv-th-top{border-bottom:0;padding:10px 18px 2px}.pv-th.pv-sheet .pv-th-title{font-size:18px;line-height:26px}.pv-th.pv-sheet .pv-th-msg{padding:10px 18px}.pv-th.pv-sheet .pv-th-who{font-size:14px;line-height:20px}.pv-th.pv-sheet .pv-th-who b{font-size:15px;line-height:22px}.pv-th.pv-sheet .pv-th-body{font-size:16px;line-height:23px}.pv-th.pv-sheet .pv-av{display:none}.pv-th.pv-sheet .pv-th-bd{padding-left:0}
 @media (pointer:coarse){.pv-th .pv-th-re,.pv-th .pv-th-add{min-width:32px;height:32px;border-radius:16px;justify-content:center}.pv-th .pv-th-x,.pv-th .pv-th-more,.pv-th .pv-th-clip,.pv-th .pv-th-send{width:32px;height:32px}}
-@media (prefers-color-scheme:dark){.pv-layer .pv-th-mi.pv-th-red{color:#ff8a80}.pv-th{--pv-th-bg:var(--pv-soft);--pv-th-chip:var(--pv-soft);--pv-th-hover:rgba(255,255,255,.04);--pv-th-hover2:var(--pv-soft)}.pv-th-red,.pv-th-operr,.pv-th-retry{color:#ff8a80}.pv-th-send[disabled]{background:var(--pv-line)}.pv-th-tag{background:#2a2456;color:#bdb4ff}}
+@media (prefers-color-scheme:dark){.pv-layer .pv-th-mi.pv-th-red{color:#ff8a80}.pv-th{--pv-th-bg:var(--pv-soft);--pv-th-chip:var(--pv-soft);--pv-th-hover:rgba(255,255,255,.04);--pv-th-hover2:var(--pv-soft)}.pv-th-red,.pv-th-operr,.pv-layer .pv-th-retry{color:#ff8a80}.pv-th-send[disabled]{background:var(--pv-line)}.pv-th-tag{background:#2a2456;color:#bdb4ff}}
 @media (prefers-reduced-motion:reduce){.pv-th{animation:none}}
-@keyframes pv-spin{to{transform:rotate(360deg)}}
+@keyframes pv-spin{to{transform:rotate(360deg)}}/*@moderation*/
 `;

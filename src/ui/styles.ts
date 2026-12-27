@@ -40,7 +40,7 @@ export const UI_CSS = `
 /* Sheets on phones */
 .pv-sheet{position:fixed;left:0;right:0;bottom:0;top:auto;width:auto;max-width:none;max-height:85vh;border-radius:24px 24px 0 0;padding:8px 20px calc(16px + env(safe-area-inset-bottom));animation:pv-up .22s ease-out}
 .pv-sheet::after{display:none}
-.pv-grab{width:36px;height:4px;border-radius:2px;background:var(--pv-line);margin:4px auto 14px}
+.pv-grab{width:36px;height:5px;border-radius:9px;background:#d0d1de;margin:4px auto 14px}
 /* Pin mode */
 /* After a send, on a phone: the Sent hint wraps to two lines (the bar is narrow; Draw shows its icon only meanwhile) */
 .pv-cdraw{background:transparent;color:var(--pv-muted)}
